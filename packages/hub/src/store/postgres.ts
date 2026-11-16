@@ -1,8 +1,9 @@
-import type { HubEvent } from '@uncage/protocol';
+import type { Command, HubEvent } from '@uncage/protocol';
 import { migrations, tableNames, type Tables } from './sql.js';
 import {
   TERMINAL_RUN_STATES,
   isTerminalRunState,
+  type ApprovalRecord,
   type HubStore,
   type HubTx,
   type MachinePatch,
@@ -13,11 +14,23 @@ import {
   type SessionRecord,
   type SqlClient,
   type SqlPool,
+  type ToolCallRecord,
 } from './types.js';
 
 type Row = Record<string, unknown>;
 
 const json = (v: unknown): string => JSON.stringify(v ?? null);
+/** `undefined` becomes SQL NULL (read back as absent); anything else, including `null`, is stored as JSON. */
+const jsonOrNull = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(v));
+/**
+ * Select list for a table whose jsonb columns may hold SQL NULL: `col IS NULL AS col__absent` lets the
+ * mappers tell SQL NULL (absent) from a JSON `null`, which drivers both return as `null`.
+ */
+const withAbsent = (...cols: string[]): string => ['*', ...cols.map((c) => `(${c} IS NULL) AS ${c}__absent`)].join(', ');
+/** Copies jsonb column `col` to `key` of `out` unless it is SQL NULL. */
+const setJson = (out: Record<string, unknown>, key: string, r: Row, col: string): void => {
+  if (r[`${col}__absent`] !== true) out[key] = r[col];
+};
 const opt = (v: unknown): string | undefined => (v === null || v === undefined ? undefined : String(v));
 const withOpt = <T extends object>(base: T, extra: Record<string, string | undefined>): T => {
   const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
@@ -62,18 +75,61 @@ const toRun = (r: Row): RunRecord =>
     { endedAt: opt(r.ended_at) },
   );
 
-const toEvent = (r: Row): HubEvent =>
-  withOpt(
+const toEvent = (r: Row): HubEvent => {
+  const e = withOpt(
     {
       seq: Number(r.seq),
       sessionId: String(r.session_id),
       type: String(r.type),
       v: [Number(r.v_major), Number(r.v_minor)] as const,
       at: String(r.at),
-      payload: r.payload,
     },
     { runId: opt(r.run_id) },
-  );
+  ) as Record<string, unknown>;
+  setJson(e, 'payload', r, 'payload');
+  return e as HubEvent;
+};
+
+const toCommand = (r: Row): Command => {
+  const c: Record<string, unknown> = { seq: Number(r.seq), id: String(r.id), op: String(r.op) };
+  setJson(c, 'args', r, 'args');
+  c.at = String(r.at);
+  return c as Command;
+};
+
+const toApproval = (r: Row): ApprovalRecord => {
+  const a = withOpt(
+    {
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      runId: String(r.run_id),
+      machineId: String(r.machine_id),
+      title: String(r.title),
+      createdAt: String(r.created_at),
+    },
+    { decision: opt(r.decision), decidedBy: opt(r.decided_by), decidedAt: opt(r.decided_at) },
+  ) as Record<string, unknown>;
+  setJson(a, 'detail', r, 'detail');
+  return a as ApprovalRecord;
+};
+
+const toToolCall = (r: Row): ToolCallRecord => {
+  const t = withOpt(
+    {
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      runId: String(r.run_id),
+      machineId: String(r.machine_id),
+      name: String(r.name),
+      state: r.state as ToolCallRecord['state'],
+      createdAt: String(r.created_at),
+    },
+    { claimedBy: opt(r.claimed_by), leaseUntil: opt(r.lease_until) },
+  ) as Record<string, unknown>;
+  setJson(t, 'input', r, 'input');
+  if (r.outcome !== null && r.outcome !== undefined) t.outcome = r.outcome;
+  return t as ToolCallRecord;
+};
 
 /** Builds `SET a = $2, b = $3::cast` from the defined entries of `cols` (`$1` is the id). */
 function setClause(cols: [column: string, value: unknown, cast?: string][]): { sql: string; params: unknown[] } {
@@ -177,16 +233,130 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
       await c.query(
         `INSERT INTO ${t.events} (session_id, seq, run_id, type, v_major, v_minor, at, payload)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
-        [e.sessionId, seq, e.runId ?? null, e.type, e.v[0], e.v[1], e.at, json(e.payload)],
+        [e.sessionId, seq, e.runId ?? null, e.type, e.v[0], e.v[1], e.at, jsonOrNull(e.payload)],
       );
       return e.runId === undefined ? { ...e, seq } : { ...e, runId: e.runId, seq };
     },
     readEvents: (sessionId, after, limit) =>
       all(
-        `SELECT * FROM ${t.events} WHERE session_id = $1 AND seq > $2 ORDER BY seq LIMIT $3`,
+        `SELECT ${withAbsent('payload')} FROM ${t.events} WHERE session_id = $1 AND seq > $2 ORDER BY seq LIMIT $3`,
         [sessionId, after, limit],
         toEvent,
       ),
+
+    async appendCommand(machineId, cmd) {
+      // Lock the machine row first so concurrent appends of the same id serialize on it and the
+      // existence check below sees the winner's committed row (no seq gap, no unique violation).
+      const { rows: locked } = await c.query(`SELECT id FROM ${t.machines} WHERE id = $1 FOR UPDATE`, [machineId]);
+      if (!locked[0]) throw new Error(`appendCommand: unknown machine ${machineId}`);
+      const existing = await one(
+        `SELECT ${withAbsent('args')} FROM ${t.commands} WHERE machine_id = $1 AND id = $2`,
+        [machineId, cmd.id],
+        toCommand,
+      );
+      if (existing) return existing;
+      const { rows } = await c.query<{ last_command_seq: unknown }>(
+        `UPDATE ${t.machines} SET last_command_seq = last_command_seq + 1 WHERE id = $1 RETURNING last_command_seq`,
+        [machineId],
+      );
+      const seq = Number(rows[0]!.last_command_seq);
+      await c.query(
+        `INSERT INTO ${t.commands} (machine_id, seq, id, op, args, at) VALUES ($1, $2, $3, $4, $5::jsonb, $6)`,
+        [machineId, seq, cmd.id, cmd.op, jsonOrNull(cmd.args), cmd.at],
+      );
+      return { seq, ...cmd };
+    },
+    readCommands: (machineId, after, limit) =>
+      all(
+        `SELECT ${withAbsent('args')} FROM ${t.commands} WHERE machine_id = $1 AND seq > $2 ORDER BY seq LIMIT $3`,
+        [machineId, after, limit],
+        toCommand,
+      ),
+
+    async getReportCursor(machineId) {
+      const { rows } = await c.query<{ report_cursor: unknown }>(
+        `SELECT report_cursor FROM ${t.machines} WHERE id = $1`,
+        [machineId],
+      );
+      return rows[0] ? Number(rows[0].report_cursor) : 0;
+    },
+    async advanceReportCursor(machineId, from, to) {
+      const { rows } = await c.query(
+        `UPDATE ${t.machines} SET report_cursor = $3 WHERE id = $1 AND report_cursor = $2 RETURNING id`,
+        [machineId, from, to],
+      );
+      return rows.length > 0;
+    },
+
+    async insertApproval(a) {
+      await c.query(
+        `INSERT INTO ${t.approvals} (id, session_id, run_id, machine_id, title, detail, decision, decided_by, decided_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)`,
+        [
+          a.id,
+          a.sessionId,
+          a.runId,
+          a.machineId,
+          a.title,
+          jsonOrNull(a.detail),
+          a.decision ?? null,
+          a.decidedBy ?? null,
+          a.decidedAt ?? null,
+          a.createdAt,
+        ],
+      );
+    },
+    getApproval: (id) => one(`SELECT ${withAbsent('detail')} FROM ${t.approvals} WHERE id = $1`, [id], toApproval),
+    async decideApproval(id, decision, by, at) {
+      const { rows } = await c.query(
+        `UPDATE ${t.approvals} SET decision = $2, decided_by = $3, decided_at = $4
+         WHERE id = $1 AND decision IS NULL RETURNING id`,
+        [id, decision, by, at],
+      );
+      if (rows.length > 0) return 'won';
+      const { rows: found } = await c.query(`SELECT id FROM ${t.approvals} WHERE id = $1`, [id]);
+      return found.length > 0 ? 'lost' : 'missing';
+    },
+
+    async insertToolCall(tc) {
+      const { rows } = await c.query(
+        `INSERT INTO ${t.toolCalls} (id, session_id, run_id, machine_id, name, input, state, claimed_by, lease_until, outcome, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10::jsonb, $11)
+         ON CONFLICT (id) DO NOTHING RETURNING id`,
+        [
+          tc.id,
+          tc.sessionId,
+          tc.runId,
+          tc.machineId,
+          tc.name,
+          jsonOrNull(tc.input),
+          tc.state,
+          tc.claimedBy ?? null,
+          tc.leaseUntil ?? null,
+          tc.outcome === undefined ? null : json(tc.outcome),
+          tc.createdAt,
+        ],
+      );
+      return rows.length > 0 ? 'inserted' : 'exists';
+    },
+    getToolCall: (id) => one(`SELECT ${withAbsent('input')} FROM ${t.toolCalls} WHERE id = $1`, [id], toToolCall),
+    async claimToolCall(id, node, leaseUntil, now) {
+      const { rows } = await c.query(
+        `UPDATE ${t.toolCalls} SET state = 'running', claimed_by = $2, lease_until = $3
+         WHERE id = $1 AND state <> 'done'
+           AND (claimed_by IS NULL OR lease_until IS NULL OR lease_until::timestamptz <= $4::timestamptz)
+         RETURNING id`,
+        [id, node, leaseUntil, now],
+      );
+      return rows.length > 0;
+    },
+    async completeToolCall(id, result) {
+      const { rows } = await c.query(
+        `UPDATE ${t.toolCalls} SET state = 'done', outcome = $2::jsonb WHERE id = $1 AND state <> 'done' RETURNING id`,
+        [id, json(result)],
+      );
+      return rows.length > 0;
+    },
   };
 }
 

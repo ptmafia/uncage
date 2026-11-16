@@ -11,6 +11,9 @@ export type Tables = {
   sessions: string;
   runs: string;
   events: string;
+  commands: string;
+  approvals: string;
+  toolCalls: string;
 };
 
 export function tableNames(prefix: string): Tables {
@@ -23,6 +26,9 @@ export function tableNames(prefix: string): Tables {
     sessions: `${prefix}sessions`,
     runs: `${prefix}runs`,
     events: `${prefix}events`,
+    commands: `${prefix}commands`,
+    approvals: `${prefix}approvals`,
+    toolCalls: `${prefix}tool_calls`,
   };
 }
 
@@ -76,7 +82,48 @@ export function migrations(t: Tables): string[][] {
         PRIMARY KEY (session_id, seq)
       )`,
     ],
+    [
+      `ALTER TABLE ${t.machines} ADD COLUMN last_command_seq bigint NOT NULL DEFAULT 0`,
+      `ALTER TABLE ${t.machines} ADD COLUMN report_cursor bigint NOT NULL DEFAULT 0`,
+      `CREATE TABLE ${t.commands} (
+        machine_id text NOT NULL,
+        seq bigint NOT NULL,
+        id text NOT NULL,
+        op text NOT NULL,
+        args jsonb,
+        at text NOT NULL,
+        PRIMARY KEY (machine_id, seq),
+        UNIQUE (machine_id, id)
+      )`,
+      `CREATE TABLE ${t.approvals} (
+        id text PRIMARY KEY,
+        session_id text NOT NULL,
+        run_id text NOT NULL,
+        machine_id text NOT NULL,
+        title text NOT NULL,
+        detail jsonb,
+        decision text,
+        decided_by text,
+        decided_at text,
+        created_at text NOT NULL
+      )`,
+      `CREATE INDEX ${t.approvals}_session_idx ON ${t.approvals} (session_id)`,
+      `CREATE TABLE ${t.toolCalls} (
+        id text PRIMARY KEY,
+        session_id text NOT NULL,
+        run_id text NOT NULL,
+        machine_id text NOT NULL,
+        name text NOT NULL,
+        input jsonb,
+        state text NOT NULL,
+        claimed_by text,
+        lease_until text,
+        outcome jsonb,
+        created_at text NOT NULL
+      )`,
+      `CREATE INDEX ${t.toolCalls}_run_idx ON ${t.toolCalls} (run_id)`,
+    ],
   ];
 }
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;

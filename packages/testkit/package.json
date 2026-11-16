@@ -25,13 +25,15 @@
     "lint": "eslint ."
   },
   "dependencies": {
-    "@uncage/protocol": "workspace:^",
     "@uncage/hub": "workspace:^",
+    "@uncage/protocol": "workspace:^",
     "vitest": "^5.1.0",
     "zod": "^4.6.7"
   },
   "private": true,
   "devDependencies": {
-    "@electric-sql/pglite": "^0.5.15"
+    "@electric-sql/pglite": "^0.5.15",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1"
   }
 }

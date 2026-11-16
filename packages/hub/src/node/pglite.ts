@@ -1,3 +1,5 @@
+import { mkdir, open, readFile, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { sqlHubStore, migrateHubStore } from '../store/postgres.js';
 import type { HubStore, SqlClient, SqlPool } from '../store/types.js';
@@ -65,19 +67,84 @@ export function pglitePool(db: PGlite): PglitePool {
   };
 }
 
+export const LOCK_FILE = '.uncage-hub.lock';
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: the process exists but belongs to someone else.
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
+/**
+ * Takes `<dir>/.uncage-hub.lock` (created exclusively, holding our PID). A lock left by a process
+ * that is no longer alive is taken over; a live holder (including this process) is an error.
+ * Resolves with the function that releases it.
+ */
+async function lockDataDir(dir: string): Promise<() => Promise<void>> {
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, LOCK_FILE);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const fh = await open(path, 'wx');
+      try {
+        await fh.writeFile(`${process.pid}\n`);
+      } finally {
+        await fh.close();
+      }
+      return () => unlink(path).catch(() => undefined);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      const pid = Number.parseInt((await readFile(path, 'utf8').catch(() => '')).trim(), 10);
+      if (attempt === 0 && Number.isInteger(pid) && pid > 0 && pid !== process.pid && !isAlive(pid)) {
+        await unlink(path).catch(() => undefined);
+        continue;
+      }
+      const who = pid === process.pid ? 'this process' : Number.isInteger(pid) && pid > 0 ? `process ${pid}` : 'another process';
+      throw new Error(
+        `PGlite data dir ${dir} is already open by ${who} (lock file ${path}). ` +
+          'Only one hub store may use a data dir at a time; close the other store, or delete the lock file if no hub is running.',
+        { cause: e },
+      );
+    }
+  }
+}
+
+/** The on-disk directory for a PGlite `dataDir`, or undefined when it is not a file path (`memory://`, ...). */
+const diskDir = (dataDir: string | undefined): string | undefined => {
+  if (dataDir === undefined || dataDir === '') return undefined;
+  if (dataDir.startsWith('file://')) return dataDir.slice('file://'.length);
+  return dataDir.includes('://') ? undefined : dataDir;
+};
+
 /**
  * Single-node hub store on embedded Postgres (PGlite). Omit `dataDir` (or pass `memory://`) for an
- * in-memory database. One process per data dir: this store is not `shared`.
+ * in-memory database. One process per data dir, enforced by a `.uncage-hub.lock` file in it (a
+ * stale lock from a dead process is taken over): this store is not `shared`.
  */
 export async function pgliteHubStore(opts: { dataDir?: string } = {}): Promise<HubStore> {
-  const db = new PGlite(opts.dataDir);
-  const pool = pglitePool(db);
+  const dir = diskDir(opts.dataDir);
+  const unlock = dir === undefined ? async () => undefined : await lockDataDir(dir);
+  let pool: PglitePool | undefined;
   try {
+    const db = new PGlite(opts.dataDir);
+    pool = pglitePool(db);
     await db.waitReady;
     await migrateHubStore(pool);
   } catch (e) {
-    await pool.end().catch(() => undefined);
+    await pool?.end().catch(() => undefined);
+    await unlock();
     throw e;
   }
-  return sqlHubStore(pool, 'uncage_', false, () => pool.end());
+  const p = pool;
+  return sqlHubStore(p, 'uncage_', false, async () => {
+    try {
+      await p.end();
+    } finally {
+      await unlock();
+    }
+  });
 }

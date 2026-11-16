@@ -1,4 +1,4 @@
-import type { HubEvent, ProtocolVersion } from '@uncage/protocol';
+import type { Command, ErrorBody, HubEvent, ProtocolVersion } from '@uncage/protocol';
 
 /** The subset of `pg.Pool` the hub uses. A `pg.Pool` satisfies it as is. */
 export interface SqlPool {
@@ -53,6 +53,41 @@ export type RunRecord = {
   endedAt?: string;
 };
 
+export type CommandInput = Omit<Command, 'seq'>;
+
+export type ApprovalDecision = 'allow' | 'deny';
+
+export type ApprovalRecord = {
+  id: string;
+  sessionId: string;
+  runId: string;
+  machineId: string;
+  title: string;
+  detail?: unknown;
+  decision?: ApprovalDecision;
+  decidedBy?: string;
+  decidedAt?: string;
+  createdAt: string;
+};
+
+export type ToolCallState = 'pending' | 'running' | 'done';
+
+export type ToolCallOutcome = { ok: boolean; result?: unknown; error?: ErrorBody };
+
+export type ToolCallRecord = {
+  id: string;
+  sessionId: string;
+  runId: string;
+  machineId: string;
+  name: string;
+  input: unknown;
+  state: ToolCallState;
+  claimedBy?: string;
+  leaseUntil?: string;
+  outcome?: ToolCallOutcome;
+  createdAt: string;
+};
+
 export type MachinePatch = Partial<Pick<MachineRecord, 'name' | 'os' | 'agentVersion' | 'protocol' | 'revokedAt'>>;
 export type SessionPatch = Partial<Pick<SessionRecord, 'title' | 'status' | 'settings'>>;
 
@@ -81,6 +116,36 @@ export interface HubTx {
   appendEvent(e: Omit<HubEvent, 'seq'>): Promise<HubEvent>;
   /** Events with `seq > after`, ascending, at most `limit`. */
   readEvents(sessionId: string, after: number, limit: number): Promise<HubEvent[]>;
+
+  /**
+   * Assigns the machine's next command `seq` and stores the command. `id` is unique per machine:
+   * re-appending an existing id returns the stored command unchanged and takes no new seq.
+   * Fails for an unknown machine.
+   */
+  appendCommand(machineId: string, c: CommandInput): Promise<Command>;
+  /** Commands with `seq > after`, ascending, at most `limit`. */
+  readCommands(machineId: string, after: number, limit: number): Promise<Command[]>;
+
+  /** The last report seq the hub has applied for this machine (0 when none or unknown). */
+  getReportCursor(machineId: string): Promise<number>;
+  /** Compare-and-set: moves the cursor to `to` only if it is exactly `from`. Returns whether it moved. */
+  advanceReportCursor(machineId: string, from: number, to: number): Promise<boolean>;
+
+  insertApproval(a: ApprovalRecord): Promise<void>;
+  getApproval(id: string): Promise<ApprovalRecord | null>;
+  /** Records the decision only if none exists yet: exactly one caller ever gets `'won'`. */
+  decideApproval(id: string, decision: ApprovalDecision, by: string, at: string): Promise<'won' | 'lost' | 'missing'>;
+
+  /** Inserts the tool call unless one with this id exists (then nothing changes). */
+  insertToolCall(t: ToolCallRecord): Promise<'inserted' | 'exists'>;
+  getToolCall(id: string): Promise<ToolCallRecord | null>;
+  /**
+   * Claims the call for `node` until `leaseUntil` when it is not done and either unclaimed or its
+   * lease has expired at `now` (`leaseUntil <= now`). Returns whether this node now holds it.
+   */
+  claimToolCall(id: string, node: string, leaseUntil: string, now: string): Promise<boolean>;
+  /** Marks the call done with `result`. Only the first completion wins; later ones return false. */
+  completeToolCall(id: string, result: ToolCallOutcome): Promise<boolean>;
 }
 
 export interface HubStore {

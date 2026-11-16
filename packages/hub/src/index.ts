@@ -2,6 +2,9 @@ export { postgresHubStore } from './store/postgres.js';
 export {
   TERMINAL_RUN_STATES,
   isTerminalRunState,
+  type ApprovalDecision,
+  type ApprovalRecord,
+  type CommandInput,
   type HubStore,
   type HubTx,
   type MachinePatch,
@@ -13,4 +16,7 @@ export {
   type SessionStatus,
   type SqlClient,
   type SqlPool,
+  type ToolCallOutcome,
+  type ToolCallRecord,
+  type ToolCallState,
 } from './store/types.js';
