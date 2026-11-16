@@ -21,3 +21,7 @@ export {
   type ToolCallState,
 } from './store/types.js';
 export { memoryBus, pollBus, postgresBus, waitForLog, type Bus, type LogRef, type PgListen } from './bus/index.js';
+export { createHub, type Hub, type HubOptions } from './hub.js';
+export { hashToken, machineAuth } from './auth.js';
+export { errorResponse } from './http/errors.js';
+export type { SiteTool } from './tools-types.js';
