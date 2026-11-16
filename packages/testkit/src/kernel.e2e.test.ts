@@ -85,6 +85,7 @@ const script = (onToolResultHook: () => void): FakeScript => ({
 const EXPECTED_TYPES = [
   'session.created',
   'session.updated',
+  'run.queued',
   'run.started',
   'message.started',
   'message.delta',

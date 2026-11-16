@@ -39,6 +39,8 @@ beforeEach(async () => {
   await store.tx(async (t) => {
     await t.insertSession({ id: 's1', userId: 'u1', machineId: 'm1', runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT });
     await t.insertSession({ id: 's2', userId: 'u1', machineId: 'm2', runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT });
+    await t.insertRun({ id: 'r1', sessionId: 's1', state: 'running', createdAt: AT, tools: [] });
+    await t.insertRun({ id: 'r2', sessionId: 's2', state: 'running', createdAt: AT, tools: [] });
     await t.insertApproval({ id: 'a1', sessionId: 's1', runId: 'r1', machineId: 'm1', title: 'Run rm', createdAt: AT });
     await t.insertApproval({ id: 'a2', sessionId: 's2', runId: 'r2', machineId: 'm2', title: 'x', createdAt: AT });
   });
@@ -80,6 +82,21 @@ describe('approvals', () => {
   it('rejects an invalid decision with 400', async () => {
     for (const body of [{}, { decision: 'maybe' }, '{nope']) {
       expect((await decide(hubs[0]!, 'a1', body)).status).toBe(400);
+    }
+    expect(await commands()).toEqual([]);
+  });
+
+  it('deciding an approval whose run has ended is 409 run_not_active: no decision, no command', async () => {
+    for (const state of ['completed', 'failed', 'cancelled', 'incomplete'] as const) {
+      await store.tx(async (t) => {
+        await t.insertRun({ id: `r-${state}`, sessionId: 's1', state: 'queued', createdAt: AT, tools: [] });
+        await t.transitionRun(`r-${state}`, ['queued'], state, AT);
+        await t.insertApproval({ id: `a-${state}`, sessionId: 's1', runId: `r-${state}`, machineId: 'm1', title: 'x', createdAt: AT });
+      });
+      const r = await decide(hubs[0]!, `a-${state}`, { decision: 'allow' });
+      expect(r.status, state).toBe(409);
+      expect(r.json.code).toBe('run_not_active');
+      expect((await store.tx((t) => t.getApproval(`a-${state}`)))!.decision).toBeUndefined();
     }
     expect(await commands()).toEqual([]);
   });

@@ -292,11 +292,21 @@ async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void>
 async function applyCommandResult(ctx: Ctx, raw: unknown, r: Extract<Report, { kind: 'commandResult' }>): Promise<void> {
   const cmd = await ctx.t.getCommand(ctx.machine.id, r.commandId);
   if (!cmd) return skip(ctx, raw, `unknown command ${r.commandId}`);
-  if (cmd.op !== 'createSession') return; // other ops report through events
+  if (cmd.op === 'createSession') return settleSession(ctx, raw, r, cmd.id, cmd.args);
+  if (cmd.op === 'startRun' && !r.ok) return failQueuedRun(ctx, raw, r, cmd.args);
+  // other ops (and an ok startRun) report through events
+}
 
-  const sessionId = isRecord(cmd.args) ? str(cmd.args.sessionId) : undefined;
+async function settleSession(
+  ctx: Ctx,
+  raw: unknown,
+  r: Extract<Report, { kind: 'commandResult' }>,
+  commandId: string,
+  args: unknown,
+): Promise<void> {
+  const sessionId = isRecord(args) ? str(args.sessionId) : undefined;
   const session = sessionId ? await ownSession(ctx, sessionId) : null;
-  if (!session) return skip(ctx, raw, `createSession ${r.commandId} names no session of this machine`);
+  if (!session) return skip(ctx, raw, `createSession ${commandId} names no session of this machine`);
   if (session.status !== 'pending') return; // already settled
   const status = r.ok ? 'ready' : 'failed';
   await ctx.t.updateSession(session.id, { status });
@@ -308,5 +318,24 @@ async function applyCommandResult(ctx: Ctx, raw: unknown, r: Extract<Report, { k
       session: { id: session.id, ...(session.title !== undefined ? { title: session.title } : {}), status },
       ...(!r.ok && r.error ? { error: r.error } : {}),
     },
+  });
+}
+
+/**
+ * The agent could not start the run (`startRun` answered `ok: false`): a run still queued fails here,
+ * with a hub-authored `run.failed`, so its session does not stay busy forever.
+ */
+async function failQueuedRun(ctx: Ctx, raw: unknown, r: Extract<Report, { kind: 'commandResult' }>, args: unknown): Promise<void> {
+  const sessionId = isRecord(args) ? str(args.sessionId) : undefined;
+  const session = sessionId ? await ownSession(ctx, sessionId) : null;
+  const run = session ? await sessionRun(ctx, session, isRecord(args) ? str(args.runId) : undefined) : null;
+  if (!session || !run) return skip(ctx, raw, `startRun ${r.commandId} names no run of this machine`);
+  if (!(await ctx.t.transitionRun(run.id, ['queued'], 'failed', ctx.now))) return; // already moved on
+  await append(ctx, {
+    sessionId: session.id,
+    runId: run.id,
+    type: 'run.failed',
+    at: ctx.now,
+    payload: { runId: run.id, error: r.error ?? { code: 'internal', message: 'The agent could not start the run' } },
   });
 }

@@ -258,6 +258,35 @@ describe('ingest (transaction + CAS retry)', () => {
   });
 });
 
+describe('wedged runs (final review)', () => {
+  it('a failed startRun commandResult fails the queued run with a hub-authored run.failed', async () => {
+    await store.tx(async (t) => {
+      await t.appendCommand('m1', { id: 'run:s1:k', op: 'startRun', args: { sessionId: 's1', runId: 'r1', prompt: 'x', permission: 'write', tools: [] }, at: AT });
+      await t.appendCommand('m1', { id: 'run:s2:k', op: 'startRun', args: { sessionId: 's2', runId: 'r2', prompt: 'x', permission: 'write', tools: [] }, at: AT });
+    });
+    const r = await store.tx((t) =>
+      ingestReports(t, machine, 0, [
+        { seq: 1, at: AT, kind: 'commandResult', commandId: 'run:s1:k', ok: false, error: { code: 'internal', message: 'no runtime' } },
+        { seq: 2, at: AT, kind: 'commandResult', commandId: 'run:s1:k', ok: false }, // already failed: nothing more
+        { seq: 3, at: AT, kind: 'commandResult', commandId: 'run:s2:k', ok: false }, // not this machine's command
+      ], { now: NOW_ISO }),
+    );
+    expect(r.skipped).toBe(1);
+    expect(await store.tx((t) => t.getRun('r1'))).toMatchObject({ state: 'failed', endedAt: NOW_ISO });
+    expect(await events()).toEqual([
+      { seq: 1, sessionId: 's1', runId: 'r1', type: 'run.failed', v: [1, 0], at: NOW_ISO, payload: { runId: 'r1', error: { code: 'internal', message: 'no runtime' } } },
+    ]);
+    expect(r.hints).toEqual([{ log: { kind: 'session', id: 's1' }, seq: 1 }]);
+    expect((await store.tx((t) => t.getRun('r2')))!.state).toBe('queued');
+  });
+
+  it('an ok startRun commandResult changes nothing (the agent reports run.started)', async () => {
+    await store.tx((t) => t.appendCommand('m1', { id: 'run:s1:k', op: 'startRun', args: { sessionId: 's1', runId: 'r1' }, at: AT }));
+    expect(await run(0, [{ seq: 1, at: AT, kind: 'commandResult', commandId: 'run:s1:k', ok: true }])).toMatchObject({ skipped: 0, hints: [] });
+    expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('queued');
+  });
+});
+
 describe('ingest hardening (final review)', () => {
   it('NUL and lone surrogates never jam ingest: payload, sessionId, at, type', async () => {
     const warnings: unknown[] = [];

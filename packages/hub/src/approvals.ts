@@ -1,16 +1,18 @@
-import type { ApprovalDecision, ApprovalRecord, HubTx } from './store/types.js';
+import { isTerminalRunState, type ApprovalDecision, type ApprovalRecord, type HubTx } from './store/types.js';
 import type { Hint } from './ingest.js';
 
 export type DecideResult =
   | { outcome: 'won'; approval: ApprovalRecord; hints: Hint[] }
   | { outcome: 'lost'; approval: ApprovalRecord }
+  | { outcome: 'run_not_active'; approval: ApprovalRecord; runState: string }
   | { outcome: 'missing' };
 
 /**
  * Records `userId`'s decision on an approval they own. Exactly one caller wins; the winner's tx
  * also appends the `approval.resolved` event and the `decide` command for the approval's machine.
  * Lock order: machine row, then session row (as in every other write path). A missing approval,
- * another user's, or one on a revoked or vanished machine is `missing`. Publish `hints` after commit.
+ * another user's, or one on a revoked or vanished machine is `missing`; one whose run has ended
+ * (or vanished) is `run_not_active` and changes nothing. Publish `hints` after commit.
  */
 export async function decide(
   t: HubTx,
@@ -25,6 +27,12 @@ export async function decide(
   if (!session || session.userId !== userId) return { outcome: 'missing' };
   const machine = await t.lockMachine(session.machineId);
   if (!machine || machine.revokedAt) return { outcome: 'missing' };
+  // Read under the machine lock (ingest moves runs while holding it). A decision for a run that has
+  // ended could never be acted on: it is refused and not recorded.
+  const run = await t.getRun(found.runId);
+  if (found.decision === undefined && (!run || isTerminalRunState(run.state))) {
+    return { outcome: 'run_not_active', approval: found, runState: run?.state ?? 'missing' };
+  }
 
   const at = now.toISOString();
   const result = await t.decideApproval(approvalId, decision, userId, at);

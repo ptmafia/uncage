@@ -324,6 +324,39 @@ describe('POST /api/sessions/:id/runs', () => {
   });
 });
 
+describe('run lifecycle authored by the hub', () => {
+  it('startRun appends run.queued (prompt, permission) in the same tx and hints the session log', async () => {
+    const hints: number[] = [];
+    bus.subscribe({ kind: 'session', id: 's1' }, (seq) => hints.push(seq));
+    const a = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', permission: 'read', idempotencyKey: 'k1' } });
+    expect(a.status).toBe(202);
+    const runId = a.json.run!.id;
+    expect(await events('s1')).toEqual([
+      { seq: 1, sessionId: 's1', runId, type: 'run.queued', v: [1, 0], at: NOW.toISOString(), payload: { run: { id: runId, state: 'queued' }, prompt: 'hi', permission: 'read' } },
+    ]);
+    expect(hints).toEqual([1]);
+    // a replay appends nothing
+    await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', permission: 'read', idempotencyKey: 'k1' } });
+    expect(await events('s1')).toHaveLength(1);
+  });
+
+  it('cancelling a queued run ends it at once (run.cancelled) and still sends cancelRun; a late run.started is refused', async () => {
+    const a = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', idempotencyKey: 'k1' } });
+    const runId = a.json.run!.id;
+    const c = await call('POST', `/api/runs/${runId}/cancel`);
+    expect(c.status).toBe(202);
+    expect(c.json.run).toMatchObject({ id: runId, state: 'cancelled', endedAt: NOW.toISOString() });
+    expect((await commands()).map((x) => x.op)).toEqual(['startRun', 'cancelRun']);
+    expect((await events('s1')).map((e) => [e.type, e.runId])).toEqual([['run.queued', runId], ['run.cancelled', runId]]);
+    expect((await call('POST', `/api/runs/${runId}/cancel`)).status).toBe(409);
+    // the agent starts it anyway: the hub refuses the move, and the session takes a new run
+    const res = await agentReport(0, [{ seq: 1, at: AT, kind: 'event', sessionId: 's1', runId, type: 'run.started', payload: { run: { id: runId, sessionId: 's1' } } }]);
+    expect(await res!.json()).toEqual({ cursor: 1, skipped: 1 });
+    expect((await store.tx((t) => t.getRun(runId)))!.state).toBe('cancelled');
+    expect((await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'again', idempotencyKey: 'k2' } })).status).toBe(202);
+  });
+});
+
 describe('POST /api/runs/:id/cancel', () => {
   it('appends one cancelRun for an active run', async () => {
     await setRun('r1', 'running');

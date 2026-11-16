@@ -229,6 +229,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
     '/api/sessions/:id/runs',
     authed(async ({ req, params }, userId) => {
       const body = parse(StartRunSchema, await readJson(req, RUN_BODY_BYTES));
+      const permission = body.permission ?? 'write';
       const at = nowIso();
       const runId = randomId('run_');
       const { run, hints } = await store.tx(async (t) => {
@@ -238,7 +239,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         const cmd = await t.appendCommand(session.machineId, {
           id: `run:${session.id}:${body.idempotencyKey}`,
           op: 'startRun',
-          args: { sessionId: session.id, runId, prompt: body.prompt, permission: body.permission ?? 'write', tools },
+          args: { sessionId: session.id, runId, prompt: body.prompt, permission, tools },
           at,
         });
         const storedRunId = (cmd.args as { runId?: unknown } | null)?.runId;
@@ -266,7 +267,20 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         }
         const record: RunRecord = { id: runId, sessionId: session.id, state: 'queued', createdAt: at, tools: tools.map((d) => d.name) };
         await t.insertRun(record);
-        return { run: record, hints: [{ log: { kind: 'machine', id: session.machineId }, seq: cmd.seq }] as Hint[] };
+        // Lock order: the session row (appendEvent) after the machine row (appendCommand above).
+        const ev = await t.appendEvent({
+          sessionId: session.id,
+          runId,
+          type: 'run.queued',
+          v: machine.protocol,
+          at,
+          payload: { run: { id: runId, state: 'queued' }, prompt: body.prompt, permission },
+        });
+        const hints: Hint[] = [
+          { log: { kind: 'machine', id: session.machineId }, seq: cmd.seq },
+          { log: { kind: 'session', id: session.id }, seq: ev.seq },
+        ];
+        return { run: record, hints };
       });
       await publishHints(bus, hints, logger);
       return json(202, { run: runView(run) });
@@ -277,6 +291,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
     'POST',
     '/api/runs/:id/cancel',
     authed(async ({ params }, userId) => {
+      const at = nowIso();
       const { run, hints } = await store.tx(async (t) => {
         const found = await t.getRun(params.id!);
         if (!found) throw notFound('Run');
@@ -289,13 +304,28 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
           id: `cancel:${found.id}`,
           op: 'cancelRun',
           args: { runId: found.id },
-          at: nowIso(),
+          at,
         });
         const run = (await t.getRun(found.id))!;
         if (isTerminalRunState(run.state)) {
           throw new HubHttpError(409, { code: 'run_not_active', message: `Run ${run.id} is already ${run.state}` });
         }
-        return { run, hints: [{ log: { kind: 'machine', id: session.machineId }, seq: cmd.seq }] as Hint[] };
+        const hints: Hint[] = [{ log: { kind: 'machine', id: session.machineId }, seq: cmd.seq }];
+        if (run.state !== 'queued') return { run, hints };
+        // A queued run has not started: it ends here, so the session is free at once. The agent still
+        // gets cancelRun; a run.started it reports later is refused (the run is terminal).
+        await t.transitionRun(run.id, ['queued'], 'cancelled', at);
+        const machine = (await t.getMachine(session.machineId))!;
+        const ev = await t.appendEvent({
+          sessionId: session.id,
+          runId: run.id,
+          type: 'run.cancelled',
+          v: machine.protocol,
+          at,
+          payload: { runId: run.id },
+        });
+        hints.push({ log: { kind: 'session', id: session.id }, seq: ev.seq });
+        return { run: (await t.getRun(run.id))!, hints };
       });
       await publishHints(bus, hints, logger);
       return json(202, { run: runView(run) });
@@ -309,6 +339,12 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
       const { decision } = parse(DecisionSchema, await readJson(req, DECISION_BODY_BYTES));
       const r = await store.tx((t) => decide(t, params.id!, decision, userId, deps.now()));
       if (r.outcome === 'missing') throw notFound('Approval');
+      if (r.outcome === 'run_not_active') {
+        throw new HubHttpError(409, {
+          code: 'run_not_active',
+          message: `Run ${r.approval.runId} of approval ${r.approval.id} is ${r.runState}`,
+        });
+      }
       if (r.outcome === 'lost') {
         throw new HubHttpError(409, {
           code: 'approval_already_decided',
