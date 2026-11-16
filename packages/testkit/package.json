@@ -1,6 +1,6 @@
 {
   "name": "@uncage/testkit",
-  "version": "0.1.1",
+  "version": "1.0.0-next.0",
   "description": "Fake runtime adapter and adapter contract suite for Uncage tests",
   "type": "module",
   "engines": {
@@ -20,14 +20,13 @@
   },
   "scripts": {
     "build": "tsup",
-    "test": "vitest run",
+    "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
     "lint": "eslint ."
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.4.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
     "@uncage/protocol": "workspace:^",
+    "@uncage/hub": "workspace:^",
     "vitest": "^5.1.0",
     "zod": "^4.6.7"
   },

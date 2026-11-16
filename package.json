@@ -7,13 +7,13 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "turbo run build --filter=!docs",
+    "build": "turbo run build",
     "build:web": "node scripts/build-web.mjs",
     "check:web": "node scripts/check-web-links.mjs",
     "dev": "turbo run dev --parallel",
     "test": "turbo run test",
-    "typecheck": "turbo run typecheck --filter=!docs",
-    "lint": "turbo run lint --filter=!docs",
+    "typecheck": "turbo run typecheck",
+    "lint": "turbo run lint",
     "uncage": "node packages/cli/dist/bin.js",
     "e2e:mock": "turbo run e2e:mock",
     "e2e:live": "turbo run e2e:live",
