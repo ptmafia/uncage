@@ -8,6 +8,10 @@ import type { HubStore } from './store/types.js';
 import { createToolRunner, type SiteTool } from './tools.js';
 
 export type HubOptions = {
+  /**
+   * The site's public URL. Its origin is the only `Origin` a browser POST may carry (CSRF guard);
+   * browser POSTs must also be `content-type: application/json`.
+   */
   publicUrl: string;
   basePath?: string;
   store: HubStore;
@@ -78,6 +82,7 @@ export function createHub(opts: HubOptions): Hub {
   registerAgentRoutes(router, { store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner });
   registerBrowserRoutes(router, {
     store,
+    publicOrigin: new URL(opts.publicUrl).origin,
     bus,
     getUser: opts.getUser,
     tools: opts.tools ?? [],

@@ -103,6 +103,44 @@ describe('auth', () => {
   });
 });
 
+describe('CSRF', () => {
+  const posts = [
+    ['/api/sessions', { machineId: 'm1', runtime: 'claude' }],
+    ['/api/sessions/s1/runs', { prompt: 'x', idempotencyKey: 'k' }],
+    ['/api/runs/r1/cancel', undefined],
+    ['/api/approvals/a1/decision', { decision: 'allow' }],
+  ] as const;
+
+  it('browser POSTs need content-type application/json (415 otherwise) and write nothing', async () => {
+    await setRun('r1', 'running');
+    for (const [p, body] of posts) {
+      for (const ct of ['text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=x', '']) {
+        const r = await call('POST', p, { body: body ?? {}, headers: { 'content-type': ct } });
+        expect(r.status, `${p} ${ct}`).toBe(415);
+        expect(r.json.code).toBe('invalid_request');
+      }
+      const ok = await call('POST', p, { body: body ?? {}, headers: { 'content-type': 'Application/JSON; charset=utf-8' } });
+      expect(ok.status, p).not.toBe(415);
+    }
+  });
+
+  it('a present Origin must be the origin of publicUrl (403 otherwise)', async () => {
+    await setRun('r1', 'running');
+    const before = (await commands()).length;
+    for (const [p, body] of posts) {
+      for (const origin of ['https://evil.test', 'http://site.test', 'https://site.test:8443', 'null']) {
+        const r = await call('POST', p, { body, headers: { origin } });
+        expect(r.status, `${p} ${origin}`).toBe(403);
+        expect(r.json.code).toBe('unauthorized');
+      }
+    }
+    expect(await commands()).toHaveLength(before);
+    expect((await call('POST', '/api/runs/r1/cancel', { headers: { origin: 'https://site.test' } })).status).toBe(202);
+    // GETs are not checked (they change nothing)
+    expect((await call('GET', '/api/sessions', { headers: { origin: 'https://evil.test' } })).status).toBe(200);
+  });
+});
+
 describe('path ids the database cannot store', () => {
   it('ids containing %00 or a lone surrogate are 404, not 500', async () => {
     for (const id of ['%00', 's1%00', '%ED%A0%80']) {
@@ -463,7 +501,7 @@ describe('GET /api/sessions/:id/events', () => {
   it('sends a comment heartbeat while idle', async () => {
     const router = createRouter('/uncage');
     registerBrowserRoutes(router, {
-      store, bus, getUser, tools: [], longPollMs: 50, streamMaxMs: 250, pollIntervalMs: 1000, heartbeatMs: 60, now: () => NOW, logger: silentLogger,
+      store, bus, publicOrigin: 'https://site.test', getUser, tools: [], longPollMs: 50, streamMaxMs: 250, pollIntervalMs: 1000, heartbeatMs: 60, now: () => NOW, logger: silentLogger,
     });
     const r = req('GET', '/api/sessions/s1/events', { headers: { accept: 'text/event-stream' } });
     const m = router.match(r);

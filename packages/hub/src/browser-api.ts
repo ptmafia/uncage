@@ -13,6 +13,8 @@ import type { SiteTool } from './tools.js';
 
 export type BrowserApiDeps = {
   store: HubStore;
+  /** Origin of the site's `publicUrl`; a browser POST with another `Origin` is refused (CSRF). */
+  publicOrigin: string;
   bus: Bus;
   getUser: (req: Request) => Promise<{ id: string } | null>;
   tools: SiteTool[];
@@ -96,6 +98,23 @@ async function ownSession(t: HubTx, userId: string, sessionId: string): Promise<
 }
 
 /**
+ * Cross-site request forgery guard for browser POSTs (they act with the user's cookies):
+ * the body must be declared `application/json`, which a cross-site form cannot send without a CORS
+ * preflight, and an `Origin` header, when present, must be the site's own.
+ */
+function csrfRefusal(req: Request, publicOrigin: string): Response | null {
+  const mediaType = (req.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+  if (mediaType !== 'application/json') {
+    return errorResponse(415, { code: 'invalid_request', message: 'Content-Type must be application/json' });
+  }
+  const origin = req.headers.get('origin');
+  if (origin !== null && origin !== publicOrigin) {
+    return errorResponse(403, { code: 'unauthorized', message: 'Cross-origin request refused' });
+  }
+  return null;
+}
+
+/**
  * Registers the browser API (all routes need `getUser`):
  * `GET /api/machines`, `POST|GET /api/sessions`, `POST /api/sessions/:id/runs`,
  * `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`, `GET /api/sessions/:id/events` (SSE or JSON long-poll).
@@ -113,6 +132,10 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
   const authed =
     (fn: (ctx: RouteContext, userId: string) => Promise<Response>) =>
     async (ctx: RouteContext): Promise<Response> => {
+      if (ctx.req.method === 'POST') {
+        const refused = csrfRefusal(ctx.req, deps.publicOrigin);
+        if (refused) return refused;
+      }
       const user = await deps.getUser(ctx.req);
       if (!user) return errorResponse(401, { code: 'unauthorized', message: 'Sign in required' });
       return fn(ctx, user.id);
