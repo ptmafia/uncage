@@ -264,3 +264,27 @@ Notes:
 - Claude Code over ACP: `pnpm build`, then `pnpm --filter @uncage/runtime-acp smoke` (a few tokens; it records the ACP traffic to `acp-traffic.jsonl` in its tmp dir with mode 0600, redacted as it is written: MCP bearer tokens, the agent's `_auth/status_update` account details and e-mail addresses are removed; the log is deleted when the script ends unless you pass `--keep-traffic`) and, from `e2e/`, `UNCAGE_LIVE=1 pnpm exec playwright test --project=connected-acp-live` (about 2 minutes of model time; port 3250 must be free). Both use the pinned `@agentclientprotocol/claude-agent-acp` in `e2e/node_modules`. Never point them at another agent without its own review.
 - Deployment shapes (0.3): `pnpm build`, then from `e2e/`: `UNCAGE_LIVE=1 pnpm exec playwright test --project=connected-faas-live --project=connected-cloudflare-live` (Docker, a logged-in `claude`, about 2 minutes of model time; ports 3260 and 3270 must be free) and `UNCAGE_DOCKER_TESTS=1 pnpm exec playwright test --project=connected-faas-mock --project=connected-container` (the container spec builds `uncage-connected-demo:e2e` when it is missing; port 3280).
 - Codex: there is no live check yet. `pnpm --filter @uncage/runtime-codex test` runs the adapter against the fake app-server.
+
+## 1.0 kernel (phase 1)
+
+`pnpm build && pnpm typecheck && pnpm lint && pnpm test` at the repo root on the `design/1.0` branch, 2026-11-16: all passed. The hub build printed `check-web-entry: OK (dist/index.js is Web-standard only)`.
+
+- Environment: macOS (darwin-arm64), Node v24.15.0, pnpm 10.33.0. No runtimes are involved: the agent is `FakeAgent` from `@uncage/testkit`.
+
+| Package | Test files | Tests |
+| --- | --- | --- |
+| `@uncage/protocol` | 6 passed | 15 passed |
+| `@uncage/hub` | 10 passed | 102 passed |
+| `@uncage/testkit` | 3 passed, 1 skipped | 60 passed, 24 skipped |
+
+The 24 skipped tests are the store contract against a real Postgres (`store.docker.test.ts`), which runs only when `UNCAGE_PG_URL` is set. Run separately against `postgres:16-alpine` (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`), all 84 testkit tests passed. CI runs the same in its `Postgres contracts` job.
+
+The kernel scenario (`packages/testkit/src/kernel.e2e.test.ts`) runs two hubs over one PGlite store. The agent talks only to node 0 and the browser only to node 1. It runs once with a separate memory bus per node (cross-node wake-ups come only from polling) and once with `bus: 'poll'` on both nodes (no hints at all). Both runs check the following:
+
+- The session becomes `ready`.
+- A decision made on node 1 reaches the agent polling node 0.
+- The `echo` site tool handler runs exactly once, and the agent gets exactly one `toolResult`.
+- After a lost POST response, the overlapping re-POST completes the run, and the hub's record says `completed`.
+- The browser's SSE, resumed with `Last-Event-ID` after each 300 ms window, receives seqs 1..N contiguously, each event exactly once, where N is the session's stored event count.
+
+It passed 5 times in a row (about 2.3 s per run of both scenarios).

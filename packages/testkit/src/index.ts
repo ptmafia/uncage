@@ -1,3 +1,16 @@
 export { hubStoreContract, machineFixture, runFixture, sessionFixture, type StoreFactory } from './store-contract.js';
 export { busContract, type BusFactory } from './bus-contract.js';
 export { issueMachineToken } from './machines.js';
+export { startHubHarness, HARNESS_USER_HEADER, type HubHarness, type HubHarnessOptions } from './hub-harness.js';
+export {
+  FakeAgent,
+  type DecideArgs,
+  type FakeAgentOptions,
+  type FakePost,
+  type FakeReport,
+  type FakeRunContext,
+  type FakeScript,
+  type FakeStep,
+  type StartRunCommand,
+  type ToolResultArgs,
+} from './fake-agent.js';
