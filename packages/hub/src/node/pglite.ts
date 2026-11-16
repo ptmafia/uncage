@@ -1,6 +1,6 @@
 import { mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { PGlite } from '@electric-sql/pglite';
+import type { PGlite } from '@electric-sql/pglite';
 import { sqlHubStore, migrateHubStore } from '../store/postgres.js';
 import type { HubStore, SqlClient, SqlPool } from '../store/types.js';
 
@@ -67,6 +67,15 @@ export function pglitePool(db: PGlite): PglitePool {
   };
 }
 
+/** `@electric-sql/pglite` is an optional peer: it is loaded only when a PGlite store is opened. */
+async function loadPglite(): Promise<typeof import('@electric-sql/pglite')> {
+  try {
+    return await import(/* webpackIgnore: true */ '@electric-sql/pglite');
+  } catch (e) {
+    throw new Error('pgliteHubStore needs the optional peer dependency @electric-sql/pglite: install it next to @uncage/hub.', { cause: e });
+  }
+}
+
 export const LOCK_FILE = '.uncage-hub.lock';
 
 const isAlive = (pid: number): boolean => {
@@ -126,6 +135,7 @@ const diskDir = (dataDir: string | undefined): string | undefined => {
  * stale lock from a dead process is taken over): this store is not `shared`.
  */
 export async function pgliteHubStore(opts: { dataDir?: string } = {}): Promise<HubStore> {
+  const { PGlite } = await loadPglite();
   const dir = diskDir(opts.dataDir);
   const unlock = dir === undefined ? async () => undefined : await lockDataDir(dir);
   let pool: PglitePool | undefined;
