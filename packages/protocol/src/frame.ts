@@ -1,4 +1,5 @@
-import type { z } from 'zod';
+import { z } from 'zod';
+import { VersionSchema, type ProtocolVersion } from './version.js';
 
 export type Decoded<T> =
   | { kind: 'known'; value: T }
@@ -29,3 +30,15 @@ export function decodeTolerant<T>(
     ? { kind: 'known', value: parsed.data }
     : { kind: 'invalid', error: parsed.error.message };
 }
+
+/**
+ * The envelope every protocol frame carries (spec §9): `v` is the sender's `[major, minor]`, `t`
+ * the frame type, `id` an optional correlation or idempotency id. Other fields are the frame's own
+ * and are kept (I5: a reader ignores what it does not know).
+ */
+export const FrameEnvelopeSchema = z.looseObject({
+  v: VersionSchema,
+  t: z.string(),
+  id: z.string().optional(),
+});
+export type FrameEnvelope = { v: ProtocolVersion; t: string; id?: string; [field: string]: unknown };

@@ -1,0 +1,197 @@
+/**
+ * Request and response bodies of the hub's HTTP API, shared by the hub (which parses requests with
+ * these schemas) and its clients (agents, browsers). All object schemas are loose: unknown fields
+ * are kept by the parser and ignored by readers (I5).
+ */
+import { z } from 'zod';
+import type { Command } from './commands.js';
+import type { HubEvent } from './events.js';
+import { HubEventSchema } from './events.js';
+import { ProtocolRangeSchema, VersionSchema, type ProtocolRange, type ProtocolVersion } from './version.js';
+
+const Seq = z.number().int().nonnegative();
+
+/* ------------------------------------------------------------------ agent API (machine token) */
+
+/** `POST /agent/hello` body. The hub keeps at most 256 characters of `agentVersion`, `name` and `os`. */
+export const AgentHelloRequestSchema = z.looseObject({
+  protocol: ProtocolRangeSchema,
+  agentVersion: z.string(),
+  name: z.string(),
+  os: z.string(),
+  runtimes: z.array(z.unknown()),
+});
+export type AgentHelloRequest = {
+  protocol: ProtocolRange;
+  agentVersion: string;
+  name: string;
+  os: string;
+  runtimes: unknown[];
+};
+
+/** `POST /agent/hello` 200 body: the negotiated version and where the agent's two cursors stand. */
+export const AgentHelloResponseSchema = z.looseObject({
+  protocol: VersionSchema,
+  reportCursor: Seq,
+  commandCursorHint: Seq,
+});
+export type AgentHelloResponse = { protocol: ProtocolVersion; reportCursor: number; commandCursorHint: number };
+
+/** One entry of the machine command log. `op` is an open string: an agent ignores ops it does not know. */
+export const CommandSchema = z.looseObject({
+  seq: Seq,
+  id: z.string(),
+  op: z.string(),
+  args: z.unknown(),
+  at: z.string(),
+});
+
+/** `GET /agent/commands?after=` 200 body: commands with `seq > after`, ascending (empty on long-poll timeout). */
+export const AgentCommandsResponseSchema = z.looseObject({ commands: z.array(CommandSchema) });
+export type AgentCommandsResponse = { commands: Command[] };
+
+/**
+ * `POST /agent/reports` body. `from` is the report cursor the agent last saw confirmed; `reports` are
+ * validated one by one (see `parseReport`), so one the hub cannot apply is skipped, not fatal.
+ *
+ * Storage keeps only the fields the hub knows: for an event report the envelope
+ * (`sessionId`, `runId`, `type`, `at`) and the whole `payload`; unknown top-level report fields are
+ * dropped. Put new data in `payload`.
+ */
+export const AgentReportsRequestSchema = z.looseObject({
+  from: Seq,
+  reports: z.array(z.unknown()),
+});
+export type AgentReportsRequest = { from: number; reports: unknown[] };
+
+/** `POST /agent/reports` 200 body: the hub's report cursor after this batch and how many reports it skipped. */
+export const AgentReportsResponseSchema = z.looseObject({ cursor: Seq, skipped: Seq });
+export type AgentReportsResponse = { cursor: number; skipped: number };
+
+/* ------------------------------------------------------------------ browser API (site user) */
+
+/** Known session statuses; an open string on the wire. */
+export type SessionStatusValue = 'pending' | 'ready' | 'failed' | (string & {});
+/** Known run states; an open string on the wire. */
+export type RunStateValue = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'incomplete' | (string & {});
+
+export const SessionViewSchema = z.looseObject({
+  id: z.string(),
+  userId: z.string(),
+  machineId: z.string(),
+  runtime: z.string(),
+  title: z.string().optional(),
+  status: z.string(),
+  settings: z.record(z.string(), z.unknown()),
+  lastSeq: Seq,
+  createdAt: z.string(),
+});
+export type SessionView = {
+  id: string;
+  userId: string;
+  machineId: string;
+  runtime: string;
+  title?: string;
+  status: SessionStatusValue;
+  settings: Record<string, unknown>;
+  lastSeq: number;
+  createdAt: string;
+};
+
+export const RunViewSchema = z.looseObject({
+  id: z.string(),
+  sessionId: z.string(),
+  state: z.string(),
+  createdAt: z.string(),
+  endedAt: z.string().optional(),
+});
+export type RunView = { id: string; sessionId: string; state: RunStateValue; createdAt: string; endedAt?: string };
+
+export const ApprovalViewSchema = z.looseObject({
+  id: z.string(),
+  sessionId: z.string(),
+  runId: z.string(),
+  machineId: z.string(),
+  title: z.string(),
+  detail: z.unknown().optional(),
+  decision: z.string().optional(),
+  decidedBy: z.string().optional(),
+  decidedAt: z.string().optional(),
+  createdAt: z.string(),
+});
+export type ApprovalView = {
+  id: string;
+  sessionId: string;
+  runId: string;
+  machineId: string;
+  title: string;
+  detail?: unknown;
+  decision?: 'allow' | 'deny' | (string & {});
+  decidedBy?: string;
+  decidedAt?: string;
+  createdAt: string;
+};
+
+export const MachineViewSchema = z.looseObject({
+  id: z.string(),
+  name: z.string(),
+  os: z.string(),
+  lastSeenAt: z.string(),
+  online: z.boolean(),
+});
+export type MachineView = { id: string; name: string; os: string; lastSeenAt: string; online: boolean };
+
+/** `GET /api/machines` 200 body: the user's machines that are not revoked. */
+export const MachinesListResponseSchema = z.looseObject({ machines: z.array(MachineViewSchema) });
+export type MachinesListResponse = { machines: MachineView[] };
+
+/** `POST /api/sessions` body. */
+export const CreateSessionRequestSchema = z.looseObject({
+  machineId: z.string().min(1),
+  runtime: z.string().min(1),
+  title: z.string().optional(),
+});
+export type CreateSessionRequest = { machineId: string; runtime: string; title?: string };
+/** `POST /api/sessions` 201 body. */
+export const CreateSessionResponseSchema = z.looseObject({ session: SessionViewSchema });
+export type CreateSessionResponse = { session: SessionView };
+
+/** `GET /api/sessions` 200 body: the user's sessions, oldest first. */
+export const SessionsListResponseSchema = z.looseObject({ sessions: z.array(SessionViewSchema) });
+export type SessionsListResponse = { sessions: SessionView[] };
+
+/** Permission levels a run may be started with. Kept closed: an unknown level must not be guessed at. */
+export const RUN_PERMISSIONS = ['read', 'write', 'grant'] as const;
+export type RunPermission = (typeof RUN_PERMISSIONS)[number];
+
+/** `POST /api/sessions/:id/runs` body. Replaying the same `idempotencyKey` answers the run it started. */
+export const StartRunRequestSchema = z.looseObject({
+  prompt: z.string().min(1),
+  permission: z.enum(RUN_PERMISSIONS).optional(),
+  idempotencyKey: z.string().min(1).max(128),
+});
+export type StartRunRequest = { prompt: string; permission?: RunPermission; idempotencyKey: string };
+/** `POST /api/sessions/:id/runs` 202 body. */
+export const StartRunResponseSchema = z.looseObject({ run: RunViewSchema });
+export type StartRunResponse = { run: RunView };
+
+/** `POST /api/runs/:id/cancel` 202 body (the body of the request is ignored). */
+export const CancelRunResponseSchema = z.looseObject({ run: RunViewSchema });
+export type CancelRunResponse = { run: RunView };
+
+/**
+ * `POST /api/approvals/:id/decision` body. Approval ids are unique per machine; `machineId` is needed
+ * only when two of the user's machines used the same approval id.
+ */
+export const DecisionRequestSchema = z.looseObject({
+  decision: z.enum(['allow', 'deny']),
+  machineId: z.string().min(1).optional(),
+});
+export type DecisionRequest = { decision: 'allow' | 'deny'; machineId?: string };
+/** `POST /api/approvals/:id/decision` 200 body. */
+export const DecisionResponseSchema = z.looseObject({ approval: ApprovalViewSchema });
+export type DecisionResponse = { approval: ApprovalView };
+
+/** `GET /api/sessions/:id/events` JSON (long-poll) 200 body; the SSE form sends one event per frame. */
+export const EventsResponseSchema = z.looseObject({ events: z.array(HubEventSchema) });
+export type EventsResponse = { events: HubEvent[] };

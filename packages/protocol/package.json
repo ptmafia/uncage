@@ -21,13 +21,16 @@
     }
   },
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && node scripts/check-web-entry.mjs",
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
     "lint": "eslint ."
   },
   "dependencies": {
     "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   },
   "license": "MIT",
   "repository": {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { RUN_PERMISSIONS } from './api.js';
 import { ErrorBodySchema, ToolDescriptorSchema } from './errors.js';
 
 export type CommandOp =
@@ -19,7 +20,7 @@ export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
     sessionId: z.string(),
     runId: z.string(),
     prompt: z.string(),
-    permission: z.enum(['read', 'write', 'grant']),
+    permission: z.enum(RUN_PERMISSIONS),
     tools: z.array(ToolDescriptorSchema),
   }),
   cancelRun: z.looseObject({ runId: z.string() }),
