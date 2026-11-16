@@ -25,4 +25,4 @@ export { createHub, type Hub, type HubOptions } from './hub.js';
 export type { HubLogger } from './logger.js';
 export { hashToken, machineAuth } from './auth.js';
 export { errorResponse } from './http/errors.js';
-export type { SiteTool } from './tools-types.js';
+export { defineTool, type SiteTool, type ToolContext } from './tools.js';

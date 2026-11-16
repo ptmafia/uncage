@@ -62,7 +62,7 @@ const call = async (method: string, path: string, opts: Parameters<typeof req>[2
 };
 const commands = (machineId = 'm1') => store.tx((t) => t.readCommands(machineId, 0, 1000));
 const events = (sessionId: string) => store.tx((t) => t.readEvents(sessionId, 0, 1000));
-const setRun = (id: string, state: RunState) => store.tx((t) => t.insertRun({ id, sessionId: 's1', state, createdAt: AT }));
+const setRun = (id: string, state: RunState) => store.tx((t) => t.insertRun({ id, sessionId: 's1', state, createdAt: AT, tools: [] }));
 
 /** Parses SSE text into frames; comment lines (`: ping`) become `{ comment }`. */
 function parseSse(text: string): Array<{ id?: string; event?: string; data?: string; comment?: string }> {

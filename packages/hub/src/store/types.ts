@@ -51,6 +51,8 @@ export type RunRecord = {
   state: RunState;
   createdAt: string;
   endedAt?: string;
+  /** Names of the site tools offered to this run (its startRun command); tool calls for other names are refused. */
+  tools: string[];
 };
 
 export type CommandInput = Omit<Command, 'seq'>;
@@ -153,8 +155,17 @@ export interface HubTx {
    * lease has expired at `now` (`leaseUntil <= now`). Returns whether this node now holds it.
    */
   claimToolCall(id: string, node: string, leaseUntil: string, now: string): Promise<boolean>;
-  /** Marks the call done with `result`. Only the first completion wins; later ones return false. */
-  completeToolCall(id: string, result: ToolCallOutcome): Promise<boolean>;
+  /**
+   * Marks the call done with `result`. Only the first completion wins; later ones return false.
+   * With `by`, completes only while `by` holds the claim (`claimedBy = by`): a node whose lease was
+   * taken over cannot complete.
+   */
+  completeToolCall(id: string, result: ToolCallOutcome, by?: string): Promise<boolean>;
+  /**
+   * The machine's calls a node may claim at `now`: pending, or running with an expired lease
+   * (`leaseUntil <= now`). Oldest first, at most `limit` (default 20).
+   */
+  listRunnableToolCalls(machineId: string, now: string, limit?: number): Promise<ToolCallRecord[]>;
 }
 
 export interface HubStore {

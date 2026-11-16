@@ -9,7 +9,7 @@ import type { Hint } from './ingest.js';
 import type { HubLogger } from './logger.js';
 import { eventStream } from './sse.js';
 import { isTerminalRunState, type HubStore, type HubTx, type RunRecord, type SessionRecord } from './store/types.js';
-import type { SiteTool } from './tools-types.js';
+import type { SiteTool } from './tools.js';
 
 export type BrowserApiDeps = {
   store: HubStore;
@@ -79,6 +79,13 @@ export function toolDescriptor(t: SiteTool): ToolDescriptor {
     inputSchema: z.toJSONSchema(t.input, { io: 'input' }),
     ...(t.requiresConfirmation !== undefined ? { requiresConfirmation: t.requiresConfirmation } : {}),
   };
+}
+
+/** A run as the browser sees it: the offered tool names stay internal (the agent got the descriptors). */
+function runView(run: RunRecord): Omit<RunRecord, 'tools'> {
+  const view: Partial<RunRecord> = { ...run };
+  delete view.tools;
+  return view as Omit<RunRecord, 'tools'>;
 }
 
 /** The user's session, else 404 (another user's session is indistinguishable from a missing one). */
@@ -234,12 +241,12 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
             details: { runId: active.id },
           });
         }
-        const record: RunRecord = { id: runId, sessionId: session.id, state: 'queued', createdAt: at };
+        const record: RunRecord = { id: runId, sessionId: session.id, state: 'queued', createdAt: at, tools: tools.map((d) => d.name) };
         await t.insertRun(record);
         return { run: record, hints: [{ log: { kind: 'machine', id: session.machineId }, seq: cmd.seq }] as Hint[] };
       });
       await publishHints(bus, hints, logger);
-      return json(202, { run });
+      return json(202, { run: runView(run) });
     }),
   );
 
@@ -268,7 +275,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         return { run, hints: [{ log: { kind: 'machine', id: session.machineId }, seq: cmd.seq }] as Hint[] };
       });
       await publishHints(bus, hints, logger);
-      return json(202, { run });
+      return json(202, { run: runView(run) });
     }),
   );
 

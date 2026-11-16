@@ -71,7 +71,13 @@ const toSession = (r: Row): SessionRecord =>
 
 const toRun = (r: Row): RunRecord =>
   withOpt(
-    { id: String(r.id), sessionId: String(r.session_id), state: r.state as RunState, createdAt: String(r.created_at) },
+    {
+      id: String(r.id),
+      sessionId: String(r.session_id),
+      state: r.state as RunState,
+      createdAt: String(r.created_at),
+      tools: Array.isArray(r.tools) ? r.tools.map(String) : [],
+    },
     { endedAt: opt(r.ended_at) },
   );
 
@@ -202,13 +208,10 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
     },
 
     async insertRun(r) {
-      await c.query(`INSERT INTO ${t.runs} (id, session_id, state, created_at, ended_at) VALUES ($1, $2, $3, $4, $5)`, [
-        r.id,
-        r.sessionId,
-        r.state,
-        r.createdAt,
-        r.endedAt ?? null,
-      ]);
+      await c.query(
+        `INSERT INTO ${t.runs} (id, session_id, state, created_at, ended_at, tools) VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [r.id, r.sessionId, r.state, r.createdAt, r.endedAt ?? null, json(r.tools)],
+      );
     },
     getRun: (id) => one(`SELECT * FROM ${t.runs} WHERE id = $1`, [id], toRun),
     activeRun: (sessionId) =>
@@ -368,13 +371,23 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
       );
       return rows.length > 0;
     },
-    async completeToolCall(id, result) {
+    async completeToolCall(id, result, by) {
       const { rows } = await c.query(
-        `UPDATE ${t.toolCalls} SET state = 'done', outcome = $2::jsonb WHERE id = $1 AND state <> 'done' RETURNING id`,
-        [id, json(result)],
+        `UPDATE ${t.toolCalls} SET state = 'done', outcome = $2::jsonb
+         WHERE id = $1 AND state <> 'done' AND ($3::text IS NULL OR claimed_by = $3::text) RETURNING id`,
+        [id, json(result), by ?? null],
       );
       return rows.length > 0;
     },
+    listRunnableToolCalls: (machineId, now, limit = 20) =>
+      all(
+        `SELECT ${withAbsent('input')} FROM ${t.toolCalls}
+         WHERE machine_id = $1 AND state <> 'done'
+           AND (state = 'pending' OR lease_until IS NULL OR lease_until::timestamptz <= $2::timestamptz)
+         ORDER BY created_at, id LIMIT $3`,
+        [machineId, now, limit],
+        toToolCall,
+      ),
   };
 }
 

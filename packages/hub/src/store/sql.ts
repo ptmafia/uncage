@@ -123,7 +123,12 @@ export function migrations(t: Tables): string[][] {
       )`,
       `CREATE INDEX ${t.toolCalls}_run_idx ON ${t.toolCalls} (run_id)`,
     ],
+    [
+      // Names of the site tools the run's startRun offered; a call to any other name is refused.
+      `ALTER TABLE ${t.runs} ADD COLUMN tools jsonb NOT NULL DEFAULT '[]'::jsonb`,
+      `CREATE INDEX ${t.toolCalls}_runnable_idx ON ${t.toolCalls} (machine_id, created_at) WHERE state <> 'done'`,
+    ],
   ];
 }
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;

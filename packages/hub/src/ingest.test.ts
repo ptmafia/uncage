@@ -25,8 +25,8 @@ beforeEach(async () => {
     const s = { userId: 'u1', runtime: 'claude', status: 'pending' as const, settings: {}, lastSeq: 0, createdAt: AT };
     await t.insertSession({ ...s, id: 's1', machineId: 'm1' });
     await t.insertSession({ ...s, id: 's2', machineId: 'm2' });
-    await t.insertRun({ id: 'r1', sessionId: 's1', state: 'queued', createdAt: AT });
-    await t.insertRun({ id: 'r2', sessionId: 's2', state: 'queued', createdAt: AT });
+    await t.insertRun({ id: 'r1', sessionId: 's1', state: 'queued', createdAt: AT, tools: [] });
+    await t.insertRun({ id: 'r2', sessionId: 's2', state: 'queued', createdAt: AT, tools: [] });
   });
 });
 afterEach(() => store.close());
@@ -44,7 +44,7 @@ describe('ingestReports', () => {
     expect(got.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
     expect(got.map((e) => (e.payload as { text: string }).text)).toEqual(['t1', 't2', 't3', 't4']);
     // a fully duplicate batch changes nothing and publishes nothing
-    expect(await run(2, [ev(3), ev(4)])).toEqual({ cursor: 4, skipped: 0, hints: [] });
+    expect(await run(2, [ev(3), ev(4)])).toEqual({ cursor: 4, skipped: 0, hints: [], toolCalls: [] });
     expect(await events()).toHaveLength(4);
   });
 
@@ -113,7 +113,7 @@ describe('ingestReports', () => {
     expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('completed');
     // The hub is the authority on run state: a refused transition is not appended.
     const refused = await run(2, [ev(3, 'run.failed', { runId: 'r1', error: { code: 'internal', message: 'x' } }, { runId: 'r1' })]);
-    expect(refused).toMatchObject({ cursor: 3, skipped: 1, hints: [] });
+    expect(refused).toMatchObject({ cursor: 3, skipped: 1, hints: [], toolCalls: [] });
     expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('completed');
     expect((await events()).map((e) => e.type)).toEqual(['run.started', 'run.completed']);
   });
@@ -168,13 +168,23 @@ describe('ingestReports', () => {
     expect(await events()).toEqual([]);
   });
 
-  it('toolCall inserts a pending tool call', async () => {
-    const tc = { seq: 1, at: AT, kind: 'toolCall', toolCallId: 'tc1', sessionId: 's1', runId: 'r1', name: 'echo', input: { q: 1 } };
-    const r = await run(0, [tc]);
-    expect(r.skipped).toBe(0);
+  it('toolCall inserts a pending tool call when the run was offered the tool', async () => {
+    await store.tx((t) => t.insertRun({ id: 'r3', sessionId: 's1', state: 'running', createdAt: AT, tools: ['echo'] }));
+    const tc = { seq: 1, at: AT, kind: 'toolCall', toolCallId: 'tc1', sessionId: 's1', runId: 'r3', name: 'echo', input: { q: 1 } };
+    const r = await store.tx((t) => ingestReports(t, machine, 0, [tc, { ...tc, seq: 2 }], { tools: new Set(['echo']) }));
+    expect(r).toMatchObject({ skipped: 0, hints: [], toolCalls: ['tc1'] });
     expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({
-      id: 'tc1', sessionId: 's1', runId: 'r1', machineId: 'm1', name: 'echo', input: { q: 1 }, state: 'pending',
+      id: 'tc1', sessionId: 's1', runId: 'r3', machineId: 'm1', name: 'echo', input: { q: 1 }, state: 'pending',
     });
+  });
+
+  it('toolCall for a tool the run was not offered is answered tool_not_offered in the same transaction', async () => {
+    const tc = { seq: 1, at: AT, kind: 'toolCall', toolCallId: 'tc1', sessionId: 's1', runId: 'r1', name: 'echo', input: { q: 1 } };
+    const r = await store.tx((t) => ingestReports(t, machine, 0, [tc], { tools: new Set(['echo']) }));
+    const cmds = await store.tx((t) => t.readCommands('m1', 0, 10));
+    expect(cmds).toEqual([{ seq: 1, id: 'tool:tc1', op: 'toolResult', at: expect.any(String), args: { toolCallId: 'tc1', ok: false, error: { code: 'tool_not_offered', message: expect.any(String) } } }]);
+    expect(r).toMatchObject({ skipped: 0, toolCalls: [], hints: [{ log: { kind: 'machine', id: 'm1' }, seq: 1 }] });
+    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', outcome: { ok: false, error: { code: 'tool_not_offered' } } });
   });
 
   it('toolCall needs a run of the same session', async () => {
@@ -242,7 +252,7 @@ describe('ingest (transaction + CAS retry)', () => {
 
   it('answers with the stored cursor and applies nothing when the CAS loses twice', async () => {
     const r = await ingest(losingCas(store, 2), machine, 0, [ev(1), ev(2)]);
-    expect(r).toEqual({ cursor: 0, skipped: 0, hints: [] });
+    expect(r).toEqual({ cursor: 0, skipped: 0, hints: [], toolCalls: [] });
     expect(await events()).toEqual([]);
   });
 });

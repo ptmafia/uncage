@@ -5,7 +5,7 @@ import { HubHttpError, errorResponse } from './http/errors.js';
 import { createRouter } from './http/router.js';
 import { silentLogger, type HubLogger } from './logger.js';
 import type { HubStore } from './store/types.js';
-import type { SiteTool } from './tools-types.js';
+import { createToolRunner, type SiteTool } from './tools.js';
 
 export type HubOptions = {
   publicUrl: string;
@@ -13,12 +13,19 @@ export type HubOptions = {
   store: HubStore;
   bus?: Bus | 'poll';
   getUser: (req: Request) => Promise<{ id: string } | null>;
+  /** Site tools offered to every run. Names must be unique. */
   tools?: SiteTool[];
   longPollMs?: number;
   streamMaxMs?: number;
   pollIntervalMs?: number;
+  /** Identifies this node when claiming tool calls. Default: random per hub. */
   nodeId?: string;
   now?: () => Date;
+  /**
+   * Keeps background work (site tool handlers) alive after the response is sent, e.g. Vercel's
+   * `waitUntil` or a Workers `ctx.waitUntil`. Without it the hub tracks the work itself.
+   */
+  waitUntil?: (p: Promise<unknown>) => void;
   /** Receives what the hub tolerated (skipped agent reports, failed bus hints). Default: silent. */
   logger?: HubLogger;
 };
@@ -26,8 +33,13 @@ export type HubOptions = {
 export type Hub = {
   /** null = not a hub route. */
   handle(req: Request): Promise<Response | null>;
+  /** Resolves when all background work started so far (site tool calls) has settled. */
+  idle(): Promise<void>;
+  /** Waits (up to 5 s) for background work, then stops the hub's own bus. */
   close(): Promise<void>;
 };
+
+const CLOSE_IDLE_MS = 5_000;
 
 export function createHub(opts: HubOptions): Hub {
   const basePath = (opts.basePath ?? '/uncage').replace(/\/+$/, '');
@@ -52,8 +64,18 @@ export function createHub(opts: HubOptions): Hub {
   const pollIntervalMs = opts.pollIntervalMs ?? 1_000;
   const now = opts.now ?? (() => new Date());
 
+  const toolRunner = createToolRunner({
+    store,
+    bus,
+    tools: opts.tools ?? [],
+    nodeId: opts.nodeId ?? `node_${crypto.randomUUID()}`,
+    now,
+    logger,
+    ...(opts.waitUntil ? { waitUntil: opts.waitUntil } : {}),
+  });
+
   const router = createRouter(basePath);
-  registerAgentRoutes(router, { store, bus, longPollMs, pollIntervalMs, now, logger });
+  registerAgentRoutes(router, { store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner });
   registerBrowserRoutes(router, {
     store,
     bus,
@@ -84,7 +106,11 @@ export function createHub(opts: HubOptions): Hub {
         return errorResponse(500, { code: 'internal', message: 'Internal error' });
       }
     },
+    idle: () => toolRunner.idle(),
     async close() {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([toolRunner.idle(), new Promise<void>((r) => (timer = setTimeout(r, CLOSE_IDLE_MS)))]);
+      clearTimeout(timer);
       if (ownsBus) await bus.close();
     },
   };

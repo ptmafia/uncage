@@ -2,14 +2,17 @@ import { EVENT_TYPE_PATTERN, parseEvent, parseReport, type HubEvent, type Report
 import { logKey, type LogRef } from './bus/index.js';
 import { HubHttpError } from './http/errors.js';
 import { silentLogger, type HubLogger } from './logger.js';
-import type { HubStore, HubTx, MachineRecord, RunRecord, RunState, SessionRecord } from './store/types.js';
+import type { HubStore, HubTx, MachineRecord, RunRecord, RunState, SessionRecord, ToolCallRecord } from './store/types.js';
+import { refuseUnoffered } from './tools.js';
 
 /** "Log `log` reached `seq`": published on the bus after the ingest transaction commits. */
 export type Hint = { log: LogRef; seq: number };
 
-export type IngestResult = { cursor: number; skipped: number; hints: Hint[] };
+/** `toolCalls`: ids of tool calls inserted by this batch that are runnable (run them after commit). */
+export type IngestResult = { cursor: number; skipped: number; hints: Hint[]; toolCalls: string[] };
 
-export type IngestOptions = { now?: string; logger?: HubLogger };
+/** `tools`: names of the site tools registered on this hub (default none: every tool call is refused). */
+export type IngestOptions = { now?: string; logger?: HubLogger; tools?: ReadonlySet<string> };
 
 /** How each run lifecycle event moves its run. Terminal runs never move (see `transitionRun`). */
 const RUN_TRANSITIONS: Record<string, { from: RunState[]; to: RunState }> = {
@@ -31,6 +34,8 @@ type Ctx = {
   logger: HubLogger;
   hints: Map<string, Hint>;
   skipped: number;
+  tools: ReadonlySet<string>;
+  toolCalls: string[];
 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -85,7 +90,7 @@ export async function ingestReports(
     fresh.push(raw);
     next++;
   });
-  if (fresh.length === 0) return { cursor, skipped: 0, hints: [] };
+  if (fresh.length === 0) return { cursor, skipped: 0, hints: [], toolCalls: [] };
 
   const to = next - 1;
   if (!(await t.advanceReportCursor(machine.id, cursor, to))) throw new CursorMoved();
@@ -97,9 +102,11 @@ export async function ingestReports(
     logger: opts.logger ?? silentLogger,
     hints: new Map(),
     skipped: 0,
+    tools: opts.tools ?? new Set(),
+    toolCalls: [],
   };
   for (const raw of fresh) await applyReport(ctx, raw);
-  return { cursor: to, skipped: ctx.skipped, hints: [...ctx.hints.values()] };
+  return { cursor: to, skipped: ctx.skipped, hints: [...ctx.hints.values()], toolCalls: ctx.toolCalls };
 }
 
 /**
@@ -122,7 +129,7 @@ export async function ingest(
     }
   }
   const cursor = await store.tx((t) => t.getReportCursor(machine.id));
-  return { cursor, skipped: 0, hints: [] };
+  return { cursor, skipped: 0, hints: [], toolCalls: [] };
 }
 
 function skip(ctx: Ctx, raw: unknown, reason: string): void {
@@ -165,21 +172,33 @@ async function applyReport(ctx: Ctx, raw: unknown): Promise<void> {
     case 'toolCall': {
       const session = await ownSession(ctx, r.sessionId);
       if (!session) return skip(ctx, raw, `session ${r.sessionId} is not this machine's`);
-      if (!(await sessionRun(ctx, session, r.runId))) return skip(ctx, raw, `run ${r.runId} is not in session ${session.id}`);
-      // Handlers run in Task 11; until then the call is only recorded.
-      await ctx.t.insertToolCall({
-        id: r.toolCallId,
-        sessionId: session.id,
-        runId: r.runId,
-        machineId: ctx.machine.id,
-        name: r.name,
-        input: r.input,
-        state: 'pending',
-        createdAt: ctx.now,
-      });
-      return;
+      const run = await sessionRun(ctx, session, r.runId);
+      if (!run) return skip(ctx, raw, `run ${r.runId} is not in session ${session.id}`);
+      return applyToolCall(ctx, run, r);
     }
   }
+}
+
+/**
+ * Records the call once (a repeated report of the same id changes nothing). A call whose tool the
+ * run was not offered, or that this hub does not register, is answered `tool_not_offered` in this
+ * transaction; any other is left pending for `runToolCall` after commit.
+ */
+async function applyToolCall(ctx: Ctx, run: RunRecord, r: Extract<Report, { kind: 'toolCall' }>): Promise<void> {
+  const call: ToolCallRecord = {
+    id: r.toolCallId,
+    sessionId: run.sessionId,
+    runId: run.id,
+    machineId: ctx.machine.id,
+    name: r.name,
+    input: r.input,
+    state: 'pending',
+    createdAt: ctx.now,
+  };
+  if ((await ctx.t.insertToolCall(call)) === 'exists') return;
+  const seq = await refuseUnoffered(ctx.t, call, run.tools, ctx.tools, ctx.now);
+  if (seq === null) ctx.toolCalls.push(call.id);
+  else hint(ctx, { kind: 'machine', id: ctx.machine.id }, seq);
 }
 
 /** The run when it exists and belongs to `session`, else null. */

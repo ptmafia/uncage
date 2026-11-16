@@ -7,6 +7,7 @@ import type { RouteContext, Router } from './http/router.js';
 import { ingest, type Hint } from './ingest.js';
 import type { HubLogger } from './logger.js';
 import type { HubStore, MachineRecord } from './store/types.js';
+import type { ToolRunner } from './tools.js';
 
 export type AgentApiDeps = {
   store: HubStore;
@@ -15,6 +16,7 @@ export type AgentApiDeps = {
   pollIntervalMs: number;
   now: () => Date;
   logger: HubLogger;
+  toolRunner: ToolRunner;
 };
 
 /** Presence writes are batched: `lastSeenAt` moves at most once per this interval. */
@@ -138,8 +140,10 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
       if (body.reports.length > MAX_REPORTS) {
         throw new HubHttpError(413, { code: 'invalid_request', message: `At most ${MAX_REPORTS} reports per request` });
       }
-      const result = await ingest(store, machine, body.from, body.reports, { now: nowIso(), logger });
+      const result = await ingest(store, machine, body.from, body.reports, { now: nowIso(), logger, tools: deps.toolRunner.names });
       await publishHints(bus, result.hints, logger);
+      // Tool handlers run after commit, in the background; this also retries the machine's expired leases.
+      deps.toolRunner.afterIngest(machine.id, result.toolCalls);
       return json(200, { cursor: result.cursor, skipped: result.skipped });
     }),
   );

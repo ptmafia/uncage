@@ -37,6 +37,7 @@ export const runFixture = (over: Partial<RunRecord> = {}): RunRecord => ({
   sessionId: 's1',
   state: 'queued',
   createdAt: iso(),
+  tools: [],
   ...over,
 });
 
@@ -465,6 +466,51 @@ export function hubStoreContract(make: StoreFactory): void {
       // Completed is final, even long after the lease.
       expect(await store.tx((t) => t.claimToolCall('tc1', 'node-c', lease(999_999), iso(500_000)))).toBe(false);
       expect(await store.tx((t) => t.completeToolCall('missing', outcome))).toBe(false);
+    });
+
+    it('runs record their offered tool names', async () => {
+      await seed();
+      await store.tx((t) => t.insertRun(runFixture({ id: 'r2', tools: ['web_search', 'lookup'] })));
+      expect(await store.tx((t) => t.getRun('r2'))).toEqual(runFixture({ id: 'r2', tools: ['web_search', 'lookup'] }));
+      expect((await store.tx((t) => t.getRun('r1')))?.tools).toEqual([]);
+    });
+
+    it('completeToolCall with `by` only completes for the current claimant', async () => {
+      await store.tx((t) => t.insertToolCall(toolCallFixture()));
+      const outcome = { ok: true, result: 1 };
+      expect(await store.tx((t) => t.completeToolCall('tc1', outcome, 'node-a'))).toBe(false); // unclaimed
+      await store.tx((t) => t.claimToolCall('tc1', 'node-a', lease(30_000), iso(0)));
+      await store.tx((t) => t.claimToolCall('tc1', 'node-b', lease(90_000), iso(30_000)));
+      expect(await store.tx((t) => t.completeToolCall('tc1', outcome, 'node-a'))).toBe(false);
+      expect((await store.tx((t) => t.getToolCall('tc1')))?.state).toBe('running');
+      expect(await store.tx((t) => t.completeToolCall('tc1', outcome, 'node-b'))).toBe(true);
+      expect(await store.tx((t) => t.completeToolCall('tc1', outcome, 'node-b'))).toBe(false);
+      expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', outcome });
+    });
+
+    it('listRunnableToolCalls: pending or lease-expired calls of one machine, oldest first, at most limit', async () => {
+      await store.tx(async (t) => {
+        await t.insertToolCall(toolCallFixture({ id: 'p2', createdAt: iso(2) }));
+        await t.insertToolCall(toolCallFixture({ id: 'p1', createdAt: iso(1) }));
+        await t.insertToolCall(toolCallFixture({ id: 'held', createdAt: iso(0) }));
+        await t.claimToolCall('held', 'node-a', lease(30_000), iso(0));
+        await t.insertToolCall(toolCallFixture({ id: 'expired', createdAt: iso(3) }));
+        await t.claimToolCall('expired', 'node-a', lease(10_000), iso(0));
+        await t.insertToolCall(toolCallFixture({ id: 'done', createdAt: iso(0) }));
+        await t.completeToolCall('done', { ok: true });
+        await t.insertToolCall(toolCallFixture({ id: 'other', machineId: 'm2', createdAt: iso(0) }));
+        for (let i = 0; i < 25; i++) {
+          await t.insertToolCall(toolCallFixture({ id: `bulk${String(i).padStart(2, '0')}`, machineId: 'm3', createdAt: iso(100 + i) }));
+        }
+      });
+      const ids = async (machineId: string, now: string, limit?: number) =>
+        (await store.tx((t) => t.listRunnableToolCalls(machineId, now, limit))).map((c) => c.id);
+      expect(await ids('m1', iso(20_000))).toEqual(['p1', 'p2', 'expired']);
+      expect(await ids('m1', iso(30_000))).toEqual(['held', 'p1', 'p2', 'expired']);
+      expect(await ids('m1', iso(5_000))).toEqual(['p1', 'p2']);
+      expect(await ids('m1', iso(20_000), 2)).toEqual(['p1', 'p2']);
+      expect(await ids('m3', iso(0))).toHaveLength(20);
+      expect(await store.tx((t) => t.listRunnableToolCalls('m1', iso(20_000)))).toContainEqual(toolCallFixture({ id: 'p1', createdAt: iso(1) }));
     });
 
     it('tool call claim: one winner under 10 concurrent claims', async () => {
