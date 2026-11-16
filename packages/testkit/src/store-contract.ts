@@ -248,6 +248,13 @@ export function hubStoreContract(make: StoreFactory): void {
       await expect(store.tx((t) => t.insertMachine(machineFixture({ id: 'm9' })))).rejects.toThrow();
     });
 
+    it('lockMachine returns the machine row, or null when unknown', async () => {
+      const m1 = machineFixture();
+      await store.tx((t) => t.insertMachine(m1));
+      expect(await store.tx((t) => t.lockMachine('m1'))).toEqual(m1);
+      expect(await store.tx((t) => t.lockMachine('zzz'))).toBeNull();
+    });
+
     it('touchMachine skips writes inside minIntervalMs', async () => {
       await store.tx((t) => t.insertMachine(machineFixture()));
       const seen = async () => (await store.tx((t) => t.getMachine('m1')))?.lastSeenAt;

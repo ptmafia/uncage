@@ -98,6 +98,8 @@ export interface HubTx {
   findMachineByTokenHash(tokenHash: string): Promise<MachineRecord | null>;
   listMachines(userId: string): Promise<MachineRecord[]>;
   updateMachine(id: string, patch: MachinePatch): Promise<void>;
+  /** The machine row taken `FOR UPDATE` (held until the tx ends), or null when unknown. Lock order: machine before session. */
+  lockMachine(id: string): Promise<MachineRecord | null>;
   /** Writes `lastSeenAt = at` only when the stored value is older than `at - minIntervalMs` (batched presence). */
   touchMachine(id: string, at: string, minIntervalMs: number): Promise<void>;
 

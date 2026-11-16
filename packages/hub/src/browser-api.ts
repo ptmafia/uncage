@@ -1,5 +1,6 @@
 import type { HubEvent, ToolDescriptor } from '@uncage/protocol';
 import { z } from 'zod';
+import { decide } from './approvals.js';
 import { publishHints } from './agent-api.js';
 import { waitForLog, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse, jsonResponse as json, readJson } from './http/errors.js';
@@ -30,6 +31,7 @@ export const ONLINE_WINDOW_MS = 60_000;
 export const EVENT_BATCH = 500;
 const SESSION_BODY_BYTES = 64 * 1024;
 const RUN_BODY_BYTES = 1024 * 1024;
+const DECISION_BODY_BYTES = 4 * 1024;
 
 const CreateSessionSchema = z.looseObject({
   machineId: z.string().min(1),
@@ -41,6 +43,8 @@ const StartRunSchema = z.looseObject({
   permission: z.enum(['read', 'write', 'grant']).optional(),
   idempotencyKey: z.string().min(1).max(128),
 });
+
+const DecisionSchema = z.looseObject({ decision: z.enum(['allow', 'deny']) });
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const r = schema.safeParse(value);
@@ -87,7 +91,7 @@ async function ownSession(t: HubTx, userId: string, sessionId: string): Promise<
 /**
  * Registers the browser API (all routes need `getUser`):
  * `GET /api/machines`, `POST|GET /api/sessions`, `POST /api/sessions/:id/runs`,
- * `POST /api/runs/:id/cancel`, `GET /api/sessions/:id/events` (SSE or JSON long-poll).
+ * `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`, `GET /api/sessions/:id/events` (SSE or JSON long-poll).
  *
  * Lock order in every transaction: the machine row (taken by `appendCommand`) before any session
  * row (taken by `insertSession` / `appendEvent`), the same order agent report ingest uses, so the
@@ -265,6 +269,25 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
       });
       await publishHints(bus, hints, logger);
       return json(202, { run });
+    }),
+  );
+
+  router.add(
+    'POST',
+    '/api/approvals/:id/decision',
+    authed(async ({ req, params }, userId) => {
+      const { decision } = parse(DecisionSchema, await readJson(req, DECISION_BODY_BYTES));
+      const r = await store.tx((t) => decide(t, params.id!, decision, userId, deps.now()));
+      if (r.outcome === 'missing') throw notFound('Approval');
+      if (r.outcome === 'lost') {
+        throw new HubHttpError(409, {
+          code: 'approval_already_decided',
+          message: `Approval ${r.approval.id} was already decided`,
+          details: { decision: r.approval.decision },
+        });
+      }
+      await publishHints(bus, r.hints, logger);
+      return json(200, { approval: r.approval });
     }),
   );
 

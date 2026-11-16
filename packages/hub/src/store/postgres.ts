@@ -157,6 +157,7 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
       );
     },
     getMachine: (id) => one(`SELECT * FROM ${t.machines} WHERE id = $1`, [id], toMachine),
+    lockMachine: (id) => one(`SELECT * FROM ${t.machines} WHERE id = $1 FOR UPDATE`, [id], toMachine),
     findMachineByTokenHash: (h) => one(`SELECT * FROM ${t.machines} WHERE token_hash = $1`, [h], toMachine),
     listMachines: (userId) =>
       all(`SELECT * FROM ${t.machines} WHERE user_id = $1 ORDER BY created_at, id`, [userId], toMachine),

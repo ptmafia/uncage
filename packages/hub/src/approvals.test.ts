@@ -1,0 +1,90 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { memoryBus } from './bus/index.js';
+import { createHub, type Hub, type HubOptions } from './hub.js';
+import { pgliteHubStore } from './node/index.js';
+import type { HubStore } from './store/types.js';
+import { insertMachineWithToken } from './test-helpers.js';
+
+const AT = '2026-11-16T00:00:00.000Z';
+const NOW = new Date('2026-11-16T12:00:00.000Z');
+const base = { agentVersion: '1.0.0', protocol: [1, 0] as const, createdAt: AT, lastSeenAt: AT };
+const getUser: HubOptions['getUser'] = async (req) => {
+  const id = req.headers.get('x-user');
+  return id ? { id } : null;
+};
+
+type DecideJson = { code?: string; details?: { decision?: string }; approval: { decision?: string } };
+let store: HubStore;
+let hubs: Hub[];
+const make = () =>
+  createHub({ publicUrl: 'https://site.test', getUser, store, bus: memoryBus(), now: () => NOW, longPollMs: 50, pollIntervalMs: 20 });
+const decide = async (hub: Hub, id: string, body: unknown, user: string | null = 'u1') => {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (user) headers['x-user'] = user;
+  const res = (await hub.handle(
+    new Request(`https://site.test/uncage/api/approvals/${id}/decision`, {
+      method: 'POST',
+      headers,
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    }),
+  ))!;
+  return { status: res.status, json: (await res.json()) as DecideJson };
+};
+const commands = () => store.tx((t) => t.readCommands('m1', 0, 100));
+
+beforeEach(async () => {
+  store = await pgliteHubStore({});
+  await insertMachineWithToken(store, 'tok1', { ...base, id: 'm1', userId: 'u1', name: 'laptop', os: 'linux' });
+  await insertMachineWithToken(store, 'tok2', { ...base, id: 'm2', userId: 'u1', name: 'old', os: 'linux', revokedAt: AT });
+  await store.tx(async (t) => {
+    await t.insertSession({ id: 's1', userId: 'u1', machineId: 'm1', runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT });
+    await t.insertSession({ id: 's2', userId: 'u1', machineId: 'm2', runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT });
+    await t.insertApproval({ id: 'a1', sessionId: 's1', runId: 'r1', machineId: 'm1', title: 'Run rm', createdAt: AT });
+    await t.insertApproval({ id: 'a2', sessionId: 's2', runId: 'r2', machineId: 'm2', title: 'x', createdAt: AT });
+  });
+  hubs = [make(), make()];
+});
+afterEach(async () => {
+  for (const h of hubs) await h.close();
+  await store.close();
+});
+
+describe('approvals', () => {
+  it('concurrent decisions: one winner, one command', async () => {
+    const out = await Promise.all(
+      Array.from({ length: 10 }, (_, i) => decide(hubs[i % 2]!, 'a1', { decision: i % 3 ? 'allow' : 'deny' })),
+    );
+    expect(out.filter((r) => r.status === 200)).toHaveLength(1);
+    const lost = out.filter((r) => r.status === 409);
+    expect(lost).toHaveLength(9);
+    const winner = out.find((r) => r.status === 200)!.json.approval;
+    for (const r of lost) {
+      expect(r.json.code).toBe('approval_already_decided');
+      expect(r.json.details?.decision).toBe(winner.decision);
+    }
+    const cmds = (await commands()).filter((c) => c.op === 'decide');
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0]).toMatchObject({ id: 'decide:a1', args: { approvalId: 'a1', decision: winner.decision } });
+    const evs = (await store.tx((t) => t.readEvents('s1', 0, 100))).filter((e) => e.type === 'approval.resolved');
+    expect(evs).toHaveLength(1);
+    expect(evs[0]!.payload).toMatchObject({ approvalId: 'a1', decision: winner.decision, decidedBy: 'u1' });
+  });
+
+  it('a decision for another user’s approval is 404', async () => {
+    expect((await decide(hubs[0]!, 'a1', { decision: 'allow' }, 'u2')).status).toBe(404);
+    expect((await decide(hubs[0]!, 'nope', { decision: 'allow' })).status).toBe(404);
+    expect((await decide(hubs[0]!, 'a1', { decision: 'allow' }, null)).status).toBe(401);
+    expect(await commands()).toEqual([]);
+  });
+
+  it('rejects an invalid decision with 400', async () => {
+    for (const body of [{}, { decision: 'maybe' }, '{nope']) {
+      expect((await decide(hubs[0]!, 'a1', body)).status).toBe(400);
+    }
+    expect(await commands()).toEqual([]);
+  });
+
+  it('a revoked machine’s approval is 404', async () => {
+    expect((await decide(hubs[0]!, 'a2', { decision: 'allow' })).status).toBe(404);
+  });
+});
