@@ -20,3 +20,4 @@ export {
   type ToolCallRecord,
   type ToolCallState,
 } from './store/types.js';
+export { memoryBus, pollBus, postgresBus, waitForLog, type Bus, type LogRef, type PgListen } from './bus/index.js';
