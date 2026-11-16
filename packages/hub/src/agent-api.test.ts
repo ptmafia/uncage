@@ -197,6 +197,75 @@ describe('POST /agent/reports', () => {
   });
 });
 
+describe('presence', () => {
+  it('is touched even when the request is refused', async () => {
+    const seen = async () => (await store.tx((t) => t.getMachine('m1')))!.lastSeenAt;
+    const cases: Array<[string, string, unknown, number]> = [
+      ['POST', '/agent/hello', helloBody({ min: [9, 0], max: [9, 0] } as never), 409],
+      ['POST', '/agent/hello', { nope: true }, 400],
+      ['GET', '/agent/commands?after=-1', undefined, 400],
+      ['POST', '/agent/reports', { from: 9, reports: [] }, 409],
+      ['POST', '/agent/reports', '{bad', 400],
+    ];
+    for (const [i, [method, path, body, status]] of cases.entries()) {
+      const at = new Date(NOW.getTime() + i * 60_000);
+      await hub.close();
+      hub = make({ now: () => at });
+      expect((await call(method, path, body)).status).toBe(status);
+      expect(await seen()).toBe(at.toISOString());
+    }
+  });
+});
+
+describe('POST /agent/reports limits', () => {
+  it('refuses more than 1000 reports with 413', async () => {
+    const r = await call('POST', '/agent/reports', { from: 0, reports: Array.from({ length: 1001 }, (_, i) => ev(i + 1)) });
+    expect(r.status).toBe(413);
+    expect(r.json.code).toBe('invalid_request');
+    expect(await store.tx((t) => t.getReportCursor('m1'))).toBe(0);
+    const ok = await call('POST', '/agent/reports', { from: 0, reports: Array.from({ length: 1000 }, (_, i) => ev(i + 1)) });
+    expect(ok.json).toEqual({ cursor: 1000, skipped: 0 });
+  });
+
+  it('refuses a body over 4 MiB with 413, by Content-Length and by bytes read', async () => {
+    const big = JSON.stringify({ from: 0, reports: [{ ...ev(1), payload: { messageId: 'x', chunkIndex: 1, text: 'a'.repeat(4 * 1024 * 1024) } }] });
+    const byLength = await call('POST', '/agent/reports', big);
+    expect(byLength.status).toBe(413);
+    expect(byLength.json.code).toBe('invalid_request');
+
+    // A declared Content-Length over the limit is refused before the (small) body is read.
+    const declared = await call('POST', '/agent/reports', { from: 0, reports: [ev(1)] }, {
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json', 'content-length': String(4 * 1024 * 1024 + 1) },
+    });
+    expect(declared.status).toBe(413);
+    expect(await store.tx((t) => t.getReportCursor('m1'))).toBe(0);
+
+    // A streamed body carries no Content-Length: the limit must hold on the bytes actually read.
+    const bytes = new TextEncoder().encode(big);
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        for (let i = 0; i < bytes.length; i += 64 * 1024) c.enqueue(bytes.slice(i, i + 64 * 1024));
+        c.close();
+      },
+    });
+    const req = new Request('https://site.test/uncage/agent/reports', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: stream,
+      duplex: 'half',
+    } as RequestInit);
+    expect(req.headers.get('content-length')).toBeNull();
+    const res = (await hub.handle(req))!;
+    expect(res.status).toBe(413);
+    expect(((await res.json()) as { code: string }).code).toBe('invalid_request');
+
+    // Just under the limit is accepted.
+    const fits = JSON.stringify({ from: 0, reports: [{ ...ev(1), payload: { messageId: 'x', chunkIndex: 1, text: 'a'.repeat(4 * 1024 * 1024 - 300) } }] });
+    expect(new TextEncoder().encode(fits).length).toBeLessThanOrEqual(4 * 1024 * 1024);
+    expect((await call('POST', '/agent/reports', fits)).json).toEqual({ cursor: 1, skipped: 0 });
+  });
+});
+
 describe('machine auth', () => {
   it('revoked machine gets 401', async () => {
     expect((await call('POST', '/agent/hello', helloBody())).status).toBe(200);

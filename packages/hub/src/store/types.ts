@@ -135,7 +135,8 @@ export interface HubTx {
   /** Compare-and-set: moves the cursor to `to` only if it is exactly `from`. Returns whether it moved. */
   advanceReportCursor(machineId: string, from: number, to: number): Promise<boolean>;
 
-  insertApproval(a: ApprovalRecord): Promise<void>;
+  /** Inserts the approval unless one with this id exists (then nothing changes). */
+  insertApproval(a: ApprovalRecord): Promise<'inserted' | 'exists'>;
   getApproval(id: string): Promise<ApprovalRecord | null>;
   /** Records the decision only if none exists yet: exactly one caller ever gets `'won'`. */
   decideApproval(id: string, decision: ApprovalDecision, by: string, at: string): Promise<'won' | 'lost' | 'missing'>;

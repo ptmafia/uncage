@@ -2,7 +2,7 @@ import { parseEvent, parseReport, type HubEvent, type Report } from '@uncage/pro
 import { logKey, type LogRef } from './bus/index.js';
 import { HubHttpError } from './http/errors.js';
 import { silentLogger, type HubLogger } from './logger.js';
-import type { HubStore, HubTx, MachineRecord, RunState, SessionRecord } from './store/types.js';
+import type { HubStore, HubTx, MachineRecord, RunRecord, RunState, SessionRecord } from './store/types.js';
 
 /** "Log `log` reached `seq`": published on the bus after the ingest transaction commits. */
 export type Hint = { log: LogRef; seq: number };
@@ -103,7 +103,7 @@ export async function ingestReports(
 }
 
 /**
- * One POST: `ingestReports` in a single transaction (with the presence touch). When a concurrent POST
+ * One POST: `ingestReports` in a single transaction. When a concurrent POST
  * from the same machine wins the cursor, retries once against the new cursor; if it loses again,
  * applies nothing and answers the stored cursor so the agent resends from there.
  */
@@ -114,13 +114,9 @@ export async function ingest(
   reports: readonly unknown[],
   opts: IngestOptions = {},
 ): Promise<IngestResult> {
-  const now = opts.now ?? new Date().toISOString();
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      return await store.tx(async (t) => {
-        await t.touchMachine(machine.id, now, 30_000);
-        return ingestReports(t, machine, from, reports, { ...opts, now });
-      });
+      return await store.tx((t) => ingestReports(t, machine, from, reports, opts));
     } catch (e) {
       if (!(e instanceof CursorMoved)) throw e;
     }
@@ -169,6 +165,7 @@ async function applyReport(ctx: Ctx, raw: unknown): Promise<void> {
     case 'toolCall': {
       const session = await ownSession(ctx, r.sessionId);
       if (!session) return skip(ctx, raw, `session ${r.sessionId} is not this machine's`);
+      if (!(await sessionRun(ctx, session, r.runId))) return skip(ctx, raw, `run ${r.runId} is not in session ${session.id}`);
       // Handlers run in Task 11; until then the call is only recorded.
       await ctx.t.insertToolCall({
         id: r.toolCallId,
@@ -185,6 +182,12 @@ async function applyReport(ctx: Ctx, raw: unknown): Promise<void> {
   }
 }
 
+/** The run when it exists and belongs to `session`, else null. */
+async function sessionRun(ctx: Ctx, session: SessionRecord, runId: string | undefined): Promise<RunRecord | null> {
+  const run = runId === undefined ? null : await ctx.t.getRun(runId);
+  return run && run.sessionId === session.id ? run : null;
+}
+
 function runIdOf(r: EventReport): string | undefined {
   if (r.runId !== undefined) return r.runId;
   if (!isRecord(r.payload)) return undefined;
@@ -194,9 +197,12 @@ function runIdOf(r: EventReport): string | undefined {
 async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void> {
   const session = await ownSession(ctx, r.sessionId);
   if (!session) return skip(ctx, raw, `session ${r.sessionId} is not this machine's`);
+  const move = RUN_TRANSITIONS[r.type];
+  // Run lifecycle events carry their run id in the envelope even when the agent put it only in the payload.
+  const runId = move ? runIdOf(r) : r.runId;
   const envelope = {
     sessionId: session.id,
-    ...(r.runId !== undefined ? { runId: r.runId } : {}),
+    ...(runId !== undefined ? { runId } : {}),
     type: r.type,
     at: r.at,
     payload: r.payload,
@@ -206,26 +212,29 @@ async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void>
   if (decoded.kind === 'invalid') return skip(ctx, raw, `malformed ${r.type} event: ${decoded.error}`);
 
   if (decoded.kind === 'known') {
-    const move = RUN_TRANSITIONS[r.type];
     if (move) {
-      const runId = runIdOf(r);
-      const run = runId ? await ctx.t.getRun(runId) : null;
-      if (run && run.sessionId === session.id) await ctx.t.transitionRun(run.id, move.from, move.to);
+      // The hub is the authority on run state (I1): an event it refuses to apply is not recorded.
+      const run = await sessionRun(ctx, session, runId);
+      if (!run) return skip(ctx, raw, `${r.type}: run ${runId ?? '(none)'} is not in session ${session.id}`);
+      if (!(await ctx.t.transitionRun(run.id, move.from, move.to))) {
+        return skip(ctx, raw, `${r.type}: run ${run.id} cannot move from ${run.state} to ${move.to}`);
+      }
     }
     if (r.type === 'approval.requested') {
       const a = (r.payload as { approval: Record<string, unknown> & { id: string } }).approval;
-      const runId = r.runId ?? str(a.runId);
-      if (!runId) return skip(ctx, raw, 'approval.requested without a runId');
-      if (await ctx.t.getApproval(a.id)) return skip(ctx, raw, `approval ${a.id} already exists`);
-      await ctx.t.insertApproval({
+      const approvalRunId = r.runId ?? str(a.runId);
+      const run = await sessionRun(ctx, session, approvalRunId);
+      if (!run) return skip(ctx, raw, `approval.requested: run ${approvalRunId ?? '(none)'} is not in session ${session.id}`);
+      const inserted = await ctx.t.insertApproval({
         id: a.id,
         sessionId: session.id,
-        runId,
+        runId: run.id,
         machineId: ctx.machine.id,
         title: str(a.title) ?? 'Approval requested',
         ...(a.detail !== undefined ? { detail: a.detail } : {}),
         createdAt: ctx.now,
       });
+      if (inserted === 'exists') return skip(ctx, raw, `approval ${a.id} already exists`);
     }
   }
   await append(ctx, envelope);

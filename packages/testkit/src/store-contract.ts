@@ -364,8 +364,8 @@ export function hubStoreContract(make: StoreFactory): void {
       const bare = approvalFixture({ id: 'a2' });
       delete bare.detail;
       await store.tx(async (t) => {
-        await t.insertApproval(a);
-        await t.insertApproval(bare);
+        expect(await t.insertApproval(a)).toBe('inserted');
+        expect(await t.insertApproval(bare)).toBe('inserted');
       });
       await store.tx(async (t) => {
         expect(await t.getApproval('a1')).toEqual(a);
@@ -374,7 +374,9 @@ export function hubStoreContract(make: StoreFactory): void {
         expect(b && 'detail' in b).toBe(false);
         expect(await t.getApproval('nope')).toBeNull();
       });
-      await expect(store.tx((t) => t.insertApproval(a))).rejects.toThrow();
+      // Idempotent by id: a second insert (even with other fields) changes nothing.
+      expect(await store.tx((t) => t.insertApproval({ ...a, sessionId: 's9', title: 'other' }))).toBe('exists');
+      expect(await store.tx((t) => t.getApproval('a1'))).toEqual(a);
     });
 
     it('decideApproval: exactly one winner under 10 concurrent decisions', async () => {

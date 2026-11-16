@@ -298,9 +298,10 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
     },
 
     async insertApproval(a) {
-      await c.query(
+      const { rows } = await c.query(
         `INSERT INTO ${t.approvals} (id, session_id, run_id, machine_id, title, detail, decision, decided_by, decided_at, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)`,
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
+         ON CONFLICT (id) DO NOTHING RETURNING id`,
         [
           a.id,
           a.sessionId,
@@ -314,6 +315,7 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
           a.createdAt,
         ],
       );
+      return rows.length > 0 ? 'inserted' : 'exists';
     },
     getApproval: (id) => one(`SELECT ${withAbsent('detail')} FROM ${t.approvals} WHERE id = $1`, [id], toApproval),
     async decideApproval(id, decision, by, at) {

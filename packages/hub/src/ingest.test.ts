@@ -99,14 +99,28 @@ describe('ingestReports', () => {
     expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('running');
     await run(1, [ev(2, 'run.completed', { runId: 'r1', durationMs: 5 }, { runId: 'r1' })]);
     expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('completed');
-    await run(2, [ev(3, 'run.failed', { runId: 'r1', error: { code: 'internal', message: 'x' } }, { runId: 'r1' })]);
+    // The hub is the authority on run state: a refused transition is not appended.
+    const refused = await run(2, [ev(3, 'run.failed', { runId: 'r1', error: { code: 'internal', message: 'x' } }, { runId: 'r1' })]);
+    expect(refused).toMatchObject({ cursor: 3, skipped: 1, hints: [] });
     expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('completed');
-    expect((await events()).map((e) => e.type)).toEqual(['run.started', 'run.completed', 'run.failed']);
+    expect((await events()).map((e) => e.type)).toEqual(['run.started', 'run.completed']);
   });
 
-  it('a run event cannot move a run of another session', async () => {
-    await run(0, [ev(1, 'run.cancelled', { runId: 'r2' }, { runId: 'r2' })]);
+  it('a run event for another session\'s run or a missing run is skipped', async () => {
+    const r = await run(0, [
+      ev(1, 'run.cancelled', { runId: 'r2' }, { runId: 'r2' }),
+      ev(2, 'run.cancelled', { runId: 'nope' }, { runId: 'nope' }),
+      ev(3, 'run.incomplete', { reason: 'outbox_overflow', droppedReports: 1 }), // no run id anywhere
+    ]);
+    expect(r).toMatchObject({ cursor: 3, skipped: 3 });
     expect((await store.tx((t) => t.getRun('r2')))!.state).toBe('queued');
+    expect(await events()).toEqual([]);
+  });
+
+  it('a run event without a top-level runId is stored with the run id from its payload', async () => {
+    await run(0, [ev(1, 'run.cancelled', { runId: 'r1' })]);
+    expect((await events())[0]).toMatchObject({ type: 'run.cancelled', runId: 'r1' });
+    expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('cancelled');
   });
 
   it('run.incomplete moves the run named by the report runId', async () => {
@@ -126,6 +140,22 @@ describe('ingestReports', () => {
     expect((await events()).map((e) => e.seq)).toEqual([1]);
   });
 
+  it('approval.requested needs a run of the same session and a fresh approval id', async () => {
+    await store.tx((t) =>
+      t.insertApproval({ id: 'taken', sessionId: 's2', runId: 'r2', machineId: 'm2', title: 'theirs', createdAt: AT }),
+    );
+    const r = await run(0, [
+      ev(1, 'approval.requested', { approval: { id: 'a1' } }, { runId: 'r2' }), // r2 is s2's run
+      ev(2, 'approval.requested', { approval: { id: 'a2', runId: 'nope' } }),
+      ev(3, 'approval.requested', { approval: { id: 'a3' } }), // no run id
+      ev(4, 'approval.requested', { approval: { id: 'taken' } }, { runId: 'r1' }), // id owned by another machine
+    ]);
+    expect(r).toMatchObject({ cursor: 4, skipped: 4 });
+    for (const id of ['a1', 'a2', 'a3']) expect(await store.tx((t) => t.getApproval(id))).toBeNull();
+    expect(await store.tx((t) => t.getApproval('taken'))).toMatchObject({ sessionId: 's2', machineId: 'm2', title: 'theirs' });
+    expect(await events()).toEqual([]);
+  });
+
   it('toolCall inserts a pending tool call', async () => {
     const tc = { seq: 1, at: AT, kind: 'toolCall', toolCallId: 'tc1', sessionId: 's1', runId: 'r1', name: 'echo', input: { q: 1 } };
     const r = await run(0, [tc]);
@@ -133,6 +163,14 @@ describe('ingestReports', () => {
     expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({
       id: 'tc1', sessionId: 's1', runId: 'r1', machineId: 'm1', name: 'echo', input: { q: 1 }, state: 'pending',
     });
+  });
+
+  it('toolCall needs a run of the same session', async () => {
+    const tc = (seq: number, toolCallId: string, runId: string) => ({ seq, at: AT, kind: 'toolCall', toolCallId, sessionId: 's1', runId, name: 'echo', input: {} });
+    const r = await run(0, [tc(1, 'tcA', 'r2'), tc(2, 'tcB', 'nope')]);
+    expect(r).toMatchObject({ cursor: 2, skipped: 2 });
+    expect(await store.tx((t) => t.getToolCall('tcA'))).toBeNull();
+    expect(await store.tx((t) => t.getToolCall('tcB'))).toBeNull();
   });
 
   it('commandResult for createSession marks the session ready or failed with a session.updated event', async () => {

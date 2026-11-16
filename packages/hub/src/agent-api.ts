@@ -21,6 +21,9 @@ export type AgentApiDeps = {
 const TOUCH_INTERVAL_MS = 30_000;
 /** Most commands returned by one poll; the agent asks again with the new cursor. */
 const COMMAND_BATCH = 100;
+/** Most reports accepted in one POST, and the largest accepted body. */
+export const MAX_REPORTS = 1000;
+export const MAX_REPORTS_BODY_BYTES = 4 * 1024 * 1024;
 
 const Version = z.tuple([z.number().int().nonnegative(), z.number().int().nonnegative()]);
 const HelloSchema = z.looseObject({
@@ -74,6 +77,8 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
     async (ctx: RouteContext): Promise<Response> => {
       const machine = await machineAuth(ctx.req, store);
       if (!machine) return errorResponse(401, { code: 'unauthorized', message: 'Missing or invalid machine token' });
+      // Presence first, in its own short tx (machine row only), so refused requests still count as seen.
+      await store.tx((t) => t.touchMachine(machine.id, nowIso(), TOUCH_INTERVAL_MS));
       return fn(ctx, machine);
     };
 
@@ -98,7 +103,6 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
           name: hello.name,
           os: hello.os,
         });
-        await t.touchMachine(machine.id, nowIso(), TOUCH_INTERVAL_MS);
         return {
           reportCursor: await t.getReportCursor(machine.id),
           commandCursorHint: await t.lastCommandSeq(machine.id),
@@ -113,7 +117,6 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
     '/agent/commands',
     authed(async ({ req, url }, machine) => {
       const after = parseAfter(url);
-      await store.tx((t) => t.touchMachine(machine.id, nowIso(), TOUCH_INTERVAL_MS));
       const commands = await waitForLog({
         bus,
         log: { kind: 'machine', id: machine.id },
@@ -131,7 +134,10 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
     'POST',
     '/agent/reports',
     authed(async ({ req }, machine) => {
-      const body = parse(ReportsSchema, await readJson(req));
+      const body = parse(ReportsSchema, await readJson(req, MAX_REPORTS_BODY_BYTES));
+      if (body.reports.length > MAX_REPORTS) {
+        throw new HubHttpError(413, { code: 'invalid_request', message: `At most ${MAX_REPORTS} reports per request` });
+      }
       const result = await ingest(store, machine, body.from, body.reports, { now: nowIso(), logger });
       await publishHints(bus, result.hints, logger);
       return json(200, { cursor: result.cursor, skipped: result.skipped });
