@@ -103,6 +103,23 @@ describe('auth', () => {
   });
 });
 
+describe('path ids the database cannot store', () => {
+  it('ids containing %00 or a lone surrogate are 404, not 500', async () => {
+    for (const id of ['%00', 's1%00', '%ED%A0%80']) {
+      for (const [m, p, body] of [
+        ['GET', `/api/sessions/${id}/events?after=0`, undefined],
+        ['POST', `/api/sessions/${id}/runs`, { prompt: 'x', idempotencyKey: 'k' }],
+        ['POST', `/api/runs/${id}/cancel`, undefined],
+        ['POST', `/api/approvals/${id}/decision`, { decision: 'allow' }],
+      ] as const) {
+        const r = await call(m, p, { body });
+        expect(r.status, `${m} ${p}`).toBeOneOf([400, 404]);
+        if (id !== '%ED%A0%80') expect(r.status, `${m} ${p}`).toBe(404);
+      }
+    }
+  });
+});
+
 describe('GET /api/machines', () => {
   it('lists the user’s live machines with online = seen within 60 s', async () => {
     const r = await call('GET', '/api/machines');
@@ -205,7 +222,7 @@ describe('POST /api/sessions/:id/runs', () => {
     expect(a.json.run).toEqual({ id: expect.stringMatching(/^run_[A-Za-z0-9]{16,}$/), sessionId: 's1', state: 'queued', createdAt: NOW.toISOString() });
     const again = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', permission: 'read', idempotencyKey: 'k1' } });
     expect(again).toEqual(a);
-    await store.tx((t) => t.transitionRun(a.json.run!.id, ['queued'], 'completed'));
+    await store.tx((t) => t.transitionRun(a.json.run!.id, ['queued'], 'completed', AT));
     // a retry after the run ended still answers that run
     expect((await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', permission: 'read', idempotencyKey: 'k1' } })).json.run!.id).toBe(a.json.run!.id);
     const other = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'more', idempotencyKey: 'k2' } });
@@ -232,7 +249,7 @@ describe('POST /api/sessions/:id/runs', () => {
   it('refuses a second run while one is active with 409 session_busy; a retry of the active one is 202', async () => {
     const a = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', idempotencyKey: 'k1' } });
     expect(a.status).toBe(202);
-    await store.tx((t) => t.transitionRun(a.json.run!.id, ['queued'], 'running'));
+    await store.tx((t) => t.transitionRun(a.json.run!.id, ['queued'], 'running', AT));
     const busy = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'more', idempotencyKey: 'k2' } });
     expect(busy.status).toBe(409);
     expect(busy.json.code).toBe('session_busy');

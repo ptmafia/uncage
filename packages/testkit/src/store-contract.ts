@@ -175,23 +175,61 @@ export function hubStoreContract(make: StoreFactory): void {
     });
   });
 
+  describe('savepoint', () => {
+    it('undoes only the failed unit; the transaction goes on and commits', async () => {
+      await seed();
+      const out = await store.tx(async (t) => {
+        await t.appendEvent(event('s1', 1));
+        await expect(
+          t.savepoint(async () => {
+            await t.appendEvent(event('s1', 2));
+            await t.updateSession('s1', { title: 'undone' });
+            throw new Error('unit failed');
+          }),
+        ).rejects.toThrow('unit failed');
+        // a failing statement inside a savepoint does not poison the transaction either
+        await expect(t.savepoint(() => t.insertMachine(machineFixture()))).rejects.toThrow();
+        expect(await t.savepoint(async () => (await t.appendEvent(event('s1', 3))).seq)).toBe(2);
+        return t.readEvents('s1', 0, 100);
+      });
+      expect(out.map((e) => e.payload)).toEqual([event('s1', 1).payload, event('s1', 3).payload]);
+      expect(await store.tx((t) => t.readEvents('s1', 0, 100))).toEqual(out);
+      expect((await store.tx((t) => t.getSession('s1')))?.title).toBeUndefined();
+    });
+  });
+
+  describe('text the database cannot store', () => {
+    it('NUL and lone surrogates are stored as U+FFFD in text and JSON; reads by such ids do not fail', async () => {
+      await seed();
+      await store.tx(async (t) => {
+        await t.appendEvent({ ...event('s1'), type: 'x\u0000y', at: '\ud800', payload: { ['k\u0000']: 'v\u0000\udfff', ok: '\ud83d\ude00' } });
+        await t.insertApproval(approvalFixture({ id: 'a\u0000', title: 't\u0000', detail: { d: '\u0000' } }));
+      });
+      const [e] = await store.tx((t) => t.readEvents('s1', 0, 100));
+      expect(e).toMatchObject({ type: 'x\ufffdy', at: '\ufffd', payload: { ['k\ufffd']: 'v\ufffd\ufffd', ok: '\ud83d\ude00' } });
+      expect(await store.tx((t) => t.getSession('s\u0000'))).toBeNull();
+      expect(await store.tx((t) => t.getApproval('a\u0000'))).toMatchObject({ title: 't\ufffd', detail: { d: '\ufffd' } });
+    });
+  });
+
   describe('runs', () => {
     it('transitionRun only moves from allowed states; terminal is final', async () => {
       await seed();
       await store.tx(async (t) => {
         expect(await t.getRun('r1')).toEqual(runFixture());
-        expect(await t.transitionRun('r1', ['running'], 'completed')).toBe(false);
-        expect(await t.transitionRun('r1', ['queued'], 'running')).toBe(true);
+        expect(await t.transitionRun('r1', ['running'], 'completed', iso())).toBe(false);
+        expect(await t.transitionRun('r1', ['queued'], 'running', iso())).toBe(true);
         expect((await t.getRun('r1'))?.state).toBe('running');
         expect((await t.getRun('r1'))?.endedAt).toBeUndefined();
-        expect(await t.transitionRun('r1', ['running'], 'completed')).toBe(true);
+        expect(await t.transitionRun('r1', ['running'], 'completed', iso(5000))).toBe(true);
         const done = await t.getRun('r1');
         expect(done?.state).toBe('completed');
-        expect(typeof done?.endedAt).toBe('string');
-        expect(await t.transitionRun('r1', ['completed'], 'running')).toBe(false);
-        expect(await t.transitionRun('r1', ['queued', 'running', 'completed'], 'failed')).toBe(false);
+        // endedAt is the caller's clock (the hub's injected `now`), not the database's.
+        expect(done?.endedAt).toBe(iso(5000));
+        expect(await t.transitionRun('r1', ['completed'], 'running', iso())).toBe(false);
+        expect(await t.transitionRun('r1', ['queued', 'running', 'completed'], 'failed', iso())).toBe(false);
         expect((await t.getRun('r1'))?.state).toBe('completed');
-        expect(await t.transitionRun('missing', ['queued'], 'running')).toBe(false);
+        expect(await t.transitionRun('missing', ['queued'], 'running', iso())).toBe(false);
         expect(await t.getRun('missing')).toBeNull();
       });
     });
@@ -202,15 +240,15 @@ export function hubStoreContract(make: StoreFactory): void {
         expect(await t.activeRun('s1')).toEqual(runFixture());
         expect(await t.activeRun('s2')).toBeNull();
         expect(await t.activeRun('missing')).toBeNull();
-        await t.transitionRun('r1', ['queued'], 'running');
+        await t.transitionRun('r1', ['queued'], 'running', iso());
         expect((await t.activeRun('s1'))?.state).toBe('running');
         await t.insertRun(runFixture({ id: 'r0', sessionId: 's2', state: 'cancelled', createdAt: iso(-1000) }));
         expect(await t.activeRun('s2')).toBeNull();
         for (const to of ['completed', 'failed', 'cancelled', 'incomplete'] as const) {
           await t.insertRun(runFixture({ id: `r-${to}`, state: 'queued' }));
-          await t.transitionRun(`r-${to}`, ['queued'], to);
+          await t.transitionRun(`r-${to}`, ['queued'], to, iso());
         }
-        await t.transitionRun('r1', ['running'], 'completed');
+        await t.transitionRun('r1', ['running'], 'completed', iso());
         expect(await t.activeRun('s1')).toBeNull();
       });
     });

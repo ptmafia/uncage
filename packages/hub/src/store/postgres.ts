@@ -1,4 +1,5 @@
 import type { Command, HubEvent } from '@uncage/protocol';
+import { cleanText, storableJson } from '../text.js';
 import { migrations, tableNames, type Tables } from './sql.js';
 import {
   TERMINAL_RUN_STATES,
@@ -19,9 +20,12 @@ import {
 
 type Row = Record<string, unknown>;
 
-const json = (v: unknown): string => JSON.stringify(v ?? null);
+const json = (v: unknown): string => storableJson(v ?? null);
 /** `undefined` becomes SQL NULL (read back as absent); anything else, including `null`, is stored as JSON. */
-const jsonOrNull = (v: unknown): string | null => (v === undefined ? null : JSON.stringify(v));
+const jsonOrNull = (v: unknown): string | null => (v === undefined ? null : storableJson(v));
+/** Text parameters are cleaned (no NUL, no lone surrogate), so no value can make a statement fail on encoding. */
+const cleanParam = (p: unknown): unknown =>
+  typeof p === 'string' ? cleanText(p) : Array.isArray(p) ? p.map(cleanParam) : p;
 /**
  * Select list for a table whose jsonb columns may hold SQL NULL: `col IS NULL AS col__absent` lets the
  * mappers tell SQL NULL (absent) from a JSON `null`, which drivers both return as `null`.
@@ -146,7 +150,11 @@ function setClause(cols: [column: string, value: unknown, cast?: string][]): { s
   };
 }
 
-function hubTx(c: SqlClient, t: Tables): HubTx {
+function hubTx(raw: SqlClient, t: Tables): HubTx {
+  const c: Pick<SqlClient, 'query'> = {
+    query: (text, params) => raw.query(text, params?.map(cleanParam)),
+  };
+  let savepoints = 0;
   const one = async <R>(text: string, params: unknown[], map: (r: Row) => R): Promise<R | null> => {
     const { rows } = await c.query<Row>(text, params);
     return rows[0] ? map(rows[0]) : null;
@@ -155,6 +163,19 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
     (await c.query<Row>(text, params)).rows.map(map);
 
   return {
+    async savepoint(fn) {
+      const name = `uncage_sp_${++savepoints}`;
+      await c.query(`SAVEPOINT ${name}`);
+      try {
+        const out = await fn();
+        await c.query(`RELEASE SAVEPOINT ${name}`);
+        return out;
+      } catch (e) {
+        await c.query(`ROLLBACK TO SAVEPOINT ${name}`);
+        await c.query(`RELEASE SAVEPOINT ${name}`);
+        throw e;
+      }
+    },
     async insertMachine(m) {
       await c.query(
         `INSERT INTO ${t.machines} (id, user_id, token_hash, name, os, agent_version, protocol_major, protocol_minor, created_at, last_seen_at, revoked_at)
@@ -220,10 +241,10 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
         [sessionId, [...TERMINAL_RUN_STATES]],
         toRun,
       ),
-    async transitionRun(id, from, to) {
+    async transitionRun(id, from, to, at) {
       const allowed = from.filter((s) => !isTerminalRunState(s));
       if (allowed.length === 0) return false;
-      const endedAt = isTerminalRunState(to) ? new Date().toISOString() : null;
+      const endedAt = isTerminalRunState(to) ? at : null;
       const { rows } = await c.query(
         `UPDATE ${t.runs} SET state = $2, ended_at = COALESCE($3, ended_at)
          WHERE id = $1 AND state = ANY($4::text[]) AND NOT (state = ANY($5::text[]))

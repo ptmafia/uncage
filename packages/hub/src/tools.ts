@@ -1,6 +1,7 @@
 import type { ErrorBody } from '@uncage/protocol';
 import { z } from 'zod';
 import { publishHints } from './hints.js';
+import { storableValue } from './text.js';
 import type { Bus } from './bus/index.js';
 import type { HubLogger } from './logger.js';
 import type { HubStore, HubTx, ToolCallOutcome, ToolCallRecord } from './store/types.js';
@@ -70,10 +71,13 @@ function semaphore(max: number): <T>(fn: () => Promise<T>) => Promise<T> {
   };
 }
 
-/** The outcome as it will be stored and sent (a JSON round trip), or an `internal` error when it has no JSON form. */
+/**
+ * The outcome as it will be stored and sent (a JSON round trip with NUL and lone surrogates replaced
+ * by U+FFFD), or an `internal` error when it has no JSON form.
+ */
 function jsonOutcome(outcome: ToolCallOutcome): ToolCallOutcome {
   try {
-    return JSON.parse(JSON.stringify(outcome)) as ToolCallOutcome;
+    return storableValue(outcome);
   } catch {
     return { ok: false, error: { code: 'internal', message: 'Tool result is not JSON-serializable' } };
   }

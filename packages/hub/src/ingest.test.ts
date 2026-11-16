@@ -5,6 +5,7 @@ import { pgliteHubStore } from './node/index.js';
 import type { HubStore, HubTx, MachineRecord } from './store/types.js';
 
 const AT = '2026-11-16T00:00:00.000Z';
+const NOW_ISO = '2026-11-16T09:00:00.000Z';
 const machine: MachineRecord = {
   id: 'm1', userId: 'u1', tokenHash: 'h1', name: 'mac', os: 'darwin', agentVersion: '1.0.0',
   protocol: [1, 0], createdAt: AT, lastSeenAt: AT,
@@ -254,5 +255,81 @@ describe('ingest (transaction + CAS retry)', () => {
     const r = await ingest(losingCas(store, 2), machine, 0, [ev(1), ev(2)]);
     expect(r).toEqual({ cursor: 0, skipped: 0, hints: [], toolCalls: [] });
     expect(await events()).toEqual([]);
+  });
+});
+
+describe('ingest hardening (final review)', () => {
+  it('NUL and lone surrogates never jam ingest: payload, sessionId, at, type', async () => {
+    const warnings: unknown[] = [];
+    const logger = { warn: (_m: string, d?: unknown) => void warnings.push(d) };
+    const r = await store.tx((t) =>
+      ingestReports(t, machine, 0, [
+        ev(1, 'message.delta', { messageId: 'x', chunkIndex: 1, text: 'a\u0000b', ['k\u0000']: 1 }),
+        ev(2, 'message.delta', { messageId: 'x', chunkIndex: 2, text: 'lone \ud800 high, \udc00 low, pair \ud83d\ude00' }),
+        ev(3, 'message.delta', undefined, { sessionId: 's1\u0000' }),
+        ev(4, 'message.delta', undefined, { sessionId: '\ud800' }),
+        ev(5, 'future.x', { ok: 1 }, { at: 'x\u0000' }),
+        ev(6, 'future.y', { ok: 1 }, { runId: 'r\u0000' }),
+        ev(7),
+      ], { logger, now: NOW_ISO }),
+    );
+    expect(r).toMatchObject({ cursor: 7, skipped: 2 });
+    const got = await events();
+    expect(got.map((e) => e.type)).toEqual(['message.delta', 'message.delta', 'future.x', 'future.y', 'message.delta']);
+    expect(got[0]!.payload).toEqual({ messageId: 'x', chunkIndex: 1, text: 'a\ufffdb', ['k\ufffd']: 1 });
+    expect((got[1]!.payload as { text: string }).text).toBe('lone \ufffd high, \ufffd low, pair \ud83d\ude00');
+    expect(got[2]!.at).toBe(NOW_ISO);
+    expect(got[3]!.runId).toBeUndefined();
+  });
+
+  it('a report whose write fails is skipped, counted and logged; the rest of the batch applies', async () => {
+    const warnings: unknown[] = [];
+    const logger = { warn: (_m: string, d?: unknown) => void warnings.push(d) };
+    const failing: HubStore = {
+      shared: false,
+      close: () => store.close(),
+      tx: (fn) =>
+        store.tx((t) => {
+          const wrapped = Object.create(t) as HubTx;
+          wrapped.appendEvent = async (e) => {
+            if ((e.payload as { text?: string } | undefined)?.text === 'boom') throw new Error('db said no');
+            return t.appendEvent(e);
+          };
+          return fn(wrapped);
+        }),
+    };
+    const r = await ingest(failing, machine, 0, [ev(1), ev(2, 'message.delta', { messageId: 'x', chunkIndex: 2, text: 'boom' }), ev(3)], { logger });
+    expect(r).toMatchObject({ cursor: 3, skipped: 1 });
+    expect((await events()).map((e) => (e.payload as { text: string }).text)).toEqual(['t1', 't3']);
+    expect(warnings).toEqual([expect.objectContaining({ seq: 2, reason: expect.stringContaining('db said no') })]);
+    expect(r.hints).toEqual([{ log: { kind: 'session', id: 's1' }, seq: 2 }]);
+  });
+
+  it('agents may not author hub-only event types', async () => {
+    const r = await run(0, [
+      ev(1, 'session.created', { session: { id: 's1' } }),
+      ev(2, 'session.updated', { session: { id: 's1', status: 'ready' } }),
+      ev(3, 'approval.resolved', { approval: { id: 'a1' } }, { runId: 'r1' }),
+      ev(4, 'run.queued', { run: { id: 'r1', state: 'queued' }, prompt: 'x', permission: 'write' }, { runId: 'r1' }),
+      ev(5),
+    ]);
+    expect(r).toMatchObject({ cursor: 5, skipped: 4 });
+    expect((await events()).map((e) => e.type)).toEqual(['message.delta']);
+    expect((await store.tx((t) => t.getSession('s1')))!.status).toBe('pending');
+  });
+
+  it('a non-lifecycle event keeps its runId only when the run is in its session', async () => {
+    await run(0, [
+      ev(1, 'message.delta', undefined, { runId: 'r1' }),
+      ev(2, 'message.delta', undefined, { runId: 'r2' }), // s2's run
+      ev(3, 'message.delta', undefined, { runId: 'nope' }),
+    ]);
+    expect((await events()).map((e) => e.runId)).toEqual(['r1', undefined, undefined]);
+  });
+
+  it('event `at` is kept when ISO-8601, else replaced with the hub clock', async () => {
+    const at = ['2026-11-16T01:02:03Z', '2026-11-16T01:02:03.123+09:00', 'yesterday', '2026-13-45T99:99:99Z', ''];
+    await store.tx((t) => ingestReports(t, machine, 0, at.map((a, i) => ev(i + 1, 'future.x', {}, { at: a })), { now: NOW_ISO }));
+    expect((await events()).map((e) => e.at)).toEqual([at[0], at[1], NOW_ISO, NOW_ISO, NOW_ISO]);
   });
 });

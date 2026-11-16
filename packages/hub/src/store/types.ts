@@ -95,6 +95,12 @@ export type SessionPatch = Partial<Pick<SessionRecord, 'title' | 'status' | 'set
 
 /** One database transaction. Every method runs inside it; nothing is visible to others until commit. */
 export interface HubTx {
+  /**
+   * Runs `fn` as a nested unit (SQL `SAVEPOINT`): when it throws, only its own writes are undone and
+   * the error is rethrown; the transaction stays usable.
+   */
+  savepoint<T>(fn: () => Promise<T>): Promise<T>;
+
   insertMachine(m: MachineRecord): Promise<void>;
   getMachine(id: string): Promise<MachineRecord | null>;
   findMachineByTokenHash(tokenHash: string): Promise<MachineRecord | null>;
@@ -115,8 +121,11 @@ export interface HubTx {
   getRun(id: string): Promise<RunRecord | null>;
   /** The session's newest run that is not terminal (queued or running), or null. */
   activeRun(sessionId: string): Promise<RunRecord | null>;
-  /** Moves the run to `to` only if its state is one of `from` and not terminal. Returns whether it moved. */
-  transitionRun(id: string, from: RunState[], to: RunState): Promise<boolean>;
+  /**
+   * Moves the run to `to` only if its state is one of `from` and not terminal. Returns whether it
+   * moved. A move to a terminal state sets `endedAt = at`.
+   */
+  transitionRun(id: string, from: RunState[], to: RunState, at: string): Promise<boolean>;
 
   /** Assigns `seq = session.lastSeq + 1` (bumping the session row) and stores the event. */
   appendEvent(e: Omit<HubEvent, 'seq'>): Promise<HubEvent>;

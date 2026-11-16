@@ -190,6 +190,22 @@ describe('site tools', () => {
     expect(await toolResults()).toHaveLength(1);
   });
 
+  it('a result or input containing NUL / lone surrogates completes once, cleaned', async () => {
+    const hub = make();
+    echo.mockResolvedValueOnce({ text: 'a\u0000b', bad: '\ud800', ['k\u0000']: 1 });
+    await post(hub, 0, [call(1, 'tc1', 'echo', { q: 'q\u0000' })]);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledWith({ q: 'q\ufffd' }, expect.anything());
+    const results = await toolResults();
+    expect(results).toHaveLength(1);
+    expect(results[0]!.args).toEqual({ toolCallId: 'tc1', ok: true, result: { text: 'a\ufffdb', bad: '\ufffd', ['k\ufffd']: 1 } });
+    now = new Date(now.getTime() + 120_000);
+    await post(hub, 1, [event(2)]);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledTimes(1);
+    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', outcome: { ok: true, result: { text: 'a\ufffdb' } } });
+  });
+
   it('a failed completion transaction is retried once, then left for lease expiry', async () => {
     let failures = 0;
     const flaky: HubStore = {
@@ -308,7 +324,7 @@ describe('site tools', () => {
 
   it('startRun records the offered tool names on the run', async () => {
     await store.tx((t) => t.updateSession('s1', { status: 'ready' }));
-    await store.tx((t) => t.transitionRun('r1', ['running'], 'completed'));
+    await store.tx((t) => t.transitionRun('r1', ['running'], 'completed', AT));
     const hub = make({ getUser: async () => ({ id: 'u1' }) });
     const res = await hub.handle(
       new Request('https://site.test/uncage/api/sessions/s1/runs', {

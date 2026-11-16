@@ -1,4 +1,4 @@
-import { EVENT_TYPE_PATTERN, parseEvent, parseReport, type HubEvent, type Report } from '@uncage/protocol';
+import { EVENT_TYPE_PATTERN, HUB_ONLY_EVENT_TYPES, parseEvent, parseReport, type HubEvent, type Report } from '@uncage/protocol';
 import { logKey, type LogRef } from './bus/index.js';
 import { HubHttpError } from './http/errors.js';
 import { silentLogger, type HubLogger } from './logger.js';
@@ -40,6 +40,14 @@ type Ctx = {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+const HUB_ONLY: ReadonlySet<string> = new Set(HUB_ONLY_EVENT_TYPES);
+
+const ISO_8601 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+/** An agent's `at` when it is an ISO-8601 date-time that parses, else the hub's clock. */
+function validAt(at: string, now: string): string {
+  return ISO_8601.test(at) && Number.isFinite(Date.parse(at)) ? at : now;
+}
 
 /** A report is routable when it is an object with an integer `seq >= 1`: only then can the cursor move over it. */
 function routableSeq(raw: unknown): number | null {
@@ -105,7 +113,7 @@ export async function ingestReports(
     tools: opts.tools ?? new Set(),
     toolCalls: [],
   };
-  for (const raw of fresh) await applyReport(ctx, raw);
+  for (const raw of fresh) await applyIsolated(ctx, raw);
   return { cursor: to, skipped: ctx.skipped, hints: [...ctx.hints.values()], toolCalls: ctx.toolCalls };
 }
 
@@ -130,6 +138,23 @@ export async function ingest(
   }
   const cursor = await store.tx((t) => t.getReportCursor(machine.id));
   return { cursor, skipped: 0, hints: [], toolCalls: [] };
+}
+
+/**
+ * Applies one report inside a savepoint: a database error while applying it (a value the store
+ * refuses, a constraint) undoes only that report's writes, and the report is skipped like any other
+ * report the hub cannot apply. The batch, and the cursor move over it, still commit.
+ */
+async function applyIsolated(ctx: Ctx, raw: unknown): Promise<void> {
+  const hints = new Map(ctx.hints);
+  const toolCalls = ctx.toolCalls.length;
+  try {
+    await ctx.t.savepoint(() => applyReport(ctx, raw));
+  } catch (e) {
+    ctx.hints = hints;
+    ctx.toolCalls.length = toolCalls;
+    skip(ctx, raw, `failed to apply: ${e instanceof Error ? e.message : String(e)}`);
+  }
 }
 
 function skip(ctx: Ctx, raw: unknown, reason: string): void {
@@ -215,16 +240,20 @@ function runIdOf(r: EventReport): string | undefined {
 
 async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void> {
   if (!EVENT_TYPE_PATTERN.test(r.type)) return skip(ctx, raw, `event type ${JSON.stringify(r.type.slice(0, 200))} does not match EVENT_TYPE_PATTERN`);
+  // The hub authors these itself while changing its own state (I1); an agent may not.
+  if (HUB_ONLY.has(r.type)) return skip(ctx, raw, `${r.type} is authored by the hub only`);
   const session = await ownSession(ctx, r.sessionId);
   if (!session) return skip(ctx, raw, `session ${r.sessionId} is not this machine's`);
   const move = RUN_TRANSITIONS[r.type];
   // Run lifecycle events carry their run id in the envelope even when the agent put it only in the payload.
-  const runId = move ? runIdOf(r) : r.runId;
+  // Any other event keeps its run id only when that run belongs to the session (else it is stored without one).
+  let runId = move ? runIdOf(r) : r.runId;
+  if (!move && runId !== undefined && !(await sessionRun(ctx, session, runId))) runId = undefined;
   const envelope = {
     sessionId: session.id,
     ...(runId !== undefined ? { runId } : {}),
     type: r.type,
-    at: r.at,
+    at: validAt(r.at, ctx.now),
     payload: r.payload,
   };
   // Unknown event types are stored as they came; known ones must have a valid payload.
@@ -236,7 +265,7 @@ async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void>
       // The hub is the authority on run state (I1): an event it refuses to apply is not recorded.
       const run = await sessionRun(ctx, session, runId);
       if (!run) return skip(ctx, raw, `${r.type}: run ${runId ?? '(none)'} is not in session ${session.id}`);
-      if (!(await ctx.t.transitionRun(run.id, move.from, move.to))) {
+      if (!(await ctx.t.transitionRun(run.id, move.from, move.to, ctx.now))) {
         return skip(ctx, raw, `${r.type}: run ${run.id} cannot move from ${run.state} to ${move.to}`);
       }
     }
@@ -274,7 +303,7 @@ async function applyCommandResult(ctx: Ctx, raw: unknown, r: Extract<Report, { k
   await append(ctx, {
     sessionId: session.id,
     type: 'session.updated',
-    at: r.at,
+    at: ctx.now,
     payload: {
       session: { id: session.id, ...(session.title !== undefined ? { title: session.title } : {}), status },
       ...(!r.ok && r.error ? { error: r.error } : {}),
