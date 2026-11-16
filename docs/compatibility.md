@@ -267,17 +267,17 @@ Notes:
 
 ## 1.0 kernel (phase 1)
 
-`pnpm build && pnpm typecheck && pnpm lint && pnpm test` at the repo root on the `design/1.0` branch, 2026-11-16: all passed. The hub build printed `check-web-entry: OK (dist/index.js is Web-standard only)`.
+`pnpm build && pnpm typecheck && pnpm lint && pnpm test` at the repo root on the `design/1.0` branch, 2026-11-16 (after the final-review fixes): all passed. The protocol and hub builds each printed `check-web-entry: OK (dist/index.js is Web-standard only)`.
 
 - Environment: macOS (darwin-arm64), Node v24.15.0, pnpm 10.33.0. No runtimes are involved: the agent is `FakeAgent` from `@uncage/testkit`.
 
 | Package | Test files | Tests |
 | --- | --- | --- |
-| `@uncage/protocol` | 6 passed | 15 passed |
-| `@uncage/hub` | 10 passed | 102 passed |
-| `@uncage/testkit` | 3 passed, 1 skipped | 61 passed, 24 skipped |
+| `@uncage/protocol` | 7 passed | 22 passed |
+| `@uncage/hub` | 12 passed | 127 passed |
+| `@uncage/testkit` | 4 passed, 1 skipped | 72 passed, 36 skipped |
 
-The 24 skipped tests are the store contract against a real Postgres (`store.docker.test.ts`), which runs only when `UNCAGE_PG_URL` is set. Run separately against `postgres:16-alpine` (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`), all 84 testkit tests then present passed. CI runs the same in its `Postgres contracts` job.
+The 36 skipped tests are `store.docker.test.ts`, which runs only when `UNCAGE_PG_URL` is set: the store contract, the bus contract (`postgresBus` with LISTEN on a dedicated `pg.Client`) and the hub-level kernel scenarios (concurrent decisions on two nodes, agent reports racing a cancel and a decision), all over a real `pg.Pool`. Run separately against `postgres:16-alpine` (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`), all 108 testkit tests passed. CI runs the same in its `Postgres contracts` job.
 
 The kernel scenario (`packages/testkit/src/kernel.e2e.test.ts`) runs two hubs over one PGlite store. The agent talks only to node 0 and the browser only to node 1. It runs once with a separate memory bus per node (cross-node wake-ups come only from polling) and once with `bus: 'poll'` on both nodes (no hints at all). Both runs check the following:
 
