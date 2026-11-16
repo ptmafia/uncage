@@ -2,12 +2,13 @@ import { CommandArgsSchemas, type HubEvent } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { registerBrowserRoutes } from './browser-api.js';
+import { sseFrame } from './sse.js';
 import { memoryBus, type Bus } from './bus/index.js';
 import { createHub, type Hub, type HubOptions } from './hub.js';
 import { createRouter } from './http/router.js';
 import { silentLogger } from './logger.js';
 import { pgliteHubStore } from './node/index.js';
-import type { HubStore, RunRecord, RunState, SessionRecord } from './store/types.js';
+import type { HubStore, HubTx, RunRecord, RunState, SessionRecord } from './store/types.js';
 import { insertMachineWithToken } from './test-helpers.js';
 
 const AT = '2026-11-16T00:00:00.000Z';
@@ -149,6 +150,32 @@ describe('POST /api/sessions', () => {
     expect((await call('GET', '/api/sessions')).json.sessions).toHaveLength(1);
   });
 
+  it('re-reads the machine under the lock: revoked after the first read is 404 and writes nothing', async () => {
+    await store.tx((t) => t.updateMachine('m1', { revokedAt: AT }));
+    // the first getMachine in each tx returns a stale copy without revokedAt (a revoke racing the request)
+    const stale: HubStore = {
+      shared: store.shared,
+      close: () => store.close(),
+      tx: (fn) =>
+        store.tx((t) => {
+          let first = true;
+          const getMachine: HubTx['getMachine'] = async (id) => {
+            const m = await t.getMachine(id);
+            if (!first || !m) return m;
+            first = false;
+            return { ...m, revokedAt: undefined };
+          };
+          return fn(Object.assign(Object.create(t) as HubTx, { getMachine }));
+        }),
+    };
+    await hub.close();
+    hub = make({ store: stale });
+    const r = await call('POST', '/api/sessions', { body: { machineId: 'm1', runtime: 'claude' } });
+    expect(r.status).toBe(404);
+    expect(await commands()).toEqual([]);
+    expect((await call('GET', '/api/sessions')).json.sessions).toHaveLength(1);
+  });
+
   it('rejects a malformed body with 400', async () => {
     for (const body of ['{x', {}, { machineId: 'm1' }, { machineId: 'm1', runtime: '' }, { machineId: 'm1', runtime: 'claude', title: 5 }]) {
       const r = await call('POST', '/api/sessions', { body });
@@ -178,7 +205,11 @@ describe('POST /api/sessions/:id/runs', () => {
     expect(a.json.run).toEqual({ id: expect.stringMatching(/^run_[A-Za-z0-9]{16,}$/), sessionId: 's1', state: 'queued', createdAt: NOW.toISOString() });
     const again = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', permission: 'read', idempotencyKey: 'k1' } });
     expect(again).toEqual(a);
+    await store.tx((t) => t.transitionRun(a.json.run!.id, ['queued'], 'completed'));
+    // a retry after the run ended still answers that run
+    expect((await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', permission: 'read', idempotencyKey: 'k1' } })).json.run!.id).toBe(a.json.run!.id);
     const other = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'more', idempotencyKey: 'k2' } });
+    expect(other.status).toBe(202);
     expect(other.json.run!.id).not.toBe(a.json.run!.id);
 
     const cmds = await commands();
@@ -195,7 +226,38 @@ describe('POST /api/sessions/:id/runs', () => {
     expect(CommandArgsSchemas.startRun.safeParse(args).success).toBe(true);
     expect((cmds[1]!.args as { permission: string }).permission).toBe('write');
     expect(hints.at(-1)).toBe(2);
-    expect(await store.tx((t) => t.getRun(a.json.run!.id))).toMatchObject({ state: 'queued' });
+    expect(await store.tx((t) => t.getRun(other.json.run!.id))).toMatchObject({ state: 'queued' });
+  });
+
+  it('refuses a second run while one is active with 409 session_busy; a retry of the active one is 202', async () => {
+    const a = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', idempotencyKey: 'k1' } });
+    expect(a.status).toBe(202);
+    await store.tx((t) => t.transitionRun(a.json.run!.id, ['queued'], 'running'));
+    const busy = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'more', idempotencyKey: 'k2' } });
+    expect(busy.status).toBe(409);
+    expect(busy.json.code).toBe('session_busy');
+    expect(await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', idempotencyKey: 'k1' } })).toEqual({
+      status: 202,
+      json: { run: { ...a.json.run, state: 'running' } },
+    });
+    expect((await commands()).map((c) => c.id)).toEqual(['run:s1:k1']);
+  });
+
+  it('refuses a run on a session that is not ready (409) or whose machine is revoked (404), writing nothing', async () => {
+    for (const status of ['pending', 'failed'] as const) {
+      await store.tx((t) => t.updateSession('s1', { status }));
+      const r = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'x', idempotencyKey: `k-${status}` } });
+      expect(r.status, status).toBe(409);
+      expect(r.json.code).toBe('invalid_request');
+    }
+    await store.tx(async (t) => {
+      await t.updateSession('s1', { status: 'ready' });
+      await t.updateMachine('m1', { revokedAt: AT });
+    });
+    const r = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'x', idempotencyKey: 'k' } });
+    expect(r.status).toBe(404);
+    expect(r.json.code).toBe('not_found');
+    expect(await commands()).toEqual([]);
   });
 
   it('rejects a missing or bad idempotencyKey, prompt or permission with 400', async () => {
@@ -258,6 +320,35 @@ describe('GET /api/sessions/:id/events', () => {
     expect(await call('GET', '/api/sessions/s1/events?after=520')).toEqual({ status: 200, json: { events: [] } });
     expect((await call('GET', '/api/sessions/s1/events')).json.events).toHaveLength(500);
     for (const q of ['?after=-1', '?after=x', '?after=1.5']) expect((await call('GET', `/api/sessions/s1/events${q}`)).status, q).toBe(400);
+  });
+
+  it('a blank Last-Event-ID counts as absent', async () => {
+    await store.tx((t) => t.appendEvent({ sessionId: 's1', type: 'message.delta', v: [1, 0], at: AT, payload: {} }));
+    for (const id of ['', '   ']) {
+      const r = await call('GET', '/api/sessions/s1/events?after=0', { headers: { 'last-event-id': id } });
+      expect(r.status, JSON.stringify(id)).toBe(200);
+      expect(r.json.events!.map((e) => e.seq)).toEqual([1]);
+    }
+    expect((await call('GET', '/api/sessions/s1/events', { headers: { 'last-event-id': 'x' } })).status).toBe(400);
+  });
+
+  it('an event type that could break SSE framing gets no event line; ids stay intact', async () => {
+    const bad = 'x\nid: 999999\n\nevent: y';
+    const e = { seq: 7, sessionId: 's1', type: bad, v: [1, 0] as const, at: AT, payload: {} };
+    expect(sseFrame(e)).toBe(`id: 7\ndata: ${JSON.stringify(e)}\n\n`);
+    expect(sseFrame({ ...e, type: 'message.delta' })).toBe(`id: 7\nevent: message.delta\ndata: ${JSON.stringify({ ...e, type: 'message.delta' })}\n\n`);
+
+    // stored directly (bypassing ingest's own check) and streamed
+    await store.tx(async (t) => {
+      await t.appendEvent({ sessionId: 's1', type: bad, v: [1, 0], at: AT, payload: {} });
+      await t.appendEvent({ sessionId: 's1', type: 'message.delta', v: [1, 0], at: AT, payload: {} });
+    });
+    await hub.close();
+    hub = make({ streamMaxMs: 150 });
+    const res = (await hub.handle(req('GET', '/api/sessions/s1/events', { headers: { accept: 'text/event-stream' } })))!;
+    const frames = parseSse(await res.text()).filter((f) => f.comment === undefined);
+    expect(frames.map((f) => [f.id, f.event])).toEqual([['1', undefined], ['2', 'message.delta']]);
+    expect(JSON.parse(frames[0]!.data!).type).toBe(bad);
   });
 
   it('JSON long-poll wakes on a new event', async () => {

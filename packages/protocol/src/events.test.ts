@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseEvent, EVENT_TYPES, EventPayloadSchemas } from './events.js';
+import { parseEvent, EVENT_TYPES, EVENT_TYPE_PATTERN, EventPayloadSchemas } from './events.js';
 import { CommandArgsSchemas } from './commands.js';
 
 describe('parseEvent', () => {
@@ -21,5 +21,15 @@ describe('parseEvent', () => {
     for (const t of EVENT_TYPES) expect(EventPayloadSchemas[t]).toBeDefined();
     expect(CommandArgsSchemas.decide.safeParse({ approvalId: 'a', decision: 'maybe' }).success).toBe(false);
     expect(CommandArgsSchemas.revoke.safeParse({ x: 1 }).success).toBe(true);
+  });
+});
+
+describe('EVENT_TYPE_PATTERN', () => {
+  it('accepts every known type and dotted/namespaced names, refuses control characters and overlong names', () => {
+    for (const t of EVENT_TYPES) expect(EVENT_TYPE_PATTERN.test(t), t).toBe(true);
+    for (const t of ['future.thing', 'vendor:x.y-z_1', 'a'.repeat(128)]) expect(EVENT_TYPE_PATTERN.test(t), t).toBe(true);
+    for (const t of ['', 'x\nid: 999999', 'a b', 'x\r', 'data:', 'é', 'a'.repeat(129)]) {
+      expect(EVENT_TYPE_PATTERN.test(t), JSON.stringify(t)).toBe(t === 'data:');
+    }
   });
 });

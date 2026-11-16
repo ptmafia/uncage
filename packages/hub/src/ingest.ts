@@ -1,4 +1,4 @@
-import { parseEvent, parseReport, type HubEvent, type Report } from '@uncage/protocol';
+import { EVENT_TYPE_PATTERN, parseEvent, parseReport, type HubEvent, type Report } from '@uncage/protocol';
 import { logKey, type LogRef } from './bus/index.js';
 import { HubHttpError } from './http/errors.js';
 import { silentLogger, type HubLogger } from './logger.js';
@@ -195,6 +195,7 @@ function runIdOf(r: EventReport): string | undefined {
 }
 
 async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void> {
+  if (!EVENT_TYPE_PATTERN.test(r.type)) return skip(ctx, raw, `event type ${JSON.stringify(r.type.slice(0, 200))} does not match EVENT_TYPE_PATTERN`);
   const session = await ownSession(ctx, r.sessionId);
   if (!session) return skip(ctx, raw, `session ${r.sessionId} is not this machine's`);
   const move = RUN_TRANSITIONS[r.type];

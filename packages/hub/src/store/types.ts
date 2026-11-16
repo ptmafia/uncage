@@ -109,6 +109,8 @@ export interface HubTx {
 
   insertRun(r: RunRecord): Promise<void>;
   getRun(id: string): Promise<RunRecord | null>;
+  /** The session's newest run that is not terminal (queued or running), or null. */
+  activeRun(sessionId: string): Promise<RunRecord | null>;
   /** Moves the run to `to` only if its state is one of `from` and not terminal. Returns whether it moved. */
   transitionRun(id: string, from: RunState[], to: RunState): Promise<boolean>;
 

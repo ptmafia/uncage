@@ -194,6 +194,25 @@ export function hubStoreContract(make: StoreFactory): void {
         expect(await t.getRun('missing')).toBeNull();
       });
     });
+
+    it('activeRun returns the session’s non-terminal run, or null', async () => {
+      await seed();
+      await store.tx(async (t) => {
+        expect(await t.activeRun('s1')).toEqual(runFixture());
+        expect(await t.activeRun('s2')).toBeNull();
+        expect(await t.activeRun('missing')).toBeNull();
+        await t.transitionRun('r1', ['queued'], 'running');
+        expect((await t.activeRun('s1'))?.state).toBe('running');
+        await t.insertRun(runFixture({ id: 'r0', sessionId: 's2', state: 'cancelled', createdAt: iso(-1000) }));
+        expect(await t.activeRun('s2')).toBeNull();
+        for (const to of ['completed', 'failed', 'cancelled', 'incomplete'] as const) {
+          await t.insertRun(runFixture({ id: `r-${to}`, state: 'queued' }));
+          await t.transitionRun(`r-${to}`, ['queued'], to);
+        }
+        await t.transitionRun('r1', ['running'], 'completed');
+        expect(await t.activeRun('s1')).toBeNull();
+      });
+    });
   });
 
   describe('machines', () => {

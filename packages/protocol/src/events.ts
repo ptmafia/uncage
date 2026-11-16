@@ -24,6 +24,12 @@ export const EVENT_TYPES = [
 ] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
 
+/**
+ * Every event type, known or future, must match this: ASCII letters, digits and `_ . : -`, 1-128
+ * characters. It keeps a type safe to put on an SSE `event:` line (no CR/LF can start a new field).
+ */
+export const EVENT_TYPE_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+
 export type HubEvent = {
   seq: number;
   sessionId: string;

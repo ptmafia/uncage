@@ -210,6 +210,12 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
       ]);
     },
     getRun: (id) => one(`SELECT * FROM ${t.runs} WHERE id = $1`, [id], toRun),
+    activeRun: (sessionId) =>
+      one(
+        `SELECT * FROM ${t.runs} WHERE session_id = $1 AND NOT (state = ANY($2::text[])) ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [sessionId, [...TERMINAL_RUN_STATES]],
+        toRun,
+      ),
     async transitionRun(id, from, to) {
       const allowed = from.filter((s) => !isTerminalRunState(s));
       if (allowed.length === 0) return false;

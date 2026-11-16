@@ -1,10 +1,15 @@
-import type { HubEvent } from '@uncage/protocol';
+import { EVENT_TYPE_PATTERN, type HubEvent } from '@uncage/protocol';
 import { waitForLog, type Bus, type LogRef } from './bus/index.js';
 import type { HubLogger } from './logger.js';
 
-/** One SSE frame per event: `id` is the event seq, so a reconnect's `Last-Event-ID` is the cursor. */
+/**
+ * One SSE frame per event: `id` is the event seq, so a reconnect's `Last-Event-ID` is the cursor.
+ * The `event:` line is written only for a type matching `EVENT_TYPE_PATTERN`, so a stored type can
+ * never inject fields or frames; `data` (one JSON line) always carries the full event.
+ */
 export function sseFrame(e: HubEvent): string {
-  return `id: ${e.seq}\nevent: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
+  const event = EVENT_TYPE_PATTERN.test(e.type) ? `event: ${e.type}\n` : '';
+  return `id: ${e.seq}\n${event}data: ${JSON.stringify(e)}\n\n`;
 }
 
 export const SSE_PING = ': ping\n\n';

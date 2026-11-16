@@ -68,6 +68,18 @@ describe('ingestReports', () => {
     ]);
   });
 
+  it('skips, counts and logs event types outside EVENT_TYPE_PATTERN (no SSE frame injection)', async () => {
+    const warnings: unknown[] = [];
+    const logger = { warn: (_msg: string, data?: unknown) => void warnings.push(data) };
+    const r = await store.tx((t) =>
+      ingestReports(t, machine, 0, [ev(1, 'x\nid: 999999', {}), ev(2, 'a b', {}), ev(3, 'x'.repeat(129), {}), ev(4, 'future.ok', {})], { logger }),
+    );
+    expect(r).toMatchObject({ cursor: 4, skipped: 3 });
+    expect((await events()).map((e) => e.type)).toEqual(['future.ok']);
+    expect(warnings).toHaveLength(3);
+    expect(warnings[0]).toMatchObject({ seq: 1, kind: 'event' });
+  });
+
   it('returns hints for every touched session log with its newest seq', async () => {
     const r = await run(0, [ev(1), ev(2)]);
     expect(r.hints).toEqual([{ log: { kind: 'session', id: 's1' }, seq: 2 }]);

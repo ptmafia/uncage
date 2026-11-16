@@ -7,6 +7,7 @@ export const ERROR_CODES = [
   'incompatible_protocol',
   'approval_already_decided',
   'run_not_active',
+  'session_busy',
   'tool_not_offered',
   'rate_limited',
   'internal',

@@ -57,9 +57,9 @@ function randomId(prefix: string): string {
   return prefix + Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
 }
 
-/** A cursor is a non-negative safe integer in plain digits; `null` when absent. */
+/** A cursor is a non-negative safe integer in plain digits; `null` when absent or blank. */
 function parseCursor(raw: string | null, name: string): number | null {
-  if (raw === null) return null;
+  if (raw === null || raw.trim() === '') return null;
   const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
   if (!Number.isSafeInteger(n)) {
     throw new HubHttpError(400, { code: 'invalid_request', message: `\`${name}\` must be a non-negative integer` });
@@ -144,6 +144,8 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
           args: { sessionId, runtime: body.runtime, ...(body.title !== undefined ? { title: body.title } : {}) },
           at,
         });
+        // Re-read under the lock: a revoke that committed after the first read refuses (and rolls back).
+        if ((await t.getMachine(machine.id))?.revokedAt) throw notFound('Machine');
         const record: SessionRecord = {
           id: sessionId,
           userId,
@@ -210,6 +212,23 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
           const existing = typeof storedRunId === 'string' ? await t.getRun(storedRunId) : null;
           if (!existing) throw new Error(`startRun replay: command ${cmd.id} names no stored run`);
           return { run: existing, hints: [] as Hint[] };
+        }
+        // A new run (checked after the replay branch, so a retry of an active run still gets it).
+        // Each refusal throws and rolls back the command appended above.
+        // Session status and machine are re-read under the lock (ingest settles them while holding it).
+        const machine = await t.getMachine(session.machineId);
+        if (!machine || machine.revokedAt) throw notFound('Session');
+        const status = (await t.getSession(session.id))!.status;
+        if (status !== 'ready') {
+          throw new HubHttpError(409, { code: 'invalid_request', message: `Session ${session.id} is ${status}, not ready` });
+        }
+        const active = await t.activeRun(session.id);
+        if (active) {
+          throw new HubHttpError(409, {
+            code: 'session_busy',
+            message: `Session ${session.id} already has an active run`,
+            details: { runId: active.id },
+          });
         }
         const record: RunRecord = { id: runId, sessionId: session.id, state: 'queued', createdAt: at };
         await t.insertRun(record);
