@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { machineAuth } from './auth.js';
-import { createHub } from './hub.js';
+import { createHub, hubTimings } from './hub.js';
 import { pgliteHubStore } from './node/index.js';
 import { memoryBus } from './bus/index.js';
 import type { HubStore } from './store/types.js';
@@ -75,6 +75,42 @@ describe('createHub', () => {
     const spy = vi.spyOn(bus, 'close');
     await createHub({ ...base, store, bus }).close();
     expect(spy).not.toHaveBeenCalled();
+    await store.close();
+  });
+});
+
+describe('hub timings', () => {
+  it('polls every 1 s only without wake-ups; with a real bus every 15 s', () => {
+    expect(hubTimings({}, false)).toEqual({ longPollMs: 25_000, streamMaxMs: 240_000, pollIntervalMs: 1_000 });
+    expect(hubTimings({}, true)).toEqual({ longPollMs: 25_000, streamMaxMs: 240_000, pollIntervalMs: 15_000 });
+    expect(hubTimings({ pollIntervalMs: 50 }, true).pollIntervalMs).toBe(50);
+  });
+
+  it('clamps every interval to at least 1 ms; a non-number takes the default', () => {
+    expect(hubTimings({ longPollMs: 0, streamMaxMs: -5, pollIntervalMs: 0.2 }, true)).toEqual({ longPollMs: 1, streamMaxMs: 1, pollIntervalMs: 1 });
+    expect(hubTimings({ longPollMs: Number.NaN, pollIntervalMs: Number.POSITIVE_INFINITY }, false)).toEqual({ longPollMs: 25_000, streamMaxMs: 240_000, pollIntervalMs: 1_000 });
+  });
+});
+
+describe('close', () => {
+  it('ends open SSE streams and long-polls promptly', async () => {
+    const store = await pgliteHubStore({});
+    await insertMachineWithToken(store, 'tok-1', machine);
+    await store.tx((t) =>
+      t.insertSession({ id: 's1', userId: 'u1', machineId: 'm1', runtime: 'x', status: 'ready', settings: {}, lastSeq: 0, createdAt: machine.createdAt }),
+    );
+    const hub = createHub({ ...base, store, getUser: async () => ({ id: 'u1' }), longPollMs: 60_000, streamMaxMs: 60_000, pollIntervalMs: 60_000 });
+    const sse = (await hub.handle(new Request('https://site.test/uncage/api/sessions/s1/events', { headers: { accept: 'text/event-stream' } })))!;
+    const sseText = sse.text();
+    const browserPoll = hub.handle(new Request('https://site.test/uncage/api/sessions/s1/events?after=0'));
+    const agentPoll = hub.handle(new Request('https://site.test/uncage/agent/commands?after=0', { headers: { authorization: 'Bearer tok-1' } }));
+    await new Promise((r) => setTimeout(r, 50));
+    const started = Date.now();
+    await hub.close();
+    const [, b, a] = await Promise.all([sseText, browserPoll, agentPoll]);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(await b!.json()).toEqual({ events: [] });
+    expect(await a!.json()).toEqual({ commands: [] });
     await store.close();
   });
 });

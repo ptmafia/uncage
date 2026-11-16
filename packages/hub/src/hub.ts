@@ -19,8 +19,14 @@ export type HubOptions = {
   getUser: (req: Request) => Promise<{ id: string } | null>;
   /** Site tools offered to every run. Names must be unique. */
   tools?: SiteTool[];
+  /** Longest wait of one long-poll request (agent commands, JSON events). Default 25 s. */
   longPollMs?: number;
+  /** An SSE response closes this long after it opened; the client resumes by cursor. Default 240 s. */
   streamMaxMs?: number;
+  /**
+   * How often a waiting reader re-reads its log without a hint. Default 1 s with `bus: 'poll'` (no
+   * wake-ups at all); 15 s with a real bus, where it only covers a lost hint.
+   */
   pollIntervalMs?: number;
   /** Identifies this node when claiming tool calls. Default: random per hub. */
   nodeId?: string;
@@ -39,11 +45,25 @@ export type Hub = {
   handle(req: Request): Promise<Response | null>;
   /** Resolves when all background work started so far (site tool calls) has settled. */
   idle(): Promise<void>;
-  /** Waits (up to 5 s) for background work, then stops the hub's own bus. */
+  /** Ends open long-polls and SSE streams, waits (up to 5 s) for background work, then stops the hub's own bus. */
   close(): Promise<void>;
 };
 
 const CLOSE_IDLE_MS = 5_000;
+
+type Timings = { longPollMs: number; streamMaxMs: number; pollIntervalMs: number };
+
+/** A finite option clamped to >= 1 ms, else `fallback`. */
+const ms = (v: number | undefined, fallback: number): number => (v !== undefined && Number.isFinite(v) ? Math.max(1, Math.round(v)) : fallback);
+
+/** Resolved waits. `wakes`: the bus delivers hints (anything but `'poll'`). Internal; exported for tests. */
+export function hubTimings(opts: Pick<HubOptions, 'longPollMs' | 'streamMaxMs' | 'pollIntervalMs'>, wakes: boolean): Timings {
+  return {
+    longPollMs: ms(opts.longPollMs, 25_000),
+    streamMaxMs: ms(opts.streamMaxMs, 240_000),
+    pollIntervalMs: ms(opts.pollIntervalMs, wakes ? 15_000 : 1_000),
+  };
+}
 
 export function createHub(opts: HubOptions): Hub {
   const basePath = (opts.basePath ?? '/uncage').replace(/\/+$/, '');
@@ -51,6 +71,7 @@ export function createHub(opts: HubOptions): Hub {
 
   let bus: Bus;
   let ownsBus = false;
+  const wakes = opts.bus !== 'poll';
   if (opts.bus === 'poll') {
     bus = pollBus();
     ownsBus = true;
@@ -64,9 +85,10 @@ export function createHub(opts: HubOptions): Hub {
   }
   const logger = opts.logger ?? silentLogger;
 
-  const longPollMs = opts.longPollMs ?? 25_000;
-  const pollIntervalMs = opts.pollIntervalMs ?? 1_000;
+  const { longPollMs, streamMaxMs, pollIntervalMs } = hubTimings(opts, wakes);
   const now = opts.now ?? (() => new Date());
+  // Aborted by close(): every open long-poll and SSE stream ends at once.
+  const closing = new AbortController();
 
   const toolRunner = createToolRunner({
     store,
@@ -79,7 +101,7 @@ export function createHub(opts: HubOptions): Hub {
   });
 
   const router = createRouter(basePath);
-  registerAgentRoutes(router, { store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner });
+  registerAgentRoutes(router, { store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, closeSignal: closing.signal });
   registerBrowserRoutes(router, {
     store,
     publicOrigin: new URL(opts.publicUrl).origin,
@@ -87,9 +109,10 @@ export function createHub(opts: HubOptions): Hub {
     getUser: opts.getUser,
     tools: opts.tools ?? [],
     longPollMs,
-    streamMaxMs: opts.streamMaxMs ?? 240_000,
+    streamMaxMs,
     pollIntervalMs,
     heartbeatMs: 15_000,
+    closeSignal: closing.signal,
     now,
     logger,
   });
@@ -113,6 +136,7 @@ export function createHub(opts: HubOptions): Hub {
     },
     idle: () => toolRunner.idle(),
     async close() {
+      closing.abort();
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([toolRunner.idle(), new Promise<void>((r) => (timer = setTimeout(r, CLOSE_IDLE_MS)))]);
       clearTimeout(timer);

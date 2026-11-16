@@ -25,6 +25,8 @@ export type BrowserApiDeps = {
   heartbeatMs: number;
   now: () => Date;
   logger: HubLogger;
+  /** Aborted when the hub closes: open long-polls and SSE streams end at once. */
+  closeSignal?: AbortSignal;
 };
 
 /** A machine counts as online when it was seen within this window. */
@@ -365,6 +367,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
       const after =
         parseCursor(req.headers.get('last-event-id'), 'Last-Event-ID') ?? parseCursor(url.searchParams.get('after'), 'after') ?? 0;
       const log = { kind: 'session', id: session.id } as const;
+      const signal = deps.closeSignal ? AbortSignal.any([req.signal, deps.closeSignal]) : req.signal;
       const read = (a: number): Promise<HubEvent[]> => store.tx((t) => t.readEvents(session.id, a, EVENT_BATCH));
 
       if ((req.headers.get('accept') ?? '').includes('text/event-stream')) {
@@ -376,7 +379,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
           maxMs: deps.streamMaxMs,
           pollIntervalMs: deps.pollIntervalMs,
           heartbeatMs: deps.heartbeatMs,
-          signal: req.signal,
+          signal,
           logger,
         });
         return new Response(body, {
@@ -395,7 +398,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         read,
         timeoutMs: deps.longPollMs,
         pollIntervalMs: deps.pollIntervalMs,
-        signal: req.signal,
+        signal,
       });
       return json(200, { events });
     }),

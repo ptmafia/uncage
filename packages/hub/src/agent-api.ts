@@ -18,6 +18,8 @@ export type AgentApiDeps = {
   now: () => Date;
   logger: HubLogger;
   toolRunner: ToolRunner;
+  /** Aborted when the hub closes: open long-polls end at once. */
+  closeSignal?: AbortSignal;
 };
 
 /** Presence writes are batched: `lastSeenAt` moves at most once per this interval. */
@@ -107,6 +109,9 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
     '/agent/commands',
     authed(async ({ req, url }, machine) => {
       const after = parseAfter(url);
+      // Each poll also retries the machine's runnable tool calls (e.g. a lease orphaned by a node
+      // that died), so they do not wait for the agent's next report. A no-op without site tools.
+      deps.toolRunner.afterIngest(machine.id, []);
       const commands = await waitForLog({
         bus,
         log: { kind: 'machine', id: machine.id },
@@ -114,7 +119,7 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
         read: (a) => store.tx((t) => t.readCommands(machine.id, a, COMMAND_BATCH)),
         timeoutMs: deps.longPollMs,
         pollIntervalMs: deps.pollIntervalMs,
-        signal: req.signal,
+        signal: deps.closeSignal ? AbortSignal.any([req.signal, deps.closeSignal]) : req.signal,
       });
       return json(200, { commands });
     }),

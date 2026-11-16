@@ -47,14 +47,22 @@ describe('waitForLog', () => {
     expect(got).toEqual([]);
   });
 
-  it('returns immediately when events already exist and never subscribes past exit', async () => {
+  it('returns immediately when events already exist and leaves no subscription behind', async () => {
     const bus = memoryBus();
-    const spy = vi.spyOn(bus, 'subscribe');
+    let live = 0;
+    const sub = bus.subscribe.bind(bus);
+    bus.subscribe = (l, cb) => {
+      live++;
+      const off = sub(l, cb);
+      return () => (live--, off());
+    };
     const { rows, read } = fakeLog();
     rows.push({ seq: 3 });
+    const t0 = Date.now();
     const got = await waitForLog({ bus, log, after: 0, read, timeoutMs: 1000, pollIntervalMs: 100 });
-    expect(got).toHaveLength(1);
-    for (const r of spy.mock.results) expect(r.type).toBe('return');
+    expect(got).toEqual([{ seq: 3 }]);
+    expect(Date.now() - t0).toBeLessThan(50);
+    expect(live).toBe(0);
   });
 
   it('leaks no timers or subscriptions on any exit path', async () => {

@@ -140,6 +140,22 @@ describe('site tools', () => {
     expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', claimedBy: 'node-a' });
   });
 
+  it('an orphaned lease is retried by the machine\'s next command poll, without any report', async () => {
+    const hub = make({ longPollMs: 1 });
+    await store.tx(async (t) => {
+      await t.insertToolCall({ id: 'tc1', sessionId: 's1', runId: 'r1', machineId: 'm1', name: 'echo', input: { q: 'late' }, state: 'pending', createdAt: AT });
+      await t.claimToolCall('tc1', 'dead-node', new Date(now.getTime() + 60_000).toISOString(), now.toISOString());
+    });
+    now = new Date(now.getTime() + 60_001);
+    const res = await hub.handle(
+      new Request('https://site.test/uncage/agent/commands?after=0', { headers: { authorization: `Bearer ${TOKEN}` } }),
+    );
+    expect(res!.status).toBe(200);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledTimes(1);
+    expect(await toolResults()).toHaveLength(1);
+  });
+
   it('a claimant whose lease was taken over cannot complete', async () => {
     const a = make();
     const b = make({ nodeId: 'node-b' });
