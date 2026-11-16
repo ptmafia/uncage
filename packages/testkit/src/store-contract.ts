@@ -308,6 +308,26 @@ export function hubStoreContract(make: StoreFactory): void {
       await expect(store.tx((t) => t.appendCommand('nope', cmd('c1')))).rejects.toThrow();
     });
 
+    it('getCommand finds a command by machine and id; lastCommandSeq tracks the log head', async () => {
+      await store.tx(async (t) => {
+        await t.insertMachine(machineFixture());
+        await t.insertMachine(machineFixture({ id: 'm2', tokenHash: 'hash-m2' }));
+      });
+      expect(await store.tx((t) => t.lastCommandSeq('m1'))).toBe(0);
+      await store.tx(async (t) => {
+        await t.appendCommand('m1', cmd('c1', 1));
+        await t.appendCommand('m1', cmd('c2', 2));
+      });
+      await store.tx(async (t) => {
+        expect(await t.getCommand('m1', 'c2')).toEqual({ seq: 2, ...cmd('c2', 2) });
+        expect(await t.getCommand('m2', 'c2')).toBeNull();
+        expect(await t.getCommand('m1', 'nope')).toBeNull();
+        expect(await t.lastCommandSeq('m1')).toBe(2);
+        expect(await t.lastCommandSeq('m2')).toBe(0);
+        expect(await t.lastCommandSeq('nope')).toBe(0);
+      });
+    });
+
     it('concurrent appendCommand never duplicates seq and dedupes ids', async () => {
       await store.tx((t) => t.insertMachine(machineFixture()));
       const out = await Promise.all(

@@ -1,0 +1,215 @@
+import { PROTOCOL } from '@uncage/protocol';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { memoryBus, type Bus } from './bus/index.js';
+import { createHub, type Hub, type HubOptions } from './hub.js';
+import { pgliteHubStore } from './node/index.js';
+import type { HubStore } from './store/types.js';
+import { insertMachineWithToken } from './test-helpers.js';
+
+const AT = '2026-11-16T00:00:00.000Z';
+const NOW = new Date('2026-11-16T12:00:00.000Z');
+const TOKEN = 'tok_m1';
+const machine = {
+  id: 'm1', userId: 'u1', name: 'old', os: 'old', agentVersion: '0.0.0',
+  protocol: [1, 0] as const, createdAt: AT, lastSeenAt: AT,
+};
+
+let store: HubStore;
+let bus: Bus;
+let hub: Hub;
+const make = (over: Partial<HubOptions> = {}) =>
+  createHub({ publicUrl: 'https://site.test', getUser: async () => null, store, bus, now: () => NOW, ...over });
+
+beforeEach(async () => {
+  store = await pgliteHubStore({});
+  bus = memoryBus();
+  await insertMachineWithToken(store, TOKEN, machine);
+  await store.tx((t) =>
+    t.insertSession({ id: 's1', userId: 'u1', machineId: 'm1', runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT }),
+  );
+  hub = make();
+});
+afterEach(async () => {
+  await hub.close();
+  await store.close();
+});
+
+const call = async (method: string, path: string, body?: unknown, init: RequestInit = {}) => {
+  const res = await hub.handle(
+    new Request(`https://site.test/uncage${path}`, {
+      method,
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+      ...init,
+    }),
+  );
+  return { status: res!.status, json: (await res!.json()) as Record<string, unknown> };
+};
+
+const helloBody = (protocol = PROTOCOL) => ({ protocol, agentVersion: '1.2.3', name: 'laptop', os: 'linux', runtimes: [{ id: 'claude' }] });
+const ev = (seq: number) => ({ seq, at: AT, kind: 'event', sessionId: 's1', type: 'message.delta', payload: { messageId: 'x', chunkIndex: seq, text: `t${seq}` } });
+
+describe('POST /agent/hello', () => {
+  it('hello negotiates or refuses with both ranges', async () => {
+    await store.tx(async (t) => {
+      await t.appendCommand('m1', { id: 'c1', op: 'createSession', args: {}, at: AT });
+      await t.advanceReportCursor('m1', 0, 7);
+    });
+    const ok = await call('POST', '/agent/hello', helloBody({ min: [1, 0], max: [1, 5] }));
+    expect(ok).toEqual({ status: 200, json: { protocol: [1, 0], reportCursor: 7, commandCursorHint: 1 } });
+    const m = await store.tx((t) => t.getMachine('m1'));
+    expect(m).toMatchObject({ name: 'laptop', os: 'linux', agentVersion: '1.2.3', protocol: [1, 0], lastSeenAt: NOW.toISOString() });
+
+    const agent = { min: [2, 0], max: [2, 3] };
+    const no = await call('POST', '/agent/hello', helloBody(agent as never));
+    expect(no).toEqual({
+      status: 409,
+      json: { code: 'incompatible_protocol', message: expect.any(String), details: { hub: PROTOCOL, agent } },
+    });
+  });
+
+  it('rejects a malformed hello body with 400', async () => {
+    for (const body of ['{not json', { protocol: { min: [1], max: [1, 0] }, agentVersion: 'x', name: 'n', os: 'o', runtimes: [] }, { ...helloBody(), name: 5 }]) {
+      const r = await call('POST', '/agent/hello', body);
+      expect(r.status).toBe(400);
+      expect(r.json.code).toBe('invalid_request');
+    }
+  });
+});
+
+describe('GET /agent/commands', () => {
+  it('returns commands after the cursor without waiting', async () => {
+    await store.tx(async (t) => {
+      await t.appendCommand('m1', { id: 'c1', op: 'createSession', args: { sessionId: 's1' }, at: AT });
+      await t.appendCommand('m1', { id: 'c2', op: 'cancelRun', args: { runId: 'r1' }, at: AT });
+    });
+    const r = await call('GET', '/agent/commands?after=1');
+    expect(r).toEqual({ status: 200, json: { commands: [{ seq: 2, id: 'c2', op: 'cancelRun', args: { runId: 'r1' }, at: AT }] } });
+  });
+
+  it('commands long-poll returns as soon as a command is appended', async () => {
+    await hub.close();
+    hub = make({ longPollMs: 5000, pollIntervalMs: 5000 });
+    const started = Date.now();
+    const pending = call('GET', '/agent/commands?after=0');
+    setTimeout(() => {
+      void (async () => {
+        const c = await store.tx((t) => t.appendCommand('m1', { id: 'c1', op: 'cancelRun', args: { runId: 'r1' }, at: AT }));
+        await bus.notify({ kind: 'machine', id: 'm1' }, c.seq);
+      })();
+    }, 50);
+    const r = await pending;
+    expect(Date.now() - started).toBeLessThan(500);
+    expect((r.json.commands as unknown[]).length).toBe(1);
+  });
+
+  it('ends empty at longPollMs and on abort', async () => {
+    await hub.close();
+    hub = make({ longPollMs: 80, pollIntervalMs: 20 });
+    expect(await call('GET', '/agent/commands?after=0')).toEqual({ status: 200, json: { commands: [] } });
+
+    hub = make({ longPollMs: 10_000, pollIntervalMs: 10_000 });
+    const ac = new AbortController();
+    const started = Date.now();
+    const p = call('GET', '/agent/commands?after=0', undefined, { signal: ac.signal });
+    setTimeout(() => ac.abort(), 30);
+    expect((await p).json).toEqual({ commands: [] });
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it('refuses a missing, negative or non-integer after with 400', async () => {
+    for (const q of ['', '?after=', '?after=-1', '?after=1.5', '?after=abc', '?after=1e3', '?after=99999999999999999999']) {
+      const r = await call('GET', `/agent/commands${q}`);
+      expect(r.status, q).toBe(400);
+      expect(r.json.code).toBe('invalid_request');
+    }
+  });
+
+  it('touches lastSeenAt', async () => {
+    await hub.close();
+    hub = make({ longPollMs: 1 });
+    await call('GET', '/agent/commands?after=0');
+    expect((await store.tx((t) => t.getMachine('m1')))!.lastSeenAt).toBe(NOW.toISOString());
+  });
+});
+
+describe('POST /agent/reports', () => {
+  it('applies a batch once, answers the cursor, and publishes hints after commit', async () => {
+    const seen: Array<{ seq: number; committed: number }> = [];
+    bus.subscribe({ kind: 'session', id: 's1' }, (seq) => {
+      // the hint must arrive after commit: a fresh transaction can already read the event
+      void store.tx((t) => t.readEvents('s1', 0, 100)).then((ev) => seen.push({ seq, committed: ev.length }));
+    });
+    expect(await call('POST', '/agent/reports', { from: 0, reports: [ev(1), ev(2), ev(3)] })).toEqual({
+      status: 200, json: { cursor: 3, skipped: 0 },
+    });
+    expect(await call('POST', '/agent/reports', { from: 0, reports: [ev(1), ev(2), ev(3), ev(4)] })).toEqual({
+      status: 200, json: { cursor: 4, skipped: 0 },
+    });
+    await vi.waitFor(() => expect(seen).toHaveLength(2));
+    expect(seen).toEqual([{ seq: 3, committed: 3 }, { seq: 4, committed: 4 }]);
+    expect((await store.tx((t) => t.readEvents('s1', 0, 100))).map((e) => e.seq)).toEqual([1, 2, 3, 4]);
+    expect((await store.tx((t) => t.getMachine('m1')))!.lastSeenAt).toBe(NOW.toISOString());
+  });
+
+  it('a gap is refused with the current cursor', async () => {
+    await call('POST', '/agent/reports', { from: 0, reports: [ev(1), ev(2)] });
+    const r = await call('POST', '/agent/reports', { from: 5, reports: [ev(6)] });
+    expect(r.status).toBe(409);
+    expect(r.json).toMatchObject({ code: 'invalid_request', details: { cursor: 2 } });
+  });
+
+  it('counts skipped reports and refuses unroutable ones with 400', async () => {
+    const ok = await call('POST', '/agent/reports', { from: 0, reports: [ev(1), { seq: 2, at: AT, kind: 'newKind' }] });
+    expect(ok).toEqual({ status: 200, json: { cursor: 2, skipped: 1 } });
+    for (const body of [
+      '{oops',
+      { reports: [] },
+      { from: -1, reports: [] },
+      { from: 2, reports: {} },
+      { from: 2, reports: [{ at: AT, kind: 'event' }] },
+      { from: 2, reports: [{ seq: 0, at: AT, kind: 'event' }] },
+      { from: 2, reports: [{ seq: 3.5, at: AT, kind: 'event' }] },
+      { from: 2, reports: ['x'] },
+    ]) {
+      const r = await call('POST', '/agent/reports', body);
+      expect(r.status, JSON.stringify(body)).toBe(400);
+      expect(r.json.code).toBe('invalid_request');
+    }
+    expect(await store.tx((t) => t.getReportCursor('m1'))).toBe(2);
+  });
+
+  it('a failing hint publish is logged and does not fail the request', async () => {
+    const warn = vi.fn();
+    const broken: Bus = { ...memoryBus(), notify: async () => { throw new Error('bus down'); } };
+    await hub.close();
+    hub = make({ bus: broken, logger: { warn } });
+    expect(await call('POST', '/agent/reports', { from: 0, reports: [ev(1)] })).toEqual({ status: 200, json: { cursor: 1, skipped: 0 } });
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/hint/i), expect.anything());
+  });
+
+  it('skipped reports are logged through the logger option', async () => {
+    const warn = vi.fn();
+    await hub.close();
+    hub = make({ logger: { warn } });
+    await call('POST', '/agent/reports', { from: 0, reports: [{ seq: 1, at: AT, kind: 'newKind' }] });
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/skip/i), expect.objectContaining({ seq: 1 }));
+  });
+});
+
+describe('machine auth', () => {
+  it('revoked machine gets 401', async () => {
+    expect((await call('POST', '/agent/hello', helloBody())).status).toBe(200);
+    await store.tx((t) => t.updateMachine('m1', { revokedAt: NOW.toISOString() }));
+    for (const [method, path, body] of [
+      ['POST', '/agent/hello', helloBody()],
+      ['GET', '/agent/commands?after=0', undefined],
+      ['POST', '/agent/reports', { from: 0, reports: [ev(1)] }],
+    ] as const) {
+      const r = await call(method, path, body);
+      expect(r.status).toBe(401);
+      expect(r.json.code).toBe('unauthorized');
+    }
+    expect(await store.tx((t) => t.getReportCursor('m1'))).toBe(0);
+  });
+});

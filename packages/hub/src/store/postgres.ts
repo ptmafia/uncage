@@ -272,6 +272,15 @@ function hubTx(c: SqlClient, t: Tables): HubTx {
         [machineId, after, limit],
         toCommand,
       ),
+    getCommand: (machineId, id) =>
+      one(`SELECT ${withAbsent('args')} FROM ${t.commands} WHERE machine_id = $1 AND id = $2`, [machineId, id], toCommand),
+    async lastCommandSeq(machineId) {
+      const { rows } = await c.query<{ last_command_seq: unknown }>(
+        `SELECT last_command_seq FROM ${t.machines} WHERE id = $1`,
+        [machineId],
+      );
+      return rows[0] ? Number(rows[0].last_command_seq) : 0;
+    },
 
     async getReportCursor(machineId) {
       const { rows } = await c.query<{ report_cursor: unknown }>(

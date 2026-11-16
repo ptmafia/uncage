@@ -1,0 +1,254 @@
+import { parseEvent, parseReport, type HubEvent, type Report } from '@uncage/protocol';
+import { logKey, type LogRef } from './bus/index.js';
+import { HubHttpError } from './http/errors.js';
+import { silentLogger, type HubLogger } from './logger.js';
+import type { HubStore, HubTx, MachineRecord, RunState, SessionRecord } from './store/types.js';
+
+/** "Log `log` reached `seq`": published on the bus after the ingest transaction commits. */
+export type Hint = { log: LogRef; seq: number };
+
+export type IngestResult = { cursor: number; skipped: number; hints: Hint[] };
+
+export type IngestOptions = { now?: string; logger?: HubLogger };
+
+/** How each run lifecycle event moves its run. Terminal runs never move (see `transitionRun`). */
+const RUN_TRANSITIONS: Record<string, { from: RunState[]; to: RunState }> = {
+  'run.started': { from: ['queued'], to: 'running' },
+  'run.completed': { from: ['queued', 'running'], to: 'completed' },
+  'run.failed': { from: ['queued', 'running'], to: 'failed' },
+  'run.cancelled': { from: ['queued', 'running'], to: 'cancelled' },
+  'run.incomplete': { from: ['queued', 'running'], to: 'incomplete' },
+};
+
+/** Thrown inside the transaction when a concurrent POST moved the report cursor first. */
+class CursorMoved extends Error {}
+
+type EventReport = Extract<Report, { kind: 'event' }>;
+type Ctx = {
+  t: HubTx;
+  machine: MachineRecord;
+  now: string;
+  logger: HubLogger;
+  hints: Map<string, Hint>;
+  skipped: number;
+};
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+/** A report is routable when it is an object with an integer `seq >= 1`: only then can the cursor move over it. */
+function routableSeq(raw: unknown): number | null {
+  if (!isRecord(raw)) return null;
+  const { seq } = raw;
+  return typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 1 ? seq : null;
+}
+
+/**
+ * Applies one batch of agent reports inside `t`. Reports at or below the machine's report cursor were
+ * applied before and are ignored; the rest must continue the cursor without a gap (else 409 with the
+ * cursor). The cursor is compare-and-set to the last report before anything else is written, so the
+ * machine row is always locked before any session row.
+ *
+ * Reports that cannot be applied (unknown kind, malformed known kind, another machine's session, ...)
+ * still advance the cursor; they are logged and counted in `skipped`.
+ */
+export async function ingestReports(
+  t: HubTx,
+  machine: MachineRecord,
+  from: number,
+  reports: readonly unknown[],
+  opts: IngestOptions = {},
+): Promise<IngestResult> {
+  const seqs = reports.map(routableSeq);
+  const bad = seqs.indexOf(null);
+  if (bad !== -1) {
+    throw new HubHttpError(400, {
+      code: 'invalid_request',
+      message: `reports[${bad}] has no integer seq >= 1`,
+      details: { index: bad },
+    });
+  }
+  const cursor = await t.getReportCursor(machine.id);
+  const gap = () =>
+    new HubHttpError(409, {
+      code: 'invalid_request',
+      message: `Reports must continue the hub cursor ${cursor} without a gap`,
+      details: { cursor },
+    });
+  if (from > cursor) throw gap();
+  const fresh: unknown[] = [];
+  let next = cursor + 1;
+  reports.forEach((raw, i) => {
+    const seq = seqs[i]!;
+    if (seq <= cursor) return;
+    if (seq !== next) throw gap();
+    fresh.push(raw);
+    next++;
+  });
+  if (fresh.length === 0) return { cursor, skipped: 0, hints: [] };
+
+  const to = next - 1;
+  if (!(await t.advanceReportCursor(machine.id, cursor, to))) throw new CursorMoved();
+
+  const ctx: Ctx = {
+    t,
+    machine,
+    now: opts.now ?? new Date().toISOString(),
+    logger: opts.logger ?? silentLogger,
+    hints: new Map(),
+    skipped: 0,
+  };
+  for (const raw of fresh) await applyReport(ctx, raw);
+  return { cursor: to, skipped: ctx.skipped, hints: [...ctx.hints.values()] };
+}
+
+/**
+ * One POST: `ingestReports` in a single transaction (with the presence touch). When a concurrent POST
+ * from the same machine wins the cursor, retries once against the new cursor; if it loses again,
+ * applies nothing and answers the stored cursor so the agent resends from there.
+ */
+export async function ingest(
+  store: HubStore,
+  machine: MachineRecord,
+  from: number,
+  reports: readonly unknown[],
+  opts: IngestOptions = {},
+): Promise<IngestResult> {
+  const now = opts.now ?? new Date().toISOString();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await store.tx(async (t) => {
+        await t.touchMachine(machine.id, now, 30_000);
+        return ingestReports(t, machine, from, reports, { ...opts, now });
+      });
+    } catch (e) {
+      if (!(e instanceof CursorMoved)) throw e;
+    }
+  }
+  const cursor = await store.tx((t) => t.getReportCursor(machine.id));
+  return { cursor, skipped: 0, hints: [] };
+}
+
+function skip(ctx: Ctx, raw: unknown, reason: string): void {
+  ctx.skipped++;
+  ctx.logger.warn('uncage hub: skipped agent report', {
+    machineId: ctx.machine.id,
+    seq: isRecord(raw) ? raw.seq : undefined,
+    kind: isRecord(raw) ? raw.kind : undefined,
+    reason,
+  });
+}
+
+function hint(ctx: Ctx, log: LogRef, seq: number): void {
+  const key = logKey(log);
+  const prev = ctx.hints.get(key);
+  if (!prev || prev.seq < seq) ctx.hints.set(key, { log, seq });
+}
+
+/** The session when it exists and belongs to the reporting machine, else null. */
+async function ownSession(ctx: Ctx, sessionId: string): Promise<SessionRecord | null> {
+  const s = await ctx.t.getSession(sessionId);
+  return s && s.machineId === ctx.machine.id ? s : null;
+}
+
+async function append(ctx: Ctx, e: Omit<HubEvent, 'seq' | 'v'>): Promise<void> {
+  const stored = await ctx.t.appendEvent({ ...e, v: ctx.machine.protocol });
+  hint(ctx, { kind: 'session', id: stored.sessionId }, stored.seq);
+}
+
+async function applyReport(ctx: Ctx, raw: unknown): Promise<void> {
+  const d = parseReport(raw);
+  if (d.kind === 'unknown') return skip(ctx, raw, `unknown report kind "${d.type}"`);
+  if (d.kind === 'invalid') return skip(ctx, raw, `malformed report: ${d.error}`);
+  const r = d.value;
+  switch (r.kind) {
+    case 'event':
+      return applyEvent(ctx, raw, r);
+    case 'commandResult':
+      return applyCommandResult(ctx, raw, r);
+    case 'toolCall': {
+      const session = await ownSession(ctx, r.sessionId);
+      if (!session) return skip(ctx, raw, `session ${r.sessionId} is not this machine's`);
+      // Handlers run in Task 11; until then the call is only recorded.
+      await ctx.t.insertToolCall({
+        id: r.toolCallId,
+        sessionId: session.id,
+        runId: r.runId,
+        machineId: ctx.machine.id,
+        name: r.name,
+        input: r.input,
+        state: 'pending',
+        createdAt: ctx.now,
+      });
+      return;
+    }
+  }
+}
+
+function runIdOf(r: EventReport): string | undefined {
+  if (r.runId !== undefined) return r.runId;
+  if (!isRecord(r.payload)) return undefined;
+  return str(r.payload.runId) ?? (isRecord(r.payload.run) ? str(r.payload.run.id) : undefined);
+}
+
+async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void> {
+  const session = await ownSession(ctx, r.sessionId);
+  if (!session) return skip(ctx, raw, `session ${r.sessionId} is not this machine's`);
+  const envelope = {
+    sessionId: session.id,
+    ...(r.runId !== undefined ? { runId: r.runId } : {}),
+    type: r.type,
+    at: r.at,
+    payload: r.payload,
+  };
+  // Unknown event types are stored as they came; known ones must have a valid payload.
+  const decoded = parseEvent({ ...envelope, seq: 0, v: ctx.machine.protocol });
+  if (decoded.kind === 'invalid') return skip(ctx, raw, `malformed ${r.type} event: ${decoded.error}`);
+
+  if (decoded.kind === 'known') {
+    const move = RUN_TRANSITIONS[r.type];
+    if (move) {
+      const runId = runIdOf(r);
+      const run = runId ? await ctx.t.getRun(runId) : null;
+      if (run && run.sessionId === session.id) await ctx.t.transitionRun(run.id, move.from, move.to);
+    }
+    if (r.type === 'approval.requested') {
+      const a = (r.payload as { approval: Record<string, unknown> & { id: string } }).approval;
+      const runId = r.runId ?? str(a.runId);
+      if (!runId) return skip(ctx, raw, 'approval.requested without a runId');
+      if (await ctx.t.getApproval(a.id)) return skip(ctx, raw, `approval ${a.id} already exists`);
+      await ctx.t.insertApproval({
+        id: a.id,
+        sessionId: session.id,
+        runId,
+        machineId: ctx.machine.id,
+        title: str(a.title) ?? 'Approval requested',
+        ...(a.detail !== undefined ? { detail: a.detail } : {}),
+        createdAt: ctx.now,
+      });
+    }
+  }
+  await append(ctx, envelope);
+}
+
+async function applyCommandResult(ctx: Ctx, raw: unknown, r: Extract<Report, { kind: 'commandResult' }>): Promise<void> {
+  const cmd = await ctx.t.getCommand(ctx.machine.id, r.commandId);
+  if (!cmd) return skip(ctx, raw, `unknown command ${r.commandId}`);
+  if (cmd.op !== 'createSession') return; // other ops report through events
+
+  const sessionId = isRecord(cmd.args) ? str(cmd.args.sessionId) : undefined;
+  const session = sessionId ? await ownSession(ctx, sessionId) : null;
+  if (!session) return skip(ctx, raw, `createSession ${r.commandId} names no session of this machine`);
+  if (session.status !== 'pending') return; // already settled
+  const status = r.ok ? 'ready' : 'failed';
+  await ctx.t.updateSession(session.id, { status });
+  await append(ctx, {
+    sessionId: session.id,
+    type: 'session.updated',
+    at: r.at,
+    payload: {
+      session: { id: session.id, ...(session.title !== undefined ? { title: session.title } : {}), status },
+      ...(!r.ok && r.error ? { error: r.error } : {}),
+    },
+  });
+}

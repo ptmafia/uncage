@@ -1,7 +1,8 @@
-import { machineAuth } from './auth.js';
+import { registerAgentRoutes } from './agent-api.js';
 import { memoryBus, pollBus, type Bus } from './bus/index.js';
-import { errorResponse } from './http/errors.js';
+import { HubHttpError, errorResponse } from './http/errors.js';
 import { createRouter } from './http/router.js';
+import { silentLogger, type HubLogger } from './logger.js';
 import type { HubStore } from './store/types.js';
 import type { SiteTool } from './tools-types.js';
 
@@ -17,6 +18,8 @@ export type HubOptions = {
   pollIntervalMs?: number;
   nodeId?: string;
   now?: () => Date;
+  /** Receives what the hub tolerated (skipped agent reports, failed bus hints). Default: silent. */
+  logger?: HubLogger;
 };
 
 export type Hub = {
@@ -42,18 +45,17 @@ export function createHub(opts: HubOptions): Hub {
   } else {
     throw new Error('createHub: a shared store needs an explicit `bus` (a Bus, e.g. postgresBus, or "poll")');
   }
-  void bus;
+  const logger = opts.logger ?? silentLogger;
 
   const router = createRouter(basePath);
-  const notImplemented = (req: Request) =>
-    machineAuth(req, store).then((m) =>
-      m
-        ? errorResponse(501, { code: 'internal', message: 'not implemented' })
-        : errorResponse(401, { code: 'unauthorized', message: 'Missing or invalid machine token' }),
-    );
-  router.add('GET', '/agent/commands', ({ req }) => notImplemented(req));
-  router.add('POST', '/agent/reports', ({ req }) => notImplemented(req));
-  router.add('POST', '/agent/hello', ({ req }) => notImplemented(req));
+  registerAgentRoutes(router, {
+    store,
+    bus,
+    longPollMs: opts.longPollMs ?? 25_000,
+    pollIntervalMs: opts.pollIntervalMs ?? 1_000,
+    now: opts.now ?? (() => new Date()),
+    logger,
+  });
 
   return {
     async handle(req) {
@@ -64,7 +66,13 @@ export function createHub(opts: HubOptions): Hub {
           ? errorResponse(405, { code: 'invalid_request', message: 'Method not allowed' })
           : errorResponse(404, { code: 'not_found', message: 'Not found' });
       }
-      return m.handler({ req, url: new URL(req.url), params: m.params });
+      try {
+        return await m.handler({ req, url: new URL(req.url), params: m.params });
+      } catch (e) {
+        if (e instanceof HubHttpError) return errorResponse(e.status, e.body);
+        logger.warn('uncage hub: request failed', { method: req.method, url: req.url, error: String(e) });
+        return errorResponse(500, { code: 'internal', message: 'Internal error' });
+      }
     },
     async close() {
       if (ownsBus) await bus.close();

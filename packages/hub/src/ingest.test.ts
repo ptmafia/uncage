@@ -1,0 +1,198 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { HubHttpError } from './http/errors.js';
+import { ingest, ingestReports } from './ingest.js';
+import { pgliteHubStore } from './node/index.js';
+import type { HubStore, HubTx, MachineRecord } from './store/types.js';
+
+const AT = '2026-11-16T00:00:00.000Z';
+const machine: MachineRecord = {
+  id: 'm1', userId: 'u1', tokenHash: 'h1', name: 'mac', os: 'darwin', agentVersion: '1.0.0',
+  protocol: [1, 0], createdAt: AT, lastSeenAt: AT,
+};
+const other: MachineRecord = { ...machine, id: 'm2', tokenHash: 'h2' };
+
+const ev = (seq: number, type = 'message.delta', payload: unknown = { messageId: 'x', chunkIndex: seq, text: `t${seq}` }, extra: Record<string, unknown> = {}) => ({
+  seq, at: AT, kind: 'event', sessionId: 's1', type, payload, ...extra,
+});
+
+let store: HubStore;
+
+beforeEach(async () => {
+  store = await pgliteHubStore({});
+  await store.tx(async (t) => {
+    await t.insertMachine(machine);
+    await t.insertMachine(other);
+    const s = { userId: 'u1', runtime: 'claude', status: 'pending' as const, settings: {}, lastSeq: 0, createdAt: AT };
+    await t.insertSession({ ...s, id: 's1', machineId: 'm1' });
+    await t.insertSession({ ...s, id: 's2', machineId: 'm2' });
+    await t.insertRun({ id: 'r1', sessionId: 's1', state: 'queued', createdAt: AT });
+    await t.insertRun({ id: 'r2', sessionId: 's2', state: 'queued', createdAt: AT });
+  });
+});
+afterEach(() => store.close());
+
+const run = (from: number, reports: unknown[]) => store.tx((t) => ingestReports(t, machine, from, reports));
+const events = (sessionId = 's1') => store.tx((t) => t.readEvents(sessionId, 0, 1000));
+
+describe('ingestReports', () => {
+  it('ingest ignores already-accepted reports', async () => {
+    expect((await run(0, [ev(1), ev(2), ev(3)])).cursor).toBe(3);
+    const second = await run(0, [ev(1), ev(2), ev(3), ev(4)]);
+    expect(second.cursor).toBe(4);
+    expect(second.skipped).toBe(0);
+    const got = await events();
+    expect(got.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
+    expect(got.map((e) => (e.payload as { text: string }).text)).toEqual(['t1', 't2', 't3', 't4']);
+    // a fully duplicate batch changes nothing and publishes nothing
+    expect(await run(2, [ev(3), ev(4)])).toEqual({ cursor: 4, skipped: 0, hints: [] });
+    expect(await events()).toHaveLength(4);
+  });
+
+  it('a gap is refused with the current cursor', async () => {
+    await run(0, [ev(1), ev(2)]);
+    for (const [from, reports] of [[5, [ev(6)]], [2, [ev(4)]], [0, [ev(3), ev(5)]], [5, []]] as const) {
+      const err = await run(from, [...reports]).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(HubHttpError);
+      expect((err as HubHttpError).status).toBe(409);
+      expect((err as HubHttpError).body).toMatchObject({ code: 'invalid_request', details: { cursor: 2 } });
+    }
+    expect(await store.tx((t) => t.getReportCursor('m1'))).toBe(2);
+    expect(await events()).toHaveLength(2);
+  });
+
+  it('unknown event types are stored and delivered', async () => {
+    const payload = { a: 1, nested: [{ b: null }] };
+    await run(0, [ev(1, 'future.thing', payload, { runId: 'r1', extra: 'kept?' })]);
+    expect(await events()).toEqual([
+      { seq: 1, sessionId: 's1', runId: 'r1', type: 'future.thing', v: [1, 0], at: AT, payload },
+    ]);
+  });
+
+  it('returns hints for every touched session log with its newest seq', async () => {
+    const r = await run(0, [ev(1), ev(2)]);
+    expect(r.hints).toEqual([{ log: { kind: 'session', id: 's1' }, seq: 2 }]);
+  });
+
+  it('skips and counts unknown kinds, malformed known kinds and foreign or missing sessions', async () => {
+    const r = await run(0, [
+      ev(1),
+      { seq: 2, at: AT, kind: 'futureKind', whatever: true },
+      { seq: 3, at: AT, kind: 'event', sessionId: 's1' }, // malformed: no type
+      ev(4, 'message.delta', undefined, { sessionId: 's2' }), // belongs to m2
+      ev(5, 'message.delta', undefined, { sessionId: 'nope' }),
+      ev(6, 'run.completed', { durationMs: 'slow' }, { runId: 'r1' }), // invalid payload for a known type
+      { seq: 7, at: AT, kind: 'toolCall', toolCallId: 'tc9', sessionId: 's2', runId: 'r2', name: 'x', input: {} },
+      { seq: 8, at: AT, kind: 'commandResult', commandId: 'missing', ok: true },
+      ev(9),
+    ]);
+    expect(r).toMatchObject({ cursor: 9, skipped: 7 });
+    expect((await events()).map((e) => e.seq)).toEqual([1, 2]);
+    expect(await events('s2')).toEqual([]);
+    expect(await store.tx((t) => t.getToolCall('tc9'))).toBeNull();
+    expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('queued');
+  });
+
+  it('run lifecycle events move the run; a terminal run stays terminal', async () => {
+    await run(0, [
+      ev(1, 'run.started', { run: { id: 'r1', sessionId: 's1' } }, { runId: 'r1' }),
+    ]);
+    expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('running');
+    await run(1, [ev(2, 'run.completed', { runId: 'r1', durationMs: 5 }, { runId: 'r1' })]);
+    expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('completed');
+    await run(2, [ev(3, 'run.failed', { runId: 'r1', error: { code: 'internal', message: 'x' } }, { runId: 'r1' })]);
+    expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('completed');
+    expect((await events()).map((e) => e.type)).toEqual(['run.started', 'run.completed', 'run.failed']);
+  });
+
+  it('a run event cannot move a run of another session', async () => {
+    await run(0, [ev(1, 'run.cancelled', { runId: 'r2' }, { runId: 'r2' })]);
+    expect((await store.tx((t) => t.getRun('r2')))!.state).toBe('queued');
+  });
+
+  it('run.incomplete moves the run named by the report runId', async () => {
+    await run(0, [ev(1, 'run.incomplete', { reason: 'outbox_overflow', droppedReports: 3 }, { runId: 'r1' })]);
+    expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('incomplete');
+  });
+
+  it('approval.requested stores the approval once', async () => {
+    const approval = { id: 'a1', runId: 'r1', title: 'Run rm?', detail: { cmd: 'rm' } };
+    await run(0, [
+      ev(1, 'approval.requested', { approval }, { runId: 'r1' }),
+      ev(2, 'approval.requested', { approval }, { runId: 'r1' }), // same id again: skipped, batch survives
+    ]);
+    expect(await store.tx((t) => t.getApproval('a1'))).toMatchObject({
+      id: 'a1', sessionId: 's1', runId: 'r1', machineId: 'm1', title: 'Run rm?',
+    });
+    expect((await events()).map((e) => e.seq)).toEqual([1]);
+  });
+
+  it('toolCall inserts a pending tool call', async () => {
+    const tc = { seq: 1, at: AT, kind: 'toolCall', toolCallId: 'tc1', sessionId: 's1', runId: 'r1', name: 'echo', input: { q: 1 } };
+    const r = await run(0, [tc]);
+    expect(r.skipped).toBe(0);
+    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({
+      id: 'tc1', sessionId: 's1', runId: 'r1', machineId: 'm1', name: 'echo', input: { q: 1 }, state: 'pending',
+    });
+  });
+
+  it('commandResult for createSession marks the session ready or failed with a session.updated event', async () => {
+    await store.tx(async (t) => {
+      await t.insertSession({ id: 's3', userId: 'u1', machineId: 'm1', runtime: 'codex', title: 'T', status: 'pending', settings: {}, lastSeq: 0, createdAt: AT });
+      await t.appendCommand('m1', { id: 'cs1', op: 'createSession', args: { sessionId: 's1', runtime: 'claude' }, at: AT });
+      await t.appendCommand('m1', { id: 'cs3', op: 'createSession', args: { sessionId: 's3', runtime: 'codex' }, at: AT });
+    });
+    const r = await run(0, [
+      { seq: 1, at: AT, kind: 'commandResult', commandId: 'cs1', ok: true },
+      { seq: 2, at: AT, kind: 'commandResult', commandId: 'cs3', ok: false, error: { code: 'internal', message: 'no codex' } },
+    ]);
+    expect(r.skipped).toBe(0);
+    expect((await store.tx((t) => t.getSession('s1')))!.status).toBe('ready');
+    expect((await store.tx((t) => t.getSession('s3')))!.status).toBe('failed');
+    const [e1] = await events('s1');
+    expect(e1).toMatchObject({ type: 'session.updated', payload: { session: { id: 's1', status: 'ready' } } });
+    const [e3] = await events('s3');
+    expect(e3).toMatchObject({
+      type: 'session.updated',
+      payload: { session: { id: 's3', title: 'T', status: 'failed' }, error: { code: 'internal' } },
+    });
+    expect(r.hints).toEqual([
+      { log: { kind: 'session', id: 's1' }, seq: 1 },
+      { log: { kind: 'session', id: 's3' }, seq: 1 },
+    ]);
+  });
+});
+
+/** Wraps a store so the first `n` report-cursor CAS calls lose, as if a concurrent POST won them. */
+function losingCas(inner: HubStore, n: number): HubStore {
+  let left = n;
+  return {
+    shared: inner.shared,
+    close: () => inner.close(),
+    tx: (fn) =>
+      inner.tx((t) => {
+        const wrapped: HubTx = Object.create(t) as HubTx;
+        wrapped.advanceReportCursor = async (id, from, to) => {
+          if (left > 0) {
+            left--;
+            return false;
+          }
+          return t.advanceReportCursor(id, from, to);
+        };
+        return fn(wrapped);
+      }),
+  };
+}
+
+describe('ingest (transaction + CAS retry)', () => {
+  it('retries once when the cursor CAS loses, applying the batch exactly once', async () => {
+    const r = await ingest(losingCas(store, 1), machine, 0, [ev(1), ev(2)]);
+    expect(r.cursor).toBe(2);
+    expect((await events()).map((e) => e.seq)).toEqual([1, 2]);
+  });
+
+  it('answers with the stored cursor and applies nothing when the CAS loses twice', async () => {
+    const r = await ingest(losingCas(store, 2), machine, 0, [ev(1), ev(2)]);
+    expect(r).toEqual({ cursor: 0, skipped: 0, hints: [] });
+    expect(await events()).toEqual([]);
+  });
+});

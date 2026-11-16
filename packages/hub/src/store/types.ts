@@ -125,6 +125,10 @@ export interface HubTx {
   appendCommand(machineId: string, c: CommandInput): Promise<Command>;
   /** Commands with `seq > after`, ascending, at most `limit`. */
   readCommands(machineId: string, after: number, limit: number): Promise<Command[]>;
+  /** The command with this id in the machine's log, or null. */
+  getCommand(machineId: string, id: string): Promise<Command | null>;
+  /** The newest command seq of the machine's log (0 when empty or unknown). */
+  lastCommandSeq(machineId: string): Promise<number>;
 
   /** The last report seq the hub has applied for this machine (0 when none or unknown). */
   getReportCursor(machineId: string): Promise<number>;
