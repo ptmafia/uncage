@@ -1,4 +1,15 @@
-import { CommandArgsSchemas, PROTOCOL, type Command, type ErrorBody, type Report } from '@uncage/protocol';
+import {
+  CommandArgsSchemas,
+  PROTOCOL,
+  type AgentCommandsResponse,
+  type AgentHelloRequest,
+  type AgentHelloResponse,
+  type AgentReportsRequest,
+  type AgentReportsResponse,
+  type ErrorBody,
+  type Report,
+  type Command,
+} from '@uncage/protocol';
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
@@ -95,17 +106,18 @@ export class FakeAgent {
   /** Says hello (adopting the hub's report cursor), then runs the command loop in the background. */
   async start(): Promise<void> {
     if (this.loop) throw new Error('FakeAgent already started');
-    const res = await this.request('POST', '/agent/hello', {
+    const hello: AgentHelloRequest = {
       protocol: PROTOCOL,
       agentVersion: '0.0.0-fake',
       name: 'fake-agent',
       os: 'fake',
       runtimes: [{ id: 'fake', name: 'Fake runtime' }],
-    });
+    };
+    const res = await this.request('POST', '/agent/hello', hello);
     if (res.status !== 200) throw new Error(`FakeAgent hello failed: ${res.status} ${await res.text()}`);
-    const hello = (await res.json()) as { reportCursor: number };
-    this.reportCursor = hello.reportCursor;
-    this.reportSeq = Math.max(this.reportSeq, hello.reportCursor);
+    const welcome = (await res.json()) as AgentHelloResponse;
+    this.reportCursor = welcome.reportCursor;
+    this.reportSeq = Math.max(this.reportSeq, welcome.reportCursor);
     this.loop = this.run();
   }
 
@@ -135,7 +147,7 @@ export class FakeAgent {
       try {
         const res = await this.request('GET', `/agent/commands?after=${this.commandCursor}`, undefined, this.abort.signal);
         if (res.status !== 200) throw new Error(`GET /agent/commands: ${res.status} ${await res.text()}`);
-        const { commands } = (await res.json()) as { commands: Command[] };
+        const { commands } = (await res.json()) as AgentCommandsResponse;
         for (const cmd of commands) {
           if (cmd.seq <= this.commandCursor) continue;
           this.commandCursor = cmd.seq;
@@ -223,7 +235,7 @@ export class FakeAgent {
       const reports = this.outbox;
       const post: FakePost = { from, firstSeq: reports[0]!.seq, lastSeq: reports.at(-1)!.seq, responseDropped: false };
       this.posts.push(post);
-      const res = await this.request('POST', '/agent/reports', { from, reports });
+      const res = await this.request('POST', '/agent/reports', { from, reports } satisfies AgentReportsRequest);
       post.status = res.status;
       if (this.dropNext) {
         // The hub applied the batch, but the agent never learns it (as if the request timed out):
@@ -233,7 +245,7 @@ export class FakeAgent {
         await res.body?.cancel();
         return;
       }
-      const body = (await res.json()) as { cursor?: number; details?: { cursor?: number } };
+      const body = (await res.json()) as Partial<AgentReportsResponse> & { details?: { cursor?: number } };
       if (res.status === 200 && typeof body.cursor === 'number') {
         post.cursor = body.cursor;
         this.ack(body.cursor);

@@ -1,4 +1,13 @@
-import { PROTOCOL, negotiate, type ProtocolRange } from '@uncage/protocol';
+import {
+  AgentHelloRequestSchema,
+  AgentReportsRequestSchema,
+  PROTOCOL,
+  negotiate,
+  type AgentCommandsResponse,
+  type AgentHelloResponse,
+  type AgentReportsResponse,
+  type ProtocolRange,
+} from '@uncage/protocol';
 import { z } from 'zod';
 import { machineAuth } from './auth.js';
 import { waitForLog, type Bus } from './bus/index.js';
@@ -30,18 +39,10 @@ const COMMAND_BATCH = 100;
 export const MAX_REPORTS = 1000;
 export const MAX_REPORTS_BODY_BYTES = 4 * 1024 * 1024;
 
-const Version = z.tuple([z.number().int().nonnegative(), z.number().int().nonnegative()]);
-const HelloSchema = z.looseObject({
-  protocol: z.looseObject({ min: Version, max: Version }),
-  agentVersion: z.string(),
-  name: z.string(),
-  os: z.string(),
-  runtimes: z.array(z.unknown()),
-});
-const ReportsSchema = z.looseObject({
-  from: z.number().int().nonnegative(),
-  reports: z.array(z.unknown()),
-});
+/** Largest accepted hello body, and the most characters kept of its `agentVersion`, `name` and `os`. */
+export const MAX_HELLO_BODY_BYTES = 64 * 1024;
+export const MAX_HELLO_FIELD_CHARS = 256;
+const field = (s: string) => s.slice(0, MAX_HELLO_FIELD_CHARS);
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const r = schema.safeParse(value);
@@ -78,7 +79,7 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
     'POST',
     '/agent/hello',
     authed(async ({ req }, machine) => {
-      const hello = parse(HelloSchema, await readJson(req));
+      const hello = parse(AgentHelloRequestSchema, await readJson(req, MAX_HELLO_BODY_BYTES));
       const agent = hello.protocol as ProtocolRange;
       const protocol = negotiate(PROTOCOL, agent);
       if (!protocol) {
@@ -91,16 +92,16 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
       const out = await store.tx(async (t) => {
         await t.updateMachine(machine.id, {
           protocol,
-          agentVersion: hello.agentVersion,
-          name: hello.name,
-          os: hello.os,
+          agentVersion: field(hello.agentVersion),
+          name: field(hello.name),
+          os: field(hello.os),
         });
         return {
           reportCursor: await t.getReportCursor(machine.id),
           commandCursorHint: await t.lastCommandSeq(machine.id),
         };
       });
-      return json(200, { protocol, ...out });
+      return json(200, { protocol, ...out } satisfies AgentHelloResponse);
     }),
   );
 
@@ -121,7 +122,7 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
         pollIntervalMs: deps.pollIntervalMs,
         signal: deps.closeSignal ? AbortSignal.any([req.signal, deps.closeSignal]) : req.signal,
       });
-      return json(200, { commands });
+      return json(200, { commands } satisfies AgentCommandsResponse);
     }),
   );
 
@@ -129,7 +130,7 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
     'POST',
     '/agent/reports',
     authed(async ({ req }, machine) => {
-      const body = parse(ReportsSchema, await readJson(req, MAX_REPORTS_BODY_BYTES));
+      const body = parse(AgentReportsRequestSchema, await readJson(req, MAX_REPORTS_BODY_BYTES));
       if (body.reports.length > MAX_REPORTS) {
         throw new HubHttpError(413, { code: 'invalid_request', message: `At most ${MAX_REPORTS} reports per request` });
       }
@@ -137,7 +138,7 @@ export function registerAgentRoutes(router: Router, deps: AgentApiDeps): void {
       await publishHints(bus, result.hints, logger);
       // Tool handlers run after commit, in the background; this also retries the machine's expired leases.
       deps.toolRunner.afterIngest(machine.id, result.toolCalls);
-      return json(200, { cursor: result.cursor, skipped: result.skipped });
+      return json(200, { cursor: result.cursor, skipped: result.skipped } satisfies AgentReportsResponse);
     }),
   );
 }

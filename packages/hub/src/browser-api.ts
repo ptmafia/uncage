@@ -1,4 +1,18 @@
-import type { HubEvent, ToolDescriptor } from '@uncage/protocol';
+import {
+  CreateSessionRequestSchema,
+  DecisionRequestSchema,
+  StartRunRequestSchema,
+  type CancelRunResponse,
+  type CreateSessionResponse,
+  type DecisionResponse,
+  type EventsResponse,
+  type HubEvent,
+  type MachinesListResponse,
+  type SessionsListResponse,
+  type StartRunResponse,
+  type RunView,
+  type ToolDescriptor,
+} from '@uncage/protocol';
 import { z } from 'zod';
 import { decide } from './approvals.js';
 import { publishHints } from './hints.js';
@@ -37,18 +51,6 @@ const SESSION_BODY_BYTES = 64 * 1024;
 const RUN_BODY_BYTES = 1024 * 1024;
 const DECISION_BODY_BYTES = 4 * 1024;
 
-const CreateSessionSchema = z.looseObject({
-  machineId: z.string().min(1),
-  runtime: z.string().min(1),
-  title: z.string().optional(),
-});
-const StartRunSchema = z.looseObject({
-  prompt: z.string().min(1),
-  permission: z.enum(['read', 'write', 'grant']).optional(),
-  idempotencyKey: z.string().min(1).max(128),
-});
-
-const DecisionSchema = z.looseObject({ decision: z.enum(['allow', 'deny']), machineId: z.string().min(1).optional() });
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const r = schema.safeParse(value);
@@ -86,10 +88,10 @@ export function toolDescriptor(t: SiteTool): ToolDescriptor {
 }
 
 /** A run as the browser sees it: the offered tool names stay internal (the agent got the descriptors). */
-function runView(run: RunRecord): Omit<RunRecord, 'tools'> {
+function runView(run: RunRecord): RunView {
   const view: Partial<RunRecord> = { ...run };
   delete view.tools;
-  return view as Omit<RunRecord, 'tools'>;
+  return view as RunView;
 }
 
 /** The user's session, else 404 (another user's session is indistinguishable from a missing one). */
@@ -159,7 +161,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
             lastSeenAt: m.lastSeenAt,
             online: now - Date.parse(m.lastSeenAt) <= ONLINE_WINDOW_MS,
           })),
-      });
+      } satisfies MachinesListResponse);
     }),
   );
 
@@ -167,7 +169,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
     'POST',
     '/api/sessions',
     authed(async ({ req }, userId) => {
-      const body = parse(CreateSessionSchema, await readJson(req, SESSION_BODY_BYTES));
+      const body = parse(CreateSessionRequestSchema, await readJson(req, SESSION_BODY_BYTES));
       const at = nowIso();
       const sessionId = randomId('ses_');
       const { session, hints } = await store.tx(async (t) => {
@@ -216,21 +218,21 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         return { session: { ...record, lastSeq: ev.seq }, hints };
       });
       await publishHints(bus, hints, logger);
-      return json(201, { session });
+      return json(201, { session } satisfies CreateSessionResponse);
     }),
   );
 
   router.add(
     'GET',
     '/api/sessions',
-    authed(async (_ctx, userId) => json(200, { sessions: await store.tx((t) => t.listSessions(userId)) })),
+    authed(async (_ctx, userId) => json(200, { sessions: await store.tx((t) => t.listSessions(userId)) } satisfies SessionsListResponse)),
   );
 
   router.add(
     'POST',
     '/api/sessions/:id/runs',
     authed(async ({ req, params }, userId) => {
-      const body = parse(StartRunSchema, await readJson(req, RUN_BODY_BYTES));
+      const body = parse(StartRunRequestSchema, await readJson(req, RUN_BODY_BYTES));
       const permission = body.permission ?? 'write';
       const at = nowIso();
       const runId = randomId('run_');
@@ -285,7 +287,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         return { run: record, hints };
       });
       await publishHints(bus, hints, logger);
-      return json(202, { run: runView(run) });
+      return json(202, { run: runView(run) } satisfies StartRunResponse);
     }),
   );
 
@@ -330,7 +332,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         return { run: (await t.getRun(run.id))!, hints };
       });
       await publishHints(bus, hints, logger);
-      return json(202, { run: runView(run) });
+      return json(202, { run: runView(run) } satisfies CancelRunResponse);
     }),
   );
 
@@ -338,7 +340,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
     'POST',
     '/api/approvals/:id/decision',
     authed(async ({ req, params }, userId) => {
-      const { decision, machineId } = parse(DecisionSchema, await readJson(req, DECISION_BODY_BYTES));
+      const { decision, machineId } = parse(DecisionRequestSchema, await readJson(req, DECISION_BODY_BYTES));
       const r = await store.tx((t) => decide(t, params.id!, decision, userId, deps.now(), machineId));
       if (r.outcome === 'missing') throw notFound('Approval');
       if (r.outcome === 'ambiguous') {
@@ -361,7 +363,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         });
       }
       await publishHints(bus, r.hints, logger);
-      return json(200, { approval: r.approval });
+      return json(200, { approval: r.approval } satisfies DecisionResponse);
     }),
   );
 
@@ -406,7 +408,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         pollIntervalMs: deps.pollIntervalMs,
         signal,
       });
-      return json(200, { events });
+      return json(200, { events } satisfies EventsResponse);
     }),
   );
 }
