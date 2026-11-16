@@ -1,0 +1,369 @@
+import { CommandArgsSchemas, type HubEvent } from '@uncage/protocol';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { registerBrowserRoutes } from './browser-api.js';
+import { memoryBus, type Bus } from './bus/index.js';
+import { createHub, type Hub, type HubOptions } from './hub.js';
+import { createRouter } from './http/router.js';
+import { silentLogger } from './logger.js';
+import { pgliteHubStore } from './node/index.js';
+import type { HubStore, RunRecord, RunState, SessionRecord } from './store/types.js';
+import { insertMachineWithToken } from './test-helpers.js';
+
+const AT = '2026-11-16T00:00:00.000Z';
+const NOW = new Date('2026-11-16T12:00:00.000Z');
+const TOKEN = 'tok_m1';
+const base = { agentVersion: '1.0.0', protocol: [1, 0] as const, createdAt: AT };
+
+let store: HubStore;
+let bus: Bus;
+let hub: Hub;
+const getUser: HubOptions['getUser'] = async (req) => {
+  const id = req.headers.get('x-user');
+  return id ? { id } : null;
+};
+const make = (over: Partial<HubOptions> = {}) =>
+  createHub({ publicUrl: 'https://site.test', getUser, store, bus, now: () => NOW, longPollMs: 50, pollIntervalMs: 20, ...over });
+
+beforeEach(async () => {
+  store = await pgliteHubStore({});
+  bus = memoryBus();
+  // m1: u1, seen 30 s ago (online); m2: u1, seen 2 min ago (offline); m3: u1 revoked; m4: u2
+  await insertMachineWithToken(store, TOKEN, { ...base, id: 'm1', userId: 'u1', name: 'laptop', os: 'linux', lastSeenAt: '2026-11-16T11:59:30.000Z' });
+  await insertMachineWithToken(store, 'tok_m2', { ...base, id: 'm2', userId: 'u1', name: 'desk', os: 'darwin', lastSeenAt: '2026-11-16T11:58:00.000Z' });
+  await insertMachineWithToken(store, 'tok_m3', { ...base, id: 'm3', userId: 'u1', name: 'old', os: 'win32', lastSeenAt: AT, revokedAt: AT });
+  await insertMachineWithToken(store, 'tok_m4', { ...base, id: 'm4', userId: 'u2', name: 'theirs', os: 'linux', lastSeenAt: AT });
+  await store.tx((t) =>
+    t.insertSession({ id: 's1', userId: 'u1', machineId: 'm1', runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT }),
+  );
+  hub = make();
+});
+afterEach(async () => {
+  await hub.close();
+  await store.close();
+});
+
+const req = (method: string, path: string, opts: { user?: string | null; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {}) => {
+  const headers: Record<string, string> = { 'content-type': 'application/json', ...opts.headers };
+  const user = opts.user === undefined ? 'u1' : opts.user;
+  if (user) headers['x-user'] = user;
+  return new Request(`https://site.test/uncage${path}`, {
+    method,
+    headers,
+    body: opts.body === undefined ? undefined : typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body),
+    signal: opts.signal,
+  });
+};
+type Body = { session?: SessionRecord; sessions?: SessionRecord[]; run?: RunRecord; events?: HubEvent[]; machines?: unknown[]; code?: string };
+const call = async (method: string, path: string, opts: Parameters<typeof req>[2] = {}) => {
+  const res = (await hub.handle(req(method, path, opts)))!;
+  return { status: res.status, json: (await res.json()) as Body };
+};
+const commands = (machineId = 'm1') => store.tx((t) => t.readCommands(machineId, 0, 1000));
+const events = (sessionId: string) => store.tx((t) => t.readEvents(sessionId, 0, 1000));
+const setRun = (id: string, state: RunState) => store.tx((t) => t.insertRun({ id, sessionId: 's1', state, createdAt: AT }));
+
+/** Parses SSE text into frames; comment lines (`: ping`) become `{ comment }`. */
+function parseSse(text: string): Array<{ id?: string; event?: string; data?: string; comment?: string }> {
+  return text
+    .split('\n\n')
+    .filter((b) => b.length > 0)
+    .map((block) => {
+      const f: { id?: string; event?: string; data?: string; comment?: string } = {};
+      for (const line of block.split('\n')) {
+        if (line.startsWith(':')) f.comment = line.slice(1).trim();
+        else {
+          const i = line.indexOf(':');
+          const k = line.slice(0, i) as 'id' | 'event' | 'data';
+          f[k] = line.slice(i + 1).replace(/^ /, '');
+        }
+      }
+      return f;
+    });
+}
+
+const agentReport = (from: number, reports: unknown[]) =>
+  hub.handle(
+    new Request('https://site.test/uncage/agent/reports', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ from, reports }),
+    }),
+  );
+const delta = (seq: number) => ({ seq, at: AT, kind: 'event', sessionId: 's1', type: 'message.delta', payload: { messageId: 'x', chunkIndex: seq, text: `t${seq}` } });
+
+describe('auth', () => {
+  it('every browser route needs a user', async () => {
+    for (const [m, p] of [['GET', '/api/machines'], ['GET', '/api/sessions'], ['POST', '/api/sessions'], ['POST', '/api/sessions/s1/runs'], ['POST', '/api/runs/r1/cancel'], ['GET', '/api/sessions/s1/events']] as const) {
+      const r = await call(m, p, { user: null, body: m === 'POST' ? {} : undefined });
+      expect(r.status, `${m} ${p}`).toBe(401);
+      expect(r.json.code).toBe('unauthorized');
+    }
+  });
+});
+
+describe('GET /api/machines', () => {
+  it('lists the user’s live machines with online = seen within 60 s', async () => {
+    const r = await call('GET', '/api/machines');
+    expect(r).toEqual({
+      status: 200,
+      json: {
+        machines: [
+          { id: 'm1', name: 'laptop', os: 'linux', lastSeenAt: '2026-11-16T11:59:30.000Z', online: true },
+          { id: 'm2', name: 'desk', os: 'darwin', lastSeenAt: '2026-11-16T11:58:00.000Z', online: false },
+        ],
+      },
+    });
+  });
+});
+
+describe('POST /api/sessions', () => {
+  it('creating a session appends session.created and a createSession command in one tx', async () => {
+    const hints: string[] = [];
+    bus.subscribe({ kind: 'machine', id: 'm1' }, (seq) => hints.push(`machine:${seq}`));
+    const r = await call('POST', '/api/sessions', { body: { machineId: 'm1', runtime: 'claude', title: 'Fix it' } });
+    expect(r.status).toBe(201);
+    const session = r.json.session!;
+    expect(session).toMatchObject({ userId: 'u1', machineId: 'm1', runtime: 'claude', title: 'Fix it', status: 'pending', lastSeq: 1, createdAt: NOW.toISOString() });
+    expect(session.id).toMatch(/^ses_[A-Za-z0-9]{16,}$/);
+    bus.subscribe({ kind: 'session', id: session.id }, () => hints.push('late-session'));
+
+    const evs = await events(session.id);
+    expect(evs).toEqual([
+      { seq: 1, sessionId: session.id, type: 'session.created', v: [1, 0], at: NOW.toISOString(), payload: { session: { id: session.id, title: 'Fix it', machineId: 'm1', runtime: 'claude', status: 'pending' } } },
+    ]);
+    const cmds = await commands();
+    expect(cmds).toEqual([{ seq: 1, id: `session:${session.id}`, op: 'createSession', args: { sessionId: session.id, runtime: 'claude', title: 'Fix it' }, at: NOW.toISOString() }]);
+    expect(CommandArgsSchemas.createSession.safeParse(cmds[0]!.args).success).toBe(true);
+    expect(hints).toEqual(['machine:1']);
+    expect((await call('GET', '/api/sessions')).json.sessions!.map((s) => s.id)).toEqual(['s1', session.id]);
+  });
+
+  it('is 404 for another user’s, a revoked or an unknown machine and writes nothing', async () => {
+    for (const machineId of ['m4', 'm3', 'nope']) {
+      const r = await call('POST', '/api/sessions', { body: { machineId, runtime: 'claude' } });
+      expect(r.status, machineId).toBe(404);
+      expect(r.json.code).toBe('not_found');
+    }
+    for (const m of ['m3', 'm4']) expect(await commands(m)).toEqual([]);
+    expect((await call('GET', '/api/sessions')).json.sessions).toHaveLength(1);
+  });
+
+  it('rejects a malformed body with 400', async () => {
+    for (const body of ['{x', {}, { machineId: 'm1' }, { machineId: 'm1', runtime: '' }, { machineId: 'm1', runtime: 'claude', title: 5 }]) {
+      const r = await call('POST', '/api/sessions', { body });
+      expect(r.status, JSON.stringify(body)).toBe(400);
+      expect(r.json.code).toBe('invalid_request');
+    }
+  });
+});
+
+describe('GET /api/sessions', () => {
+  it('lists only the user’s sessions', async () => {
+    expect((await call('GET', '/api/sessions')).json.sessions!.map((s) => s.id)).toEqual(['s1']);
+    expect((await call('GET', '/api/sessions', { user: 'u2' })).json).toEqual({ sessions: [] });
+  });
+});
+
+describe('POST /api/sessions/:id/runs', () => {
+  it('startRun is idempotent by idempotencyKey', async () => {
+    const tool = { name: 'lookup', description: 'Look up an order', input: z.object({ orderId: z.string() }), requiresConfirmation: true, handler: async () => null };
+    await hub.close();
+    hub = make({ tools: [tool] });
+    const hints: number[] = [];
+    bus.subscribe({ kind: 'machine', id: 'm1' }, (seq) => hints.push(seq));
+
+    const a = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', permission: 'read', idempotencyKey: 'k1' } });
+    expect(a.status).toBe(202);
+    expect(a.json.run).toEqual({ id: expect.stringMatching(/^run_[A-Za-z0-9]{16,}$/), sessionId: 's1', state: 'queued', createdAt: NOW.toISOString() });
+    const again = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', permission: 'read', idempotencyKey: 'k1' } });
+    expect(again).toEqual(a);
+    const other = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'more', idempotencyKey: 'k2' } });
+    expect(other.json.run!.id).not.toBe(a.json.run!.id);
+
+    const cmds = await commands();
+    expect(cmds.map((c) => c.id)).toEqual(['run:s1:k1', 'run:s1:k2']);
+    const args = cmds[0]!.args as { tools: Array<{ inputSchema: unknown }> };
+    expect(args).toEqual({
+      sessionId: 's1',
+      runId: a.json.run!.id,
+      prompt: 'hi',
+      permission: 'read',
+      tools: [{ name: 'lookup', description: 'Look up an order', inputSchema: z.toJSONSchema(tool.input, { io: 'input' }), requiresConfirmation: true }],
+    });
+    expect(args.tools[0]!.inputSchema).toMatchObject({ type: 'object', properties: { orderId: { type: 'string' } }, required: ['orderId'] });
+    expect(CommandArgsSchemas.startRun.safeParse(args).success).toBe(true);
+    expect((cmds[1]!.args as { permission: string }).permission).toBe('write');
+    expect(hints.at(-1)).toBe(2);
+    expect(await store.tx((t) => t.getRun(a.json.run!.id))).toMatchObject({ state: 'queued' });
+  });
+
+  it('rejects a missing or bad idempotencyKey, prompt or permission with 400', async () => {
+    for (const body of [{ prompt: 'x' }, { prompt: 'x', idempotencyKey: '' }, { prompt: 'x', idempotencyKey: 'k'.repeat(129) }, { idempotencyKey: 'k' }, { prompt: 'x', idempotencyKey: 'k', permission: 'root' }]) {
+      const r = await call('POST', '/api/sessions/s1/runs', { body });
+      expect(r.status, JSON.stringify(body)).toBe(400);
+    }
+    expect(await commands()).toEqual([]);
+  });
+});
+
+describe('POST /api/runs/:id/cancel', () => {
+  it('appends one cancelRun for an active run', async () => {
+    await setRun('r1', 'running');
+    const a = await call('POST', '/api/runs/r1/cancel');
+    expect(a).toEqual({ status: 202, json: { run: expect.objectContaining({ id: 'r1', state: 'running' }) } });
+    expect((await call('POST', '/api/runs/r1/cancel')).status).toBe(202);
+    expect(await commands()).toEqual([{ seq: 1, id: 'cancel:r1', op: 'cancelRun', args: { runId: 'r1' }, at: NOW.toISOString() }]);
+  });
+
+  it('cancel on a terminal run is 409 run_not_active', async () => {
+    await setRun('r1', 'completed');
+    const r = await call('POST', '/api/runs/r1/cancel');
+    expect(r.status).toBe(409);
+    expect(r.json.code).toBe('run_not_active');
+    expect(await commands()).toEqual([]);
+    expect((await call('POST', '/api/runs/nope/cancel')).status).toBe(404);
+  });
+});
+
+describe('GET /api/sessions/:id/events', () => {
+  it('another user gets 404 for the session and its events', async () => {
+    await setRun('r1', 'running');
+    for (const [m, p, body] of [
+      ['GET', '/api/sessions/s1/events?after=0', undefined],
+      ['POST', '/api/sessions/s1/runs', { prompt: 'x', idempotencyKey: 'k' }],
+      ['POST', '/api/runs/r1/cancel', undefined],
+    ] as const) {
+      const r = await call(m, p, { user: 'u2', body });
+      expect(r.status, `${m} ${p}`).toBe(404);
+      expect(r.json.code).toBe('not_found');
+    }
+    const sse = (await hub.handle(req('GET', '/api/sessions/s1/events', { user: 'u2', headers: { accept: 'text/event-stream' } })))!;
+    expect(sse.status).toBe(404);
+    expect(await commands()).toEqual([]);
+    // the owner reaches the same routes
+    expect((await call('GET', '/api/sessions/s1/events?after=0')).status).toBe(200);
+    expect((await call('POST', '/api/runs/r1/cancel')).status).toBe(202);
+  });
+
+  it('JSON long-poll returns events after the cursor, at most 500, or [] at longPollMs', async () => {
+    await store.tx(async (t) => {
+      for (let i = 1; i <= 520; i++) await t.appendEvent({ sessionId: 's1', type: 'message.delta', v: [1, 0], at: AT, payload: { messageId: 'x', chunkIndex: i, text: '' } });
+    });
+    const first = await call('GET', '/api/sessions/s1/events?after=0');
+    expect(first.status).toBe(200);
+    expect(first.json.events!.map((e) => e.seq)).toEqual(Array.from({ length: 500 }, (_, i) => i + 1));
+    const rest = await call('GET', '/api/sessions/s1/events?after=500');
+    expect(rest.json.events!.map((e) => e.seq)).toEqual(Array.from({ length: 20 }, (_, i) => i + 501));
+    expect(await call('GET', '/api/sessions/s1/events?after=520')).toEqual({ status: 200, json: { events: [] } });
+    expect((await call('GET', '/api/sessions/s1/events')).json.events).toHaveLength(500);
+    for (const q of ['?after=-1', '?after=x', '?after=1.5']) expect((await call('GET', `/api/sessions/s1/events${q}`)).status, q).toBe(400);
+  });
+
+  it('JSON long-poll wakes on a new event', async () => {
+    await hub.close();
+    hub = make({ longPollMs: 5000, pollIntervalMs: 5000 });
+    const started = Date.now();
+    const p = call('GET', '/api/sessions/s1/events?after=0');
+    setTimeout(() => void agentReport(0, [delta(1)]), 50);
+    const r = await p;
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(r.json.events!.map((e) => e.seq)).toEqual([1]);
+  });
+
+  it('events stream resumes by cursor with no gap or duplicate', async () => {
+    await hub.close();
+    hub = make({ streamMaxMs: 300, pollIntervalMs: 1000 });
+    // the agent reports 50 events, one every 20 ms (~1 s), so they straddle several stream windows
+    let reported = 0;
+    const agent = (async () => {
+      for (let seq = 1; seq <= 50; seq++) {
+        await new Promise((r) => setTimeout(r, 20));
+        const res = await agentReport(seq - 1, [delta(seq)]);
+        expect(res!.status).toBe(200);
+        reported = seq;
+      }
+    })();
+
+    const seqs: number[] = [];
+    let windows = 0;
+    let lastId: string | undefined;
+    while (seqs.length < 50 && windows < 20) {
+      windows++;
+      const headers: Record<string, string> = { accept: 'text/event-stream' };
+      if (lastId !== undefined) headers['last-event-id'] = lastId;
+      // `after=0` is always sent: Last-Event-ID must override it
+      const started = Date.now();
+      const res = (await hub.handle(req('GET', '/api/sessions/s1/events?after=0', { headers })))!;
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toMatch(/^text\/event-stream/);
+      const text = await res.text(); // ends when the hub closes the stream at streamMaxMs
+      expect(Date.now() - started).toBeLessThan(1500);
+      for (const f of parseSse(text)) {
+        if (f.comment !== undefined) continue;
+        const e = JSON.parse(f.data!) as HubEvent;
+        expect(f.id).toBe(String(e.seq));
+        expect(f.event).toBe(e.type);
+        seqs.push(e.seq);
+        lastId = f.id;
+      }
+    }
+    await agent;
+    expect(reported).toBe(50);
+    expect(windows).toBeGreaterThan(1);
+    expect(seqs).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
+  });
+
+  it('a stream stops at once on client abort and releases its bus subscription', async () => {
+    let subs = 0;
+    const counting: Bus = {
+      notify: (l, s) => bus.notify(l, s),
+      subscribe: (l, cb) => {
+        subs++;
+        const off = bus.subscribe(l, cb);
+        return () => {
+          subs--;
+          off();
+        };
+      },
+      close: async () => {},
+    };
+    await hub.close();
+    hub = make({ bus: counting, streamMaxMs: 60_000, pollIntervalMs: 60_000 });
+    const ac = new AbortController();
+    const res = (await hub.handle(req('GET', '/api/sessions/s1/events', { headers: { accept: 'text/event-stream' }, signal: ac.signal })))!;
+    const reader = res.body!.getReader();
+    const pending = reader.read();
+    await vi.waitFor(() => expect(subs).toBe(1));
+    await agentReport(0, [delta(1)]);
+    const first = new TextDecoder().decode((await pending).value);
+    expect(parseSse(first)[0]).toMatchObject({ id: '1', event: 'message.delta' });
+    await vi.waitFor(() => expect(subs).toBe(1));
+    ac.abort();
+    await vi.waitFor(() => expect(subs).toBe(0));
+    expect((await reader.read()).done).toBe(true);
+
+    // cancelling the body (no request signal) releases it too
+    const res2 = (await hub.handle(req('GET', '/api/sessions/s1/events?after=1', { headers: { accept: 'text/event-stream' } })))!;
+    const r2 = res2.body!.getReader();
+    void r2.read();
+    await vi.waitFor(() => expect(subs).toBe(1));
+    await r2.cancel();
+    await vi.waitFor(() => expect(subs).toBe(0));
+  });
+
+  it('sends a comment heartbeat while idle', async () => {
+    const router = createRouter('/uncage');
+    registerBrowserRoutes(router, {
+      store, bus, getUser, tools: [], longPollMs: 50, streamMaxMs: 250, pollIntervalMs: 1000, heartbeatMs: 60, now: () => NOW, logger: silentLogger,
+    });
+    const r = req('GET', '/api/sessions/s1/events', { headers: { accept: 'text/event-stream' } });
+    const m = router.match(r);
+    if (!m.inBase || !m.handler) throw new Error('route not found');
+    const res = await m.handler({ req: r, url: new URL(r.url), params: m.params });
+    const frames = parseSse(await res.text());
+    expect(frames.length).toBeGreaterThanOrEqual(2);
+    expect(frames.every((f) => f.comment === 'ping')).toBe(true);
+  });
+});
+

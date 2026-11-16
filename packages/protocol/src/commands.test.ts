@@ -1,0 +1,45 @@
+import { describe, expect, it } from 'vitest';
+import { CommandArgsSchemas } from './commands.js';
+
+const startRun = {
+  sessionId: 's1',
+  runId: 'run_1',
+  prompt: 'Find order 42',
+  permission: 'write',
+  tools: [
+    {
+      name: 'lookup',
+      description: 'Look up an order',
+      inputSchema: { type: 'object', properties: { orderId: { type: 'string' } }, required: ['orderId'] },
+      requiresConfirmation: true,
+    },
+    { name: 'ping', description: 'No input', inputSchema: { type: 'object' } },
+  ],
+};
+
+describe('CommandArgsSchemas.startRun', () => {
+  it('accepts args with tool descriptors and keeps them as sent', () => {
+    const r = CommandArgsSchemas.startRun.safeParse(startRun);
+    expect(r.success).toBe(true);
+    expect(r.data).toEqual(startRun);
+  });
+
+  it('accepts an empty tool list and tolerates extra fields', () => {
+    const r = CommandArgsSchemas.startRun.safeParse({ ...startRun, tools: [], future: 1 });
+    expect(r.success).toBe(true);
+    expect(r.data).toMatchObject({ tools: [], future: 1 });
+    const t = CommandArgsSchemas.startRun.safeParse({ ...startRun, tools: [{ ...startRun.tools[0], extra: 'x' }] });
+    expect(t.success).toBe(true);
+  });
+
+  it('rejects a bad tool descriptor, permission or missing tools', () => {
+    for (const bad of [
+      { ...startRun, tools: [{ description: 'no name', inputSchema: {} }] },
+      { ...startRun, tools: [{ ...startRun.tools[0], requiresConfirmation: 'yes' }] },
+      { ...startRun, permission: 'root' },
+      { sessionId: 's1', runId: 'r', prompt: 'p', permission: 'read' },
+    ]) {
+      expect(CommandArgsSchemas.startRun.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+    }
+  });
+});

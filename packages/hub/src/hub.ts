@@ -1,4 +1,5 @@
 import { registerAgentRoutes } from './agent-api.js';
+import { registerBrowserRoutes } from './browser-api.js';
 import { memoryBus, pollBus, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse } from './http/errors.js';
 import { createRouter } from './http/router.js';
@@ -47,13 +48,22 @@ export function createHub(opts: HubOptions): Hub {
   }
   const logger = opts.logger ?? silentLogger;
 
+  const longPollMs = opts.longPollMs ?? 25_000;
+  const pollIntervalMs = opts.pollIntervalMs ?? 1_000;
+  const now = opts.now ?? (() => new Date());
+
   const router = createRouter(basePath);
-  registerAgentRoutes(router, {
+  registerAgentRoutes(router, { store, bus, longPollMs, pollIntervalMs, now, logger });
+  registerBrowserRoutes(router, {
     store,
     bus,
-    longPollMs: opts.longPollMs ?? 25_000,
-    pollIntervalMs: opts.pollIntervalMs ?? 1_000,
-    now: opts.now ?? (() => new Date()),
+    getUser: opts.getUser,
+    tools: opts.tools ?? [],
+    longPollMs,
+    streamMaxMs: opts.streamMaxMs ?? 240_000,
+    pollIntervalMs,
+    heartbeatMs: 15_000,
+    now,
     logger,
   });
 

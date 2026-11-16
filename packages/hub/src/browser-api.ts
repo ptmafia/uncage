@@ -1,0 +1,295 @@
+import type { HubEvent, ToolDescriptor } from '@uncage/protocol';
+import { z } from 'zod';
+import { publishHints } from './agent-api.js';
+import { waitForLog, type Bus } from './bus/index.js';
+import { HubHttpError, errorResponse, jsonResponse as json, readJson } from './http/errors.js';
+import type { RouteContext, Router } from './http/router.js';
+import type { Hint } from './ingest.js';
+import type { HubLogger } from './logger.js';
+import { eventStream } from './sse.js';
+import { isTerminalRunState, type HubStore, type HubTx, type RunRecord, type SessionRecord } from './store/types.js';
+import type { SiteTool } from './tools-types.js';
+
+export type BrowserApiDeps = {
+  store: HubStore;
+  bus: Bus;
+  getUser: (req: Request) => Promise<{ id: string } | null>;
+  tools: SiteTool[];
+  longPollMs: number;
+  streamMaxMs: number;
+  pollIntervalMs: number;
+  /** SSE comment heartbeat interval. */
+  heartbeatMs: number;
+  now: () => Date;
+  logger: HubLogger;
+};
+
+/** A machine counts as online when it was seen within this window. */
+export const ONLINE_WINDOW_MS = 60_000;
+/** Most events in one long-poll response or one SSE read. */
+export const EVENT_BATCH = 500;
+const SESSION_BODY_BYTES = 64 * 1024;
+const RUN_BODY_BYTES = 1024 * 1024;
+
+const CreateSessionSchema = z.looseObject({
+  machineId: z.string().min(1),
+  runtime: z.string().min(1),
+  title: z.string().optional(),
+});
+const StartRunSchema = z.looseObject({
+  prompt: z.string().min(1),
+  permission: z.enum(['read', 'write', 'grant']).optional(),
+  idempotencyKey: z.string().min(1).max(128),
+});
+
+function parse<T>(schema: z.ZodType<T>, value: unknown): T {
+  const r = schema.safeParse(value);
+  if (!r.success) throw new HubHttpError(400, { code: 'invalid_request', message: z.prettifyError(r.error) });
+  return r.data;
+}
+
+const notFound = (what: string) => new HubHttpError(404, { code: 'not_found', message: `${what} not found` });
+
+/** `run_` / `ses_` + 128 random bits as base62-ish alphanumerics (Web Crypto). */
+function randomId(prefix: string): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = crypto.getRandomValues(new Uint8Array(22));
+  return prefix + Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+}
+
+/** A cursor is a non-negative safe integer in plain digits; `null` when absent. */
+function parseCursor(raw: string | null, name: string): number | null {
+  if (raw === null) return null;
+  const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(n)) {
+    throw new HubHttpError(400, { code: 'invalid_request', message: `\`${name}\` must be a non-negative integer` });
+  }
+  return n;
+}
+
+/** The descriptor an agent sees for a site tool; its JSON Schema describes the accepted input. */
+export function toolDescriptor(t: SiteTool): ToolDescriptor {
+  return {
+    name: t.name,
+    description: t.description,
+    inputSchema: z.toJSONSchema(t.input, { io: 'input' }),
+    ...(t.requiresConfirmation !== undefined ? { requiresConfirmation: t.requiresConfirmation } : {}),
+  };
+}
+
+/** The user's session, else 404 (another user's session is indistinguishable from a missing one). */
+async function ownSession(t: HubTx, userId: string, sessionId: string): Promise<SessionRecord> {
+  const s = await t.getSession(sessionId);
+  if (!s || s.userId !== userId) throw notFound('Session');
+  return s;
+}
+
+/**
+ * Registers the browser API (all routes need `getUser`):
+ * `GET /api/machines`, `POST|GET /api/sessions`, `POST /api/sessions/:id/runs`,
+ * `POST /api/runs/:id/cancel`, `GET /api/sessions/:id/events` (SSE or JSON long-poll).
+ *
+ * Lock order in every transaction: the machine row (taken by `appendCommand`) before any session
+ * row (taken by `insertSession` / `appendEvent`), the same order agent report ingest uses, so the
+ * two never deadlock. Bus hints are published only after commit.
+ */
+export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): void {
+  const { store, bus, logger } = deps;
+  // Converted once: a tool whose input cannot be expressed as JSON Schema fails at createHub.
+  const tools = deps.tools.map(toolDescriptor);
+  const nowIso = () => deps.now().toISOString();
+
+  const authed =
+    (fn: (ctx: RouteContext, userId: string) => Promise<Response>) =>
+    async (ctx: RouteContext): Promise<Response> => {
+      const user = await deps.getUser(ctx.req);
+      if (!user) return errorResponse(401, { code: 'unauthorized', message: 'Sign in required' });
+      return fn(ctx, user.id);
+    };
+
+  router.add(
+    'GET',
+    '/api/machines',
+    authed(async (_ctx, userId) => {
+      const now = deps.now().getTime();
+      const machines = await store.tx((t) => t.listMachines(userId));
+      return json(200, {
+        machines: machines
+          .filter((m) => !m.revokedAt)
+          .map((m) => ({
+            id: m.id,
+            name: m.name,
+            os: m.os,
+            lastSeenAt: m.lastSeenAt,
+            online: now - Date.parse(m.lastSeenAt) <= ONLINE_WINDOW_MS,
+          })),
+      });
+    }),
+  );
+
+  router.add(
+    'POST',
+    '/api/sessions',
+    authed(async ({ req }, userId) => {
+      const body = parse(CreateSessionSchema, await readJson(req, SESSION_BODY_BYTES));
+      const at = nowIso();
+      const sessionId = randomId('ses_');
+      const { session, hints } = await store.tx(async (t) => {
+        const machine = await t.getMachine(body.machineId);
+        if (!machine || machine.userId !== userId || machine.revokedAt) throw notFound('Machine');
+        // Lock order: machine row first (appendCommand), then the new session row and its event.
+        const cmd = await t.appendCommand(machine.id, {
+          id: `session:${sessionId}`,
+          op: 'createSession',
+          args: { sessionId, runtime: body.runtime, ...(body.title !== undefined ? { title: body.title } : {}) },
+          at,
+        });
+        const record: SessionRecord = {
+          id: sessionId,
+          userId,
+          machineId: machine.id,
+          runtime: body.runtime,
+          ...(body.title !== undefined ? { title: body.title } : {}),
+          status: 'pending',
+          settings: {},
+          lastSeq: 0,
+          createdAt: at,
+        };
+        await t.insertSession(record);
+        const ev = await t.appendEvent({
+          sessionId,
+          type: 'session.created',
+          v: machine.protocol,
+          at,
+          payload: {
+            session: {
+              id: sessionId,
+              ...(body.title !== undefined ? { title: body.title } : {}),
+              machineId: machine.id,
+              runtime: body.runtime,
+              status: 'pending',
+            },
+          },
+        });
+        const hints: Hint[] = [
+          { log: { kind: 'machine', id: machine.id }, seq: cmd.seq },
+          { log: { kind: 'session', id: sessionId }, seq: ev.seq },
+        ];
+        return { session: { ...record, lastSeq: ev.seq }, hints };
+      });
+      await publishHints(bus, hints, logger);
+      return json(201, { session });
+    }),
+  );
+
+  router.add(
+    'GET',
+    '/api/sessions',
+    authed(async (_ctx, userId) => json(200, { sessions: await store.tx((t) => t.listSessions(userId)) })),
+  );
+
+  router.add(
+    'POST',
+    '/api/sessions/:id/runs',
+    authed(async ({ req, params }, userId) => {
+      const body = parse(StartRunSchema, await readJson(req, RUN_BODY_BYTES));
+      const at = nowIso();
+      const runId = randomId('run_');
+      const { run, hints } = await store.tx(async (t) => {
+        const session = await ownSession(t, userId, params.id!);
+        // Lock order: machine row first (appendCommand), then the run. The command id makes the
+        // request idempotent: a replay gets the stored command back and answers the run it names.
+        const cmd = await t.appendCommand(session.machineId, {
+          id: `run:${session.id}:${body.idempotencyKey}`,
+          op: 'startRun',
+          args: { sessionId: session.id, runId, prompt: body.prompt, permission: body.permission ?? 'write', tools },
+          at,
+        });
+        const storedRunId = (cmd.args as { runId?: unknown } | null)?.runId;
+        if (storedRunId !== runId) {
+          const existing = typeof storedRunId === 'string' ? await t.getRun(storedRunId) : null;
+          if (!existing) throw new Error(`startRun replay: command ${cmd.id} names no stored run`);
+          return { run: existing, hints: [] as Hint[] };
+        }
+        const record: RunRecord = { id: runId, sessionId: session.id, state: 'queued', createdAt: at };
+        await t.insertRun(record);
+        return { run: record, hints: [{ log: { kind: 'machine', id: session.machineId }, seq: cmd.seq }] as Hint[] };
+      });
+      await publishHints(bus, hints, logger);
+      return json(202, { run });
+    }),
+  );
+
+  router.add(
+    'POST',
+    '/api/runs/:id/cancel',
+    authed(async ({ params }, userId) => {
+      const { run, hints } = await store.tx(async (t) => {
+        const found = await t.getRun(params.id!);
+        if (!found) throw notFound('Run');
+        const session = await t.getSession(found.sessionId);
+        if (!session || session.userId !== userId) throw notFound('Run');
+        // Lock the machine row (appendCommand) before judging the run: report ingest moves runs
+        // only while holding that lock, so the state read below is current. A refusal rolls the
+        // command back with the transaction.
+        const cmd = await t.appendCommand(session.machineId, {
+          id: `cancel:${found.id}`,
+          op: 'cancelRun',
+          args: { runId: found.id },
+          at: nowIso(),
+        });
+        const run = (await t.getRun(found.id))!;
+        if (isTerminalRunState(run.state)) {
+          throw new HubHttpError(409, { code: 'run_not_active', message: `Run ${run.id} is already ${run.state}` });
+        }
+        return { run, hints: [{ log: { kind: 'machine', id: session.machineId }, seq: cmd.seq }] as Hint[] };
+      });
+      await publishHints(bus, hints, logger);
+      return json(202, { run });
+    }),
+  );
+
+  router.add(
+    'GET',
+    '/api/sessions/:id/events',
+    authed(async ({ req, url, params }, userId) => {
+      const session = await store.tx((t) => ownSession(t, userId, params.id!));
+      const after =
+        parseCursor(req.headers.get('last-event-id'), 'Last-Event-ID') ?? parseCursor(url.searchParams.get('after'), 'after') ?? 0;
+      const log = { kind: 'session', id: session.id } as const;
+      const read = (a: number): Promise<HubEvent[]> => store.tx((t) => t.readEvents(session.id, a, EVENT_BATCH));
+
+      if ((req.headers.get('accept') ?? '').includes('text/event-stream')) {
+        const body = eventStream({
+          bus,
+          log,
+          after,
+          read,
+          maxMs: deps.streamMaxMs,
+          pollIntervalMs: deps.pollIntervalMs,
+          heartbeatMs: deps.heartbeatMs,
+          signal: req.signal,
+          logger,
+        });
+        return new Response(body, {
+          status: 200,
+          headers: {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-accel-buffering': 'no',
+          },
+        });
+      }
+      const events = await waitForLog({
+        bus,
+        log,
+        after,
+        read,
+        timeoutMs: deps.longPollMs,
+        pollIntervalMs: deps.pollIntervalMs,
+        signal: req.signal,
+      });
+      return json(200, { events });
+    }),
+  );
+}
