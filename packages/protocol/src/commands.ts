@@ -1,0 +1,37 @@
+import { z } from 'zod';
+import { ErrorBodySchema, ToolDescriptorSchema } from './errors.js';
+
+export type CommandOp =
+  | 'createSession'
+  | 'startRun'
+  | 'cancelRun'
+  | 'decide'
+  | 'toolResult'
+  | 'updateSettings'
+  | 'grantUpdate'
+  | 'revoke';
+
+export type Command = { seq: number; id: string; op: string; args: unknown; at: string };
+
+export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
+  createSession: z.looseObject({ sessionId: z.string(), runtime: z.string(), title: z.string().optional() }),
+  startRun: z.looseObject({
+    sessionId: z.string(),
+    runId: z.string(),
+    prompt: z.string(),
+    permission: z.enum(['read', 'write', 'grant']),
+    tools: z.array(ToolDescriptorSchema),
+  }),
+  cancelRun: z.looseObject({ runId: z.string() }),
+  decide: z.looseObject({ approvalId: z.string(), decision: z.enum(['allow', 'deny']) }),
+  toolResult: z.looseObject({
+    toolCallId: z.string(),
+    ok: z.boolean(),
+    result: z.unknown().optional(),
+    error: ErrorBodySchema.optional(),
+  }),
+  updateSettings: z.looseObject({ sessionId: z.string(), settings: z.record(z.string(), z.unknown()) }),
+  // Placeholders until phase 4.
+  grantUpdate: z.looseObject({}),
+  revoke: z.looseObject({}),
+};

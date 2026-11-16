@@ -1,0 +1,35 @@
+import { z } from 'zod';
+
+export const ERROR_CODES = [
+  'unauthorized',
+  'not_found',
+  'invalid_request',
+  'incompatible_protocol',
+  'approval_already_decided',
+  'run_not_active',
+  'tool_not_offered',
+  'rate_limited',
+  'internal',
+] as const;
+export type ErrorCode = (typeof ERROR_CODES)[number];
+
+/** `code` stays a plain string so newer peers may send codes this version does not know. */
+export const ErrorBodySchema = z.looseObject({
+  code: z.string(),
+  message: z.string(),
+  details: z.unknown().optional(),
+});
+export type ErrorBody = { code: string; message: string; details?: unknown };
+
+export const ToolDescriptorSchema = z.looseObject({
+  name: z.string(),
+  description: z.string(),
+  inputSchema: z.unknown(),
+  requiresConfirmation: z.boolean().optional(),
+});
+export type ToolDescriptor = {
+  name: string;
+  description: string;
+  inputSchema: unknown;
+  requiresConfirmation?: boolean;
+};

@@ -1,0 +1,99 @@
+import { z } from 'zod';
+import { ErrorBodySchema } from './errors.js';
+import type { Decoded } from './frame.js';
+import type { ProtocolVersion } from './version.js';
+
+export const EVENT_TYPES = [
+  'session.created',
+  'session.updated',
+  'run.started',
+  'run.completed',
+  'run.failed',
+  'run.cancelled',
+  'run.incomplete',
+  'message.started',
+  'message.delta',
+  'message.completed',
+  'tool.started',
+  'tool.updated',
+  'tool.completed',
+  'tool.failed',
+  'approval.requested',
+  'approval.resolved',
+  'system.warning',
+] as const;
+export type EventType = (typeof EVENT_TYPES)[number];
+
+export type HubEvent = {
+  seq: number;
+  sessionId: string;
+  runId?: string;
+  type: string;
+  v: ProtocolVersion;
+  at: string;
+  payload: unknown;
+};
+
+const SessionRef = z.looseObject({ id: z.string(), title: z.string().optional() });
+const RunRef = z.looseObject({ id: z.string(), sessionId: z.string(), prompt: z.string().optional() });
+const ApprovalRef = z.looseObject({ id: z.string(), runId: z.string().optional(), state: z.string().optional() });
+
+export const EventPayloadSchemas: Record<EventType, z.ZodType> = {
+  'session.created': z.looseObject({ session: SessionRef }),
+  'session.updated': z.looseObject({ session: SessionRef }),
+  'run.started': z.looseObject({ run: RunRef }),
+  'run.completed': z.looseObject({ runId: z.string(), durationMs: z.number() }),
+  'run.failed': z.looseObject({ runId: z.string(), error: ErrorBodySchema }),
+  'run.cancelled': z.looseObject({ runId: z.string() }),
+  'run.incomplete': z.looseObject({
+    reason: z.enum(['outbox_overflow', 'machine_revoked']),
+    droppedReports: z.number().int().nonnegative(),
+  }),
+  'message.started': z.looseObject({ messageId: z.string(), role: z.literal('assistant') }),
+  'message.delta': z.looseObject({ messageId: z.string(), chunkIndex: z.number().int(), text: z.string() }),
+  'message.completed': z.looseObject({ messageId: z.string(), text: z.string() }),
+  'tool.started': z.looseObject({
+    toolId: z.string(),
+    name: z.string(),
+    title: z.string().optional(),
+    input: z.unknown().optional(),
+  }),
+  'tool.updated': z.looseObject({ toolId: z.string(), output: z.string().optional() }),
+  'tool.completed': z.looseObject({
+    toolId: z.string(),
+    output: z.string().optional(),
+    durationMs: z.number().optional(),
+  }),
+  'tool.failed': z.looseObject({
+    toolId: z.string(),
+    error: z.string(),
+    declined: z.boolean().optional(),
+  }),
+  'approval.requested': z.looseObject({ approval: ApprovalRef }),
+  'approval.resolved': z.looseObject({ approval: ApprovalRef }),
+  'system.warning': z.looseObject({ code: z.string(), message: z.string() }),
+};
+
+const VersionSchema = z.tuple([z.number().int().nonnegative(), z.number().int().nonnegative()]);
+
+const EnvelopeSchema = z.looseObject({
+  seq: z.number().int().nonnegative(),
+  sessionId: z.string(),
+  runId: z.string().optional(),
+  type: z.string(),
+  v: VersionSchema,
+  at: z.string(),
+  payload: z.unknown(),
+});
+
+export function parseEvent(raw: unknown): Decoded<HubEvent> {
+  const env = EnvelopeSchema.safeParse(raw);
+  if (!env.success) return { kind: 'invalid', error: env.error.message };
+  const event = env.data as HubEvent;
+  if (!Object.hasOwn(EventPayloadSchemas, event.type)) {
+    return { kind: 'unknown', type: event.type, raw };
+  }
+  const payload = EventPayloadSchemas[event.type as EventType].safeParse(event.payload);
+  if (!payload.success) return { kind: 'invalid', error: payload.error.message };
+  return { kind: 'known', value: { ...event, payload: payload.data } };
+}

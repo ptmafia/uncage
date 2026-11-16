@@ -1,2 +1,6 @@
 export * from './version.js';
 export * from './frame.js';
+export * from './errors.js';
+export * from './events.js';
+export * from './commands.js';
+export * from './reports.js';
