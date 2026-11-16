@@ -220,3 +220,36 @@ describe.each(['memory', 'poll'] as const)('kernel golden path across two nodes 
     expect(fake.errors).toEqual([]);
   });
 });
+
+describe('FakeAgent', () => {
+  it('resyncs from details.cursor after a 409 gap and re-sends', async () => {
+    const h = await startHubHarness({ user: USER, pollIntervalMs: 20, longPollMs: 500 });
+    const fake = new FakeAgent({ baseUrl: h.baseUrl, token: h.machineToken, fetch: h.fetchAs(USER), script: { onStartRun: () => [] } });
+    try {
+      await fake.start();
+      // Pretend the agent believes the hub confirmed more than it did: its next POST leaves a gap.
+      fake.reportCursor = 5;
+      const browser = h.fetchAs(USER);
+      const created = await browser(`${h.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ machineId: h.machineId, runtime: 'fake' }),
+      });
+      const { session } = (await created.json()) as { session: SessionView };
+      await vi.waitFor(async () => expect((await h.store.tx((t) => t.getSession(session.id)))?.status).toBe('ready'), {
+        timeout: 5_000,
+        interval: 20,
+      });
+      expect(fake.posts.map((p) => [p.from, p.status])).toEqual([
+        [5, 409],
+        [0, 200],
+      ]);
+      expect(fake.reportCursor).toBe(1);
+      await fake.stop();
+      expect(fake.errors).toEqual([]);
+    } finally {
+      await fake.stop();
+      await h.close();
+    }
+  });
+});

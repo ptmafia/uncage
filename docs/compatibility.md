@@ -275,9 +275,9 @@ Notes:
 | --- | --- | --- |
 | `@uncage/protocol` | 6 passed | 15 passed |
 | `@uncage/hub` | 10 passed | 102 passed |
-| `@uncage/testkit` | 3 passed, 1 skipped | 60 passed, 24 skipped |
+| `@uncage/testkit` | 3 passed, 1 skipped | 61 passed, 24 skipped |
 
-The 24 skipped tests are the store contract against a real Postgres (`store.docker.test.ts`), which runs only when `UNCAGE_PG_URL` is set. Run separately against `postgres:16-alpine` (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`), all 84 testkit tests passed. CI runs the same in its `Postgres contracts` job.
+The 24 skipped tests are the store contract against a real Postgres (`store.docker.test.ts`), which runs only when `UNCAGE_PG_URL` is set. Run separately against `postgres:16-alpine` (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`), all 84 testkit tests then present passed. CI runs the same in its `Postgres contracts` job.
 
 The kernel scenario (`packages/testkit/src/kernel.e2e.test.ts`) runs two hubs over one PGlite store. The agent talks only to node 0 and the browser only to node 1. It runs once with a separate memory bus per node (cross-node wake-ups come only from polling) and once with `bus: 'poll'` on both nodes (no hints at all). Both runs check the following:
 
@@ -287,4 +287,4 @@ The kernel scenario (`packages/testkit/src/kernel.e2e.test.ts`) runs two hubs ov
 - After a lost POST response, the overlapping re-POST completes the run, and the hub's record says `completed`.
 - The browser's SSE, resumed with `Last-Event-ID` after each 300 ms window, receives seqs 1..N contiguously, each event exactly once, where N is the session's stored event count.
 
-It passed 5 times in a row (about 2.3 s per run of both scenarios).
+A third test covers the fake agent's resync after a 409 gap. The file passed 5 times in a row (about 2.7 s per run).
