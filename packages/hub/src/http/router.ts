@@ -1,3 +1,5 @@
+import { errorResponse } from './errors.js';
+
 export type RouteContext = { req: Request; url: URL; params: Record<string, string> };
 export type RouteHandler = (ctx: RouteContext) => Promise<Response>;
 
@@ -26,15 +28,23 @@ export function createRouter(basePath: string): Router {
       for (const r of routes) {
         if (r.segments.length !== rest.length) continue;
         const params: Record<string, string> = {};
+        let malformed = false;
         const ok = r.segments.every((seg, i) => {
           if (seg.startsWith(':')) {
-            params[seg.slice(1)] = decodeURIComponent(rest[i]!);
+            try {
+              params[seg.slice(1)] = decodeURIComponent(rest[i]!);
+            } catch {
+              malformed = true;
+            }
             return true;
           }
           return seg === rest[i];
         });
         if (!ok) continue;
         pathMatched = true;
+        if (malformed) {
+          return { inBase: true, params: {}, pathMatched, handler: async () => errorResponse(400, { code: 'invalid_request', message: 'Malformed percent-encoding in path' }) };
+        }
         if (r.method === req.method.toUpperCase()) return { inBase: true, handler: r.handler, params, pathMatched };
       }
       return { inBase: true, params: {}, pathMatched };

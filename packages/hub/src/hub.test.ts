@@ -49,6 +49,19 @@ describe('createHub', () => {
     await store.close();
   });
 
+  it('answers 400 for malformed percent-encoding in a parameter', async () => {
+    const store = await pgliteHubStore({});
+    const hub = createHub({ ...base, store });
+    // routes with params arrive in later tasks; exercise the router directly
+    const { createRouter } = await import('./http/router.js');
+    const r = createRouter('/uncage');
+    r.add('GET', '/api/sessions/:id', async () => new Response('ok'));
+    const m = r.match(new Request('https://site.test/uncage/api/sessions/%E0%A4%A'));
+    expect(m.inBase && m.handler ? (await m.handler({} as never)).status : 0).toBe(400);
+    await hub.close();
+    await store.close();
+  });
+
   it('starts no timers until a request arrives', () => {
     vi.useFakeTimers();
     const hub = createHub({ ...base, store: shared, bus: 'poll' });
