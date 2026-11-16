@@ -128,7 +128,16 @@ export function migrations(t: Tables): string[][] {
       `ALTER TABLE ${t.runs} ADD COLUMN tools jsonb NOT NULL DEFAULT '[]'::jsonb`,
       `CREATE INDEX ${t.toolCalls}_runnable_idx ON ${t.toolCalls} (machine_id, created_at) WHERE state <> 'done'`,
     ],
+    [
+      // Approval and tool-call ids are chosen by agents: unique per machine, not globally, so one
+      // machine cannot claim (or block) another machine's id.
+      `ALTER TABLE ${t.approvals} DROP CONSTRAINT ${t.approvals}_pkey`,
+      `ALTER TABLE ${t.approvals} ADD PRIMARY KEY (machine_id, id)`,
+      `CREATE INDEX ${t.approvals}_id_idx ON ${t.approvals} (id)`,
+      `ALTER TABLE ${t.toolCalls} DROP CONSTRAINT ${t.toolCalls}_pkey`,
+      `ALTER TABLE ${t.toolCalls} ADD PRIMARY KEY (machine_id, id)`,
+    ],
   ];
 }
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;

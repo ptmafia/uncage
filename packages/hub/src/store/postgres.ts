@@ -332,7 +332,7 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
       const { rows } = await c.query(
         `INSERT INTO ${t.approvals} (id, session_id, run_id, machine_id, title, detail, decision, decided_by, decided_at, created_at)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
-         ON CONFLICT (id) DO NOTHING RETURNING id`,
+         ON CONFLICT (machine_id, id) DO NOTHING RETURNING id`,
         [
           a.id,
           a.sessionId,
@@ -348,15 +348,18 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
       );
       return rows.length > 0 ? 'inserted' : 'exists';
     },
-    getApproval: (id) => one(`SELECT ${withAbsent('detail')} FROM ${t.approvals} WHERE id = $1`, [id], toApproval),
-    async decideApproval(id, decision, by, at) {
+    getApproval: (machineId, id) =>
+      one(`SELECT ${withAbsent('detail')} FROM ${t.approvals} WHERE machine_id = $1 AND id = $2`, [machineId, id], toApproval),
+    findApprovalsById: (id) =>
+      all(`SELECT ${withAbsent('detail')} FROM ${t.approvals} WHERE id = $1 ORDER BY created_at, machine_id`, [id], toApproval),
+    async decideApproval(machineId, id, decision, by, at) {
       const { rows } = await c.query(
-        `UPDATE ${t.approvals} SET decision = $2, decided_by = $3, decided_at = $4
-         WHERE id = $1 AND decision IS NULL RETURNING id`,
-        [id, decision, by, at],
+        `UPDATE ${t.approvals} SET decision = $3, decided_by = $4, decided_at = $5
+         WHERE machine_id = $1 AND id = $2 AND decision IS NULL RETURNING id`,
+        [machineId, id, decision, by, at],
       );
       if (rows.length > 0) return 'won';
-      const { rows: found } = await c.query(`SELECT id FROM ${t.approvals} WHERE id = $1`, [id]);
+      const { rows: found } = await c.query(`SELECT id FROM ${t.approvals} WHERE machine_id = $1 AND id = $2`, [machineId, id]);
       return found.length > 0 ? 'lost' : 'missing';
     },
 
@@ -364,7 +367,7 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
       const { rows } = await c.query(
         `INSERT INTO ${t.toolCalls} (id, session_id, run_id, machine_id, name, input, state, claimed_by, lease_until, outcome, created_at)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10::jsonb, $11)
-         ON CONFLICT (id) DO NOTHING RETURNING id`,
+         ON CONFLICT (machine_id, id) DO NOTHING RETURNING id`,
         [
           tc.id,
           tc.sessionId,
@@ -381,22 +384,23 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
       );
       return rows.length > 0 ? 'inserted' : 'exists';
     },
-    getToolCall: (id) => one(`SELECT ${withAbsent('input')} FROM ${t.toolCalls} WHERE id = $1`, [id], toToolCall),
-    async claimToolCall(id, node, leaseUntil, now) {
+    getToolCall: (machineId, id) =>
+      one(`SELECT ${withAbsent('input')} FROM ${t.toolCalls} WHERE machine_id = $1 AND id = $2`, [machineId, id], toToolCall),
+    async claimToolCall(machineId, id, node, leaseUntil, now) {
       const { rows } = await c.query(
-        `UPDATE ${t.toolCalls} SET state = 'running', claimed_by = $2, lease_until = $3
-         WHERE id = $1 AND state <> 'done'
-           AND (claimed_by IS NULL OR lease_until IS NULL OR lease_until::timestamptz <= $4::timestamptz)
+        `UPDATE ${t.toolCalls} SET state = 'running', claimed_by = $3, lease_until = $4
+         WHERE machine_id = $1 AND id = $2 AND state <> 'done'
+           AND (claimed_by IS NULL OR lease_until IS NULL OR lease_until::timestamptz <= $5::timestamptz)
          RETURNING id`,
-        [id, node, leaseUntil, now],
+        [machineId, id, node, leaseUntil, now],
       );
       return rows.length > 0;
     },
-    async completeToolCall(id, result, by) {
+    async completeToolCall(machineId, id, result, by) {
       const { rows } = await c.query(
-        `UPDATE ${t.toolCalls} SET state = 'done', outcome = $2::jsonb
-         WHERE id = $1 AND state <> 'done' AND ($3::text IS NULL OR claimed_by = $3::text) RETURNING id`,
-        [id, json(result), by ?? null],
+        `UPDATE ${t.toolCalls} SET state = 'done', outcome = $3::jsonb
+         WHERE machine_id = $1 AND id = $2 AND state <> 'done' AND ($4::text IS NULL OR claimed_by = $4::text) RETURNING id`,
+        [machineId, id, json(result), by ?? null],
       );
       return rows.length > 0;
     },

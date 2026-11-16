@@ -102,7 +102,7 @@ export type ToolRunner = {
    */
   afterIngest(machineId: string, inserted: readonly string[]): void;
   /** Claims and runs one call; does nothing when another node holds it or it is done. */
-  runToolCall(id: string): Promise<void>;
+  runToolCall(machineId: string, id: string): Promise<void>;
   /** Resolves when all background work started so far has settled. */
   idle(): Promise<void>;
 };
@@ -134,7 +134,7 @@ export async function refuseUnoffered(
     ok: false,
     error: { code: 'tool_not_offered', message: `Tool ${JSON.stringify(call.name)} was not offered to run ${call.runId}` },
   };
-  if (!(await t.completeToolCall(call.id, outcome))) return null;
+  if (!(await t.completeToolCall(call.machineId, call.id, outcome))) return null;
   return (await appendToolResult(t, call.machineId, call.id, outcome, at)).seq;
 }
 
@@ -157,13 +157,13 @@ export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
     deps.waitUntil?.(settled);
   };
 
-  async function runToolCall(id: string): Promise<void> {
+  async function runToolCall(machineId: string, id: string): Promise<void> {
     const start = deps.now();
     const leaseUntil = new Date(start.getTime() + TOOL_LEASE_MS);
     const claimed = await store.tx(async (t) => {
-      const ok = await t.claimToolCall(id, deps.nodeId, leaseUntil.toISOString(), start.toISOString());
+      const ok = await t.claimToolCall(machineId, id, deps.nodeId, leaseUntil.toISOString(), start.toISOString());
       if (!ok) return null;
-      const call = (await t.getToolCall(id))!;
+      const call = (await t.getToolCall(machineId, id))!;
       const session = await t.getSession(call.sessionId);
       return { call, session };
     });
@@ -210,7 +210,7 @@ export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
       store.tx(async (t) => {
         const machine = await t.lockMachine(call.machineId);
         if (!machine) return null;
-        if (!(await t.completeToolCall(id, final, deps.nodeId))) return null;
+        if (!(await t.completeToolCall(machineId, id, final, deps.nodeId))) return null;
         return (await appendToolResult(t, machine.id, id, final, deps.now().toISOString())).seq;
       });
     let seq: number | null;
@@ -234,7 +234,7 @@ export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
     const ids = new Set([...inserted, ...runnable.map((c) => c.id)]);
     await Promise.all(
       [...ids].map((id) =>
-        limit(() => runToolCall(id)).catch((e: unknown) => logger.warn('uncage hub: tool call failed', { toolCallId: id, error: String(e) })),
+        limit(() => runToolCall(machineId, id)).catch((e: unknown) => logger.warn('uncage hub: tool call failed', { toolCallId: id, error: String(e) })),
       ),
     );
   }

@@ -48,7 +48,7 @@ const StartRunSchema = z.looseObject({
   idempotencyKey: z.string().min(1).max(128),
 });
 
-const DecisionSchema = z.looseObject({ decision: z.enum(['allow', 'deny']) });
+const DecisionSchema = z.looseObject({ decision: z.enum(['allow', 'deny']), machineId: z.string().min(1).optional() });
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const r = schema.safeParse(value);
@@ -338,9 +338,15 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
     'POST',
     '/api/approvals/:id/decision',
     authed(async ({ req, params }, userId) => {
-      const { decision } = parse(DecisionSchema, await readJson(req, DECISION_BODY_BYTES));
-      const r = await store.tx((t) => decide(t, params.id!, decision, userId, deps.now()));
+      const { decision, machineId } = parse(DecisionSchema, await readJson(req, DECISION_BODY_BYTES));
+      const r = await store.tx((t) => decide(t, params.id!, decision, userId, deps.now(), machineId));
       if (r.outcome === 'missing') throw notFound('Approval');
+      if (r.outcome === 'ambiguous') {
+        throw new HubHttpError(400, {
+          code: 'invalid_request',
+          message: `Several of your machines have an approval ${params.id}; pass machineId`,
+        });
+      }
       if (r.outcome === 'run_not_active') {
         throw new HubHttpError(409, {
           code: 'run_not_active',

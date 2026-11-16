@@ -96,9 +96,40 @@ describe('approvals', () => {
       const r = await decide(hubs[0]!, `a-${state}`, { decision: 'allow' });
       expect(r.status, state).toBe(409);
       expect(r.json.code).toBe('run_not_active');
-      expect((await store.tx((t) => t.getApproval(`a-${state}`)))!.decision).toBeUndefined();
+      expect((await store.tx((t) => t.getApproval('m1', `a-${state}`)))!.decision).toBeUndefined();
     }
     expect(await commands()).toEqual([]);
+  });
+
+  it('approval ids are per machine: the same id on two of the user’s machines needs machineId', async () => {
+    await insertMachineWithToken(store, 'tok3', { ...base, id: 'm3', userId: 'u1', name: 'desk', os: 'linux' });
+    await store.tx(async (t) => {
+      await t.insertSession({ id: 's3', userId: 'u1', machineId: 'm3', runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT });
+      await t.insertRun({ id: 'r3', sessionId: 's3', state: 'running', createdAt: AT, tools: [] });
+      await t.insertApproval({ id: 'a1', sessionId: 's3', runId: 'r3', machineId: 'm3', title: 'same id', createdAt: AT });
+    });
+    const amb = await decide(hubs[0]!, 'a1', { decision: 'allow' });
+    expect(amb.status).toBe(400);
+    expect(amb.json.code).toBe('invalid_request');
+    const ok = await decide(hubs[0]!, 'a1', { decision: 'deny', machineId: 'm3' });
+    expect(ok.status).toBe(200);
+    expect(ok.json.approval).toMatchObject({ machineId: 'm3', decision: 'deny' });
+    expect(await store.tx((t) => t.getApproval('m1', 'a1'))).not.toHaveProperty('decision');
+    expect((await store.tx((t) => t.readCommands('m3', 0, 10))).map((c) => c.id)).toEqual(['decide:a1']);
+    expect(await commands()).toEqual([]);
+    expect((await decide(hubs[0]!, 'a1', { decision: 'allow', machineId: 'm4' })).status).toBe(404);
+  });
+
+  it('another user cannot reach an approval by reusing its id on their machine', async () => {
+    await insertMachineWithToken(store, 'tok5', { ...base, id: 'm5', userId: 'u2', name: 'x', os: 'linux' });
+    await store.tx(async (t) => {
+      await t.insertSession({ id: 's5', userId: 'u2', machineId: 'm5', runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT });
+      await t.insertRun({ id: 'r5', sessionId: 's5', state: 'running', createdAt: AT, tools: [] });
+      await t.insertApproval({ id: 'a1', sessionId: 's5', runId: 'r5', machineId: 'm5', title: 'theirs', createdAt: AT });
+    });
+    // each user decides only their own a1
+    expect((await decide(hubs[0]!, 'a1', { decision: 'allow' })).json.approval).toMatchObject({ machineId: 'm1' });
+    expect((await decide(hubs[0]!, 'a1', { decision: 'deny' }, 'u2')).json.approval).toMatchObject({ machineId: 'm5', decision: 'deny' });
   });
 
   it('a revoked machine’s approval is 404', async () => {

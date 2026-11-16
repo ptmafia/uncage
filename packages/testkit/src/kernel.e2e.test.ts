@@ -161,7 +161,7 @@ describe.each(['memory', 'poll'] as const)('kernel golden path across two nodes 
     const approvalId = `apr_${run.id}`;
     await vi.waitFor(
       async () => {
-        const a = await h.store.tx((t) => t.getApproval(approvalId));
+        const a = await h.store.tx((t) => t.getApproval(h.machineId, approvalId));
         expect(a).not.toBeNull();
       },
       { timeout: 5_000, interval: 20 },

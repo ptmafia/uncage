@@ -150,26 +150,33 @@ export interface HubTx {
   /** Compare-and-set: moves the cursor to `to` only if it is exactly `from`. Returns whether it moved. */
   advanceReportCursor(machineId: string, from: number, to: number): Promise<boolean>;
 
-  /** Inserts the approval unless one with this id exists (then nothing changes). */
-  insertApproval(a: ApprovalRecord): Promise<'inserted' | 'exists'>;
-  getApproval(id: string): Promise<ApprovalRecord | null>;
-  /** Records the decision only if none exists yet: exactly one caller ever gets `'won'`. */
-  decideApproval(id: string, decision: ApprovalDecision, by: string, at: string): Promise<'won' | 'lost' | 'missing'>;
+  /*
+   * Approval and tool-call ids come from agents, so they are unique per machine only: every lookup
+   * names the machine, and one machine can never claim or shadow another machine's id.
+   */
 
-  /** Inserts the tool call unless one with this id exists (then nothing changes). */
+  /** Inserts the approval unless the machine already has one with this id (then nothing changes). */
+  insertApproval(a: ApprovalRecord): Promise<'inserted' | 'exists'>;
+  getApproval(machineId: string, id: string): Promise<ApprovalRecord | null>;
+  /** Every machine's approval with this id (oldest first); the caller picks the one it may see. */
+  findApprovalsById(id: string): Promise<ApprovalRecord[]>;
+  /** Records the decision only if none exists yet: exactly one caller ever gets `'won'`. */
+  decideApproval(machineId: string, id: string, decision: ApprovalDecision, by: string, at: string): Promise<'won' | 'lost' | 'missing'>;
+
+  /** Inserts the tool call unless the machine already has one with this id (then nothing changes). */
   insertToolCall(t: ToolCallRecord): Promise<'inserted' | 'exists'>;
-  getToolCall(id: string): Promise<ToolCallRecord | null>;
+  getToolCall(machineId: string, id: string): Promise<ToolCallRecord | null>;
   /**
    * Claims the call for `node` until `leaseUntil` when it is not done and either unclaimed or its
    * lease has expired at `now` (`leaseUntil <= now`). Returns whether this node now holds it.
    */
-  claimToolCall(id: string, node: string, leaseUntil: string, now: string): Promise<boolean>;
+  claimToolCall(machineId: string, id: string, node: string, leaseUntil: string, now: string): Promise<boolean>;
   /**
    * Marks the call done with `result`. Only the first completion wins; later ones return false.
    * With `by`, completes only while `by` holds the claim (`claimedBy = by`): a node whose lease was
    * taken over cannot complete.
    */
-  completeToolCall(id: string, result: ToolCallOutcome, by?: string): Promise<boolean>;
+  completeToolCall(machineId: string, id: string, result: ToolCallOutcome, by?: string): Promise<boolean>;
   /**
    * The machine's calls a node may claim at `now`: pending, or running with an expired lease
    * (`leaseUntil <= now`). Oldest first, at most `limit` (default 20).

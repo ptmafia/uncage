@@ -94,7 +94,7 @@ describe('site tools', () => {
     expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ id: 'tool:tc1', args: { toolCallId: 'tc1', ok: true, result: { echoed: 'hi' } } });
     expect(machineHints).toContain(results[0]!.seq);
-    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', outcome: { ok: true, result: { echoed: 'hi' } } });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', outcome: { ok: true, result: { echoed: 'hi' } } });
   });
 
   it('an unoffered tool is refused with tool_not_offered', async () => {
@@ -108,7 +108,7 @@ describe('site tools', () => {
     for (const c of results) {
       expect(c.args).toMatchObject({ ok: false, error: { code: 'tool_not_offered' } });
     }
-    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', outcome: { ok: false, error: { code: 'tool_not_offered' } } });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', outcome: { ok: false, error: { code: 'tool_not_offered' } } });
   });
 
   it('invalid input completes with invalid_request without calling the handler', async () => {
@@ -126,7 +126,7 @@ describe('site tools', () => {
     await store.tx(async (t) => {
       await t.insertToolCall({ id: 'tc1', sessionId: 's1', runId: 'r1', machineId: 'm1', name: 'echo', input: { q: 'late' }, state: 'pending', createdAt: AT });
       // a node that claimed the call and died
-      await t.claimToolCall('tc1', 'dead-node', new Date(now.getTime() + 60_000).toISOString(), now.toISOString());
+      await t.claimToolCall('m1', 'tc1', 'dead-node', new Date(now.getTime() + 60_000).toISOString(), now.toISOString());
     });
     await post(hub, 0, [event(1)]);
     await hub.idle();
@@ -137,14 +137,14 @@ describe('site tools', () => {
     await hub.idle();
     expect(echo).toHaveBeenCalledTimes(1);
     expect(await toolResults()).toHaveLength(1);
-    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', claimedBy: 'node-a' });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', claimedBy: 'node-a' });
   });
 
   it('an orphaned lease is retried by the machine\'s next command poll, without any report', async () => {
     const hub = make({ longPollMs: 1 });
     await store.tx(async (t) => {
       await t.insertToolCall({ id: 'tc1', sessionId: 's1', runId: 'r1', machineId: 'm1', name: 'echo', input: { q: 'late' }, state: 'pending', createdAt: AT });
-      await t.claimToolCall('tc1', 'dead-node', new Date(now.getTime() + 60_000).toISOString(), now.toISOString());
+      await t.claimToolCall('m1', 'tc1', 'dead-node', new Date(now.getTime() + 60_000).toISOString(), now.toISOString());
     });
     now = new Date(now.getTime() + 60_001);
     const res = await hub.handle(
@@ -176,7 +176,7 @@ describe('site tools', () => {
     const results = await toolResults();
     expect(results).toHaveLength(1);
     expect(results[0]!.args).toMatchObject({ ok: true, result: { echoed: 'hi' } });
-    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ claimedBy: 'node-b', outcome: { ok: true, result: { echoed: 'hi' } } });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ claimedBy: 'node-b', outcome: { ok: true, result: { echoed: 'hi' } } });
   });
 
   it('a throwing handler completes with internal and the error message only', async () => {
@@ -198,7 +198,7 @@ describe('site tools', () => {
     const results = await toolResults();
     expect(results).toHaveLength(1);
     expect(results[0]!.args).toEqual({ toolCallId: 'tc1', ok: false, error: { code: 'internal', message: 'Tool result is not JSON-serializable' } });
-    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done' });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done' });
     now = new Date(now.getTime() + 120_000);
     await post(hub, 1, [event(2)]);
     await hub.idle();
@@ -219,7 +219,7 @@ describe('site tools', () => {
     await post(hub, 1, [event(2)]);
     await hub.idle();
     expect(echo).toHaveBeenCalledTimes(1);
-    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', outcome: { ok: true, result: { text: 'a\ufffdb' } } });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', outcome: { ok: true, result: { text: 'a\ufffdb' } } });
   });
 
   it('a failed completion transaction is retried once, then left for lease expiry', async () => {
@@ -253,7 +253,7 @@ describe('site tools', () => {
     await post(hub, 1, [call(2, 'tc2')]);
     await hub.idle();
     expect(await toolResults()).toHaveLength(1);
-    expect(await store.tx((t) => t.getToolCall('tc2'))).toMatchObject({ state: 'running', claimedBy: 'node-a' });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc2'))).toMatchObject({ state: 'running', claimedBy: 'node-a' });
     expect(warnings).toContain('uncage hub: tool call completion failed; left for lease expiry');
     // after the lease, the next ingest runs it again
     now = new Date(now.getTime() + 60_001);

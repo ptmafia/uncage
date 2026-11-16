@@ -101,7 +101,7 @@ describe('ingestReports', () => {
     expect(r).toMatchObject({ cursor: 9, skipped: 7 });
     expect((await events()).map((e) => e.seq)).toEqual([1, 2]);
     expect(await events('s2')).toEqual([]);
-    expect(await store.tx((t) => t.getToolCall('tc9'))).toBeNull();
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc9'))).toBeNull();
     expect((await store.tx((t) => t.getRun('r1')))!.state).toBe('queued');
   });
 
@@ -147,13 +147,13 @@ describe('ingestReports', () => {
       ev(1, 'approval.requested', { approval }, { runId: 'r1' }),
       ev(2, 'approval.requested', { approval }, { runId: 'r1' }), // same id again: skipped, batch survives
     ]);
-    expect(await store.tx((t) => t.getApproval('a1'))).toMatchObject({
+    expect(await store.tx((t) => t.getApproval('m1', 'a1'))).toMatchObject({
       id: 'a1', sessionId: 's1', runId: 'r1', machineId: 'm1', title: 'Run rm?',
     });
     expect((await events()).map((e) => e.seq)).toEqual([1]);
   });
 
-  it('approval.requested needs a run of the same session and a fresh approval id', async () => {
+  it('approval.requested needs a run of the same session; ids are scoped by machine', async () => {
     await store.tx((t) =>
       t.insertApproval({ id: 'taken', sessionId: 's2', runId: 'r2', machineId: 'm2', title: 'theirs', createdAt: AT }),
     );
@@ -161,12 +161,13 @@ describe('ingestReports', () => {
       ev(1, 'approval.requested', { approval: { id: 'a1' } }, { runId: 'r2' }), // r2 is s2's run
       ev(2, 'approval.requested', { approval: { id: 'a2', runId: 'nope' } }),
       ev(3, 'approval.requested', { approval: { id: 'a3' } }), // no run id
-      ev(4, 'approval.requested', { approval: { id: 'taken' } }, { runId: 'r1' }), // id owned by another machine
+      ev(4, 'approval.requested', { approval: { id: 'taken', title: 'mine' } }, { runId: 'r1' }), // same id as m2's: no clash
     ]);
-    expect(r).toMatchObject({ cursor: 4, skipped: 4 });
-    for (const id of ['a1', 'a2', 'a3']) expect(await store.tx((t) => t.getApproval(id))).toBeNull();
-    expect(await store.tx((t) => t.getApproval('taken'))).toMatchObject({ sessionId: 's2', machineId: 'm2', title: 'theirs' });
-    expect(await events()).toEqual([]);
+    expect(r).toMatchObject({ cursor: 4, skipped: 3 });
+    for (const id of ['a1', 'a2', 'a3']) expect(await store.tx((t) => t.getApproval('m1', id))).toBeNull();
+    expect(await store.tx((t) => t.getApproval('m2', 'taken'))).toMatchObject({ sessionId: 's2', machineId: 'm2', title: 'theirs' });
+    expect(await store.tx((t) => t.getApproval('m1', 'taken'))).toMatchObject({ sessionId: 's1', machineId: 'm1', title: 'mine' });
+    expect((await events()).map((e) => e.type)).toEqual(['approval.requested']);
   });
 
   it('toolCall inserts a pending tool call when the run was offered the tool', async () => {
@@ -174,7 +175,7 @@ describe('ingestReports', () => {
     const tc = { seq: 1, at: AT, kind: 'toolCall', toolCallId: 'tc1', sessionId: 's1', runId: 'r3', name: 'echo', input: { q: 1 } };
     const r = await store.tx((t) => ingestReports(t, machine, 0, [tc, { ...tc, seq: 2 }], { tools: new Set(['echo']) }));
     expect(r).toMatchObject({ skipped: 0, hints: [], toolCalls: ['tc1'] });
-    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({
       id: 'tc1', sessionId: 's1', runId: 'r3', machineId: 'm1', name: 'echo', input: { q: 1 }, state: 'pending',
     });
   });
@@ -185,15 +186,15 @@ describe('ingestReports', () => {
     const cmds = await store.tx((t) => t.readCommands('m1', 0, 10));
     expect(cmds).toEqual([{ seq: 1, id: 'tool:tc1', op: 'toolResult', at: expect.any(String), args: { toolCallId: 'tc1', ok: false, error: { code: 'tool_not_offered', message: expect.any(String) } } }]);
     expect(r).toMatchObject({ skipped: 0, toolCalls: [], hints: [{ log: { kind: 'machine', id: 'm1' }, seq: 1 }] });
-    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', outcome: { ok: false, error: { code: 'tool_not_offered' } } });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', outcome: { ok: false, error: { code: 'tool_not_offered' } } });
   });
 
   it('toolCall needs a run of the same session', async () => {
     const tc = (seq: number, toolCallId: string, runId: string) => ({ seq, at: AT, kind: 'toolCall', toolCallId, sessionId: 's1', runId, name: 'echo', input: {} });
     const r = await run(0, [tc(1, 'tcA', 'r2'), tc(2, 'tcB', 'nope')]);
     expect(r).toMatchObject({ cursor: 2, skipped: 2 });
-    expect(await store.tx((t) => t.getToolCall('tcA'))).toBeNull();
-    expect(await store.tx((t) => t.getToolCall('tcB'))).toBeNull();
+    expect(await store.tx((t) => t.getToolCall('m1', 'tcA'))).toBeNull();
+    expect(await store.tx((t) => t.getToolCall('m1', 'tcB'))).toBeNull();
   });
 
   it('commandResult for createSession marks the session ready or failed with a session.updated event', async () => {

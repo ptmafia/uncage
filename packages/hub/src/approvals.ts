@@ -1,10 +1,11 @@
-import { isTerminalRunState, type ApprovalDecision, type ApprovalRecord, type HubTx } from './store/types.js';
+import { isTerminalRunState, type ApprovalDecision, type ApprovalRecord, type HubTx, type SessionRecord } from './store/types.js';
 import type { Hint } from './ingest.js';
 
 export type DecideResult =
   | { outcome: 'won'; approval: ApprovalRecord; hints: Hint[] }
   | { outcome: 'lost'; approval: ApprovalRecord }
   | { outcome: 'run_not_active'; approval: ApprovalRecord; runState: string }
+  | { outcome: 'ambiguous' }
   | { outcome: 'missing' };
 
 /**
@@ -20,11 +21,18 @@ export async function decide(
   decision: ApprovalDecision,
   userId: string,
   now: Date,
+  machineId?: string,
 ): Promise<DecideResult> {
-  const found = await t.getApproval(approvalId);
-  if (!found) return { outcome: 'missing' };
-  const session = await t.getSession(found.sessionId);
-  if (!session || session.userId !== userId) return { outcome: 'missing' };
+  // Approval ids are unique per machine: find the user's own approval with this id.
+  const own: Array<{ found: ApprovalRecord; session: SessionRecord }> = [];
+  for (const a of await t.findApprovalsById(approvalId)) {
+    if (machineId !== undefined && a.machineId !== machineId) continue;
+    const s = await t.getSession(a.sessionId);
+    if (s && s.userId === userId) own.push({ found: a, session: s });
+  }
+  if (own.length === 0) return { outcome: 'missing' };
+  if (own.length > 1) return { outcome: 'ambiguous' };
+  const { found, session } = own[0]!;
   const machine = await t.lockMachine(session.machineId);
   if (!machine || machine.revokedAt) return { outcome: 'missing' };
   // Read under the machine lock (ingest moves runs while holding it). A decision for a run that has
@@ -35,9 +43,9 @@ export async function decide(
   }
 
   const at = now.toISOString();
-  const result = await t.decideApproval(approvalId, decision, userId, at);
+  const result = await t.decideApproval(found.machineId, approvalId, decision, userId, at);
   if (result === 'missing') return { outcome: 'missing' };
-  const approval = (await t.getApproval(approvalId))!;
+  const approval = (await t.getApproval(found.machineId, approvalId))!;
   if (result === 'lost') return { outcome: 'lost', approval };
 
   const cmd = await t.appendCommand(machine.id, {

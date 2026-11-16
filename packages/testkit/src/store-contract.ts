@@ -208,7 +208,7 @@ export function hubStoreContract(make: StoreFactory): void {
       const [e] = await store.tx((t) => t.readEvents('s1', 0, 100));
       expect(e).toMatchObject({ type: 'x\ufffdy', at: '\ufffd', payload: { ['k\ufffd']: 'v\ufffd\ufffd', ok: '\ud83d\ude00' } });
       expect(await store.tx((t) => t.getSession('s\u0000'))).toBeNull();
-      expect(await store.tx((t) => t.getApproval('a\u0000'))).toMatchObject({ title: 't\ufffd', detail: { d: '\ufffd' } });
+      expect(await store.tx((t) => t.getApproval('m1', 'a\u0000'))).toMatchObject({ title: 't\ufffd', detail: { d: '\ufffd' } });
     });
   });
 
@@ -424,6 +424,22 @@ export function hubStoreContract(make: StoreFactory): void {
   });
 
   describe('approvals', () => {
+    it('approval ids are unique per machine, not globally', async () => {
+      const mine = approvalFixture();
+      const theirs = approvalFixture({ machineId: 'm2', sessionId: 's9', title: 'other machine' });
+      expect(await store.tx((t) => t.insertApproval(mine))).toBe('inserted');
+      expect(await store.tx((t) => t.insertApproval(theirs))).toBe('inserted');
+      expect(await store.tx((t) => t.getApproval('m1', 'a1'))).toEqual(mine);
+      expect(await store.tx((t) => t.getApproval('m2', 'a1'))).toEqual(theirs);
+      expect(await store.tx((t) => t.getApproval('m3', 'a1'))).toBeNull();
+      expect(await store.tx((t) => t.findApprovalsById('a1'))).toEqual([mine, theirs]);
+      expect(await store.tx((t) => t.findApprovalsById('nope'))).toEqual([]);
+      expect(await store.tx((t) => t.decideApproval('m2', 'a1', 'deny', 'u', iso(1)))).toBe('won');
+      expect((await store.tx((t) => t.getApproval('m1', 'a1')))?.decision).toBeUndefined();
+      expect(await store.tx((t) => t.decideApproval('m1', 'a1', 'allow', 'u', iso(2)))).toBe('won');
+      expect(await store.tx((t) => t.decideApproval('m3', 'a1', 'allow', 'u', iso(2)))).toBe('missing');
+    });
+
     it('insertApproval / getApproval round-trip', async () => {
       const a = approvalFixture();
       const bare = approvalFixture({ id: 'a2' });
@@ -433,77 +449,90 @@ export function hubStoreContract(make: StoreFactory): void {
         expect(await t.insertApproval(bare)).toBe('inserted');
       });
       await store.tx(async (t) => {
-        expect(await t.getApproval('a1')).toEqual(a);
-        const b = await t.getApproval('a2');
+        expect(await t.getApproval('m1', 'a1')).toEqual(a);
+        const b = await t.getApproval('m1', 'a2');
         expect(b).toEqual(bare);
         expect(b && 'detail' in b).toBe(false);
-        expect(await t.getApproval('nope')).toBeNull();
+        expect(await t.getApproval('m1', 'nope')).toBeNull();
       });
       // Idempotent by id: a second insert (even with other fields) changes nothing.
       expect(await store.tx((t) => t.insertApproval({ ...a, sessionId: 's9', title: 'other' }))).toBe('exists');
-      expect(await store.tx((t) => t.getApproval('a1'))).toEqual(a);
+      expect(await store.tx((t) => t.getApproval('m1', 'a1'))).toEqual(a);
     });
 
     it('decideApproval: exactly one winner under 10 concurrent decisions', async () => {
       await store.tx((t) => t.insertApproval(approvalFixture()));
       const results = await Promise.all(
         Array.from({ length: 10 }, (_, i) =>
-          store.tx((t) => t.decideApproval('a1', i % 2 ? 'deny' : 'allow', `user${i}`, iso(1000 + i))),
+          store.tx((t) => t.decideApproval('m1', 'a1', i % 2 ? 'deny' : 'allow', `user${i}`, iso(1000 + i))),
         ),
       );
       expect(results.filter((r) => r === 'won')).toHaveLength(1);
       expect(results.filter((r) => r === 'lost')).toHaveLength(9);
       const w = results.indexOf('won');
-      expect(await store.tx((t) => t.getApproval('a1'))).toEqual({
+      expect(await store.tx((t) => t.getApproval('m1', 'a1'))).toEqual({
         ...approvalFixture(),
         decision: w % 2 ? 'deny' : 'allow',
         decidedBy: `user${w}`,
         decidedAt: iso(1000 + w),
       });
-      expect(await store.tx((t) => t.decideApproval('a1', 'allow', 'late', iso(9000)))).toBe('lost');
-      expect(await store.tx((t) => t.decideApproval('nope', 'allow', 'u', iso()))).toBe('missing');
+      expect(await store.tx((t) => t.decideApproval('m1', 'a1', 'allow', 'late', iso(9000)))).toBe('lost');
+      expect(await store.tx((t) => t.decideApproval('m1', 'nope', 'allow', 'u', iso()))).toBe('missing');
     });
   });
 
   describe('tool calls', () => {
     const lease = (ms: number) => iso(ms);
 
+    it('tool-call ids are unique per machine, not globally', async () => {
+      const mine = toolCallFixture();
+      const theirs = toolCallFixture({ machineId: 'm2', name: 'other' });
+      expect(await store.tx((t) => t.insertToolCall(mine))).toBe('inserted');
+      expect(await store.tx((t) => t.insertToolCall(theirs))).toBe('inserted');
+      expect(await store.tx((t) => t.getToolCall('m2', 'tc1'))).toEqual(theirs);
+      expect(await store.tx((t) => t.claimToolCall('m2', 'tc1', 'node-a', iso(30_000), iso(0)))).toBe(true);
+      expect(await store.tx((t) => t.completeToolCall('m2', 'tc1', { ok: true }, 'node-a'))).toBe(true);
+      expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toEqual(mine);
+      expect(await store.tx((t) => t.claimToolCall('m3', 'tc1', 'node-a', iso(30_000), iso(0)))).toBe(false);
+      expect(await store.tx((t) => t.completeToolCall('m3', 'tc1', { ok: true }))).toBe(false);
+    });
+
     it('insertToolCall is idempotent by id and round-trips', async () => {
       const tc = toolCallFixture();
       expect(await store.tx((t) => t.insertToolCall(tc))).toBe('inserted');
       expect(await store.tx((t) => t.insertToolCall({ ...tc, name: 'other' }))).toBe('exists');
-      expect(await store.tx((t) => t.getToolCall('tc1'))).toEqual(tc);
-      expect(await store.tx((t) => t.getToolCall('nope'))).toBeNull();
+      expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toEqual(tc);
+      expect(await store.tx((t) => t.getToolCall('m1', 'nope'))).toBeNull();
     });
 
     it('tool call claim: one claimant until lease expires; completed is final', async () => {
       await store.tx((t) => t.insertToolCall(toolCallFixture()));
       await store.tx(async (t) => {
-        expect(await t.claimToolCall('tc1', 'node-a', lease(30_000), iso(0))).toBe(true);
-        expect(await t.getToolCall('tc1')).toEqual({
+        expect(await t.claimToolCall('m1', 'tc1', 'node-a', lease(30_000), iso(0))).toBe(true);
+        expect(await t.getToolCall('m1', 'tc1')).toEqual({
           ...toolCallFixture(),
           state: 'running',
           claimedBy: 'node-a',
           leaseUntil: lease(30_000),
         });
         // Held: nobody else can claim before the lease runs out.
-        expect(await t.claimToolCall('tc1', 'node-b', lease(40_000), iso(10_000))).toBe(false);
-        expect(await t.claimToolCall('tc1', 'node-b', lease(40_000), iso(29_999))).toBe(false);
+        expect(await t.claimToolCall('m1', 'tc1', 'node-b', lease(40_000), iso(10_000))).toBe(false);
+        expect(await t.claimToolCall('m1', 'tc1', 'node-b', lease(40_000), iso(29_999))).toBe(false);
         // Expired: another node takes it over.
-        expect(await t.claimToolCall('tc1', 'node-b', lease(60_000), iso(30_000))).toBe(true);
-        expect((await t.getToolCall('tc1'))?.claimedBy).toBe('node-b');
-        expect(await t.claimToolCall('missing', 'node-a', lease(1), iso())).toBe(false);
+        expect(await t.claimToolCall('m1', 'tc1', 'node-b', lease(60_000), iso(30_000))).toBe(true);
+        expect((await t.getToolCall('m1', 'tc1'))?.claimedBy).toBe('node-b');
+        expect(await t.claimToolCall('m1', 'missing', 'node-a', lease(1), iso())).toBe(false);
       });
       const outcome = { ok: true, result: { hits: ['a', 'b'] } };
-      expect(await store.tx((t) => t.completeToolCall('tc1', outcome))).toBe(true);
-      expect(await store.tx((t) => t.completeToolCall('tc1', { ok: false, error: { code: 'x', message: 'y' } }))).toBe(
+      expect(await store.tx((t) => t.completeToolCall('m1', 'tc1', outcome))).toBe(true);
+      expect(await store.tx((t) => t.completeToolCall('m1', 'tc1', { ok: false, error: { code: 'x', message: 'y' } }))).toBe(
         false,
       );
-      const done = await store.tx((t) => t.getToolCall('tc1'));
+      const done = await store.tx((t) => t.getToolCall('m1', 'tc1'));
       expect(done).toMatchObject({ state: 'done', outcome });
       // Completed is final, even long after the lease.
-      expect(await store.tx((t) => t.claimToolCall('tc1', 'node-c', lease(999_999), iso(500_000)))).toBe(false);
-      expect(await store.tx((t) => t.completeToolCall('missing', outcome))).toBe(false);
+      expect(await store.tx((t) => t.claimToolCall('m1', 'tc1', 'node-c', lease(999_999), iso(500_000)))).toBe(false);
+      expect(await store.tx((t) => t.completeToolCall('m1', 'missing', outcome))).toBe(false);
     });
 
     it('runs record their offered tool names', async () => {
@@ -516,14 +545,14 @@ export function hubStoreContract(make: StoreFactory): void {
     it('completeToolCall with `by` only completes for the current claimant', async () => {
       await store.tx((t) => t.insertToolCall(toolCallFixture()));
       const outcome = { ok: true, result: 1 };
-      expect(await store.tx((t) => t.completeToolCall('tc1', outcome, 'node-a'))).toBe(false); // unclaimed
-      await store.tx((t) => t.claimToolCall('tc1', 'node-a', lease(30_000), iso(0)));
-      await store.tx((t) => t.claimToolCall('tc1', 'node-b', lease(90_000), iso(30_000)));
-      expect(await store.tx((t) => t.completeToolCall('tc1', outcome, 'node-a'))).toBe(false);
-      expect((await store.tx((t) => t.getToolCall('tc1')))?.state).toBe('running');
-      expect(await store.tx((t) => t.completeToolCall('tc1', outcome, 'node-b'))).toBe(true);
-      expect(await store.tx((t) => t.completeToolCall('tc1', outcome, 'node-b'))).toBe(false);
-      expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done', outcome });
+      expect(await store.tx((t) => t.completeToolCall('m1', 'tc1', outcome, 'node-a'))).toBe(false); // unclaimed
+      await store.tx((t) => t.claimToolCall('m1', 'tc1', 'node-a', lease(30_000), iso(0)));
+      await store.tx((t) => t.claimToolCall('m1', 'tc1', 'node-b', lease(90_000), iso(30_000)));
+      expect(await store.tx((t) => t.completeToolCall('m1', 'tc1', outcome, 'node-a'))).toBe(false);
+      expect((await store.tx((t) => t.getToolCall('m1', 'tc1')))?.state).toBe('running');
+      expect(await store.tx((t) => t.completeToolCall('m1', 'tc1', outcome, 'node-b'))).toBe(true);
+      expect(await store.tx((t) => t.completeToolCall('m1', 'tc1', outcome, 'node-b'))).toBe(false);
+      expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', outcome });
     });
 
     it('listRunnableToolCalls: pending or lease-expired calls of one machine, oldest first, at most limit', async () => {
@@ -531,11 +560,11 @@ export function hubStoreContract(make: StoreFactory): void {
         await t.insertToolCall(toolCallFixture({ id: 'p2', createdAt: iso(2) }));
         await t.insertToolCall(toolCallFixture({ id: 'p1', createdAt: iso(1) }));
         await t.insertToolCall(toolCallFixture({ id: 'held', createdAt: iso(0) }));
-        await t.claimToolCall('held', 'node-a', lease(30_000), iso(0));
+        await t.claimToolCall('m1', 'held', 'node-a', lease(30_000), iso(0));
         await t.insertToolCall(toolCallFixture({ id: 'expired', createdAt: iso(3) }));
-        await t.claimToolCall('expired', 'node-a', lease(10_000), iso(0));
+        await t.claimToolCall('m1', 'expired', 'node-a', lease(10_000), iso(0));
         await t.insertToolCall(toolCallFixture({ id: 'done', createdAt: iso(0) }));
-        await t.completeToolCall('done', { ok: true });
+        await t.completeToolCall('m1', 'done', { ok: true });
         await t.insertToolCall(toolCallFixture({ id: 'other', machineId: 'm2', createdAt: iso(0) }));
         for (let i = 0; i < 25; i++) {
           await t.insertToolCall(toolCallFixture({ id: `bulk${String(i).padStart(2, '0')}`, machineId: 'm3', createdAt: iso(100 + i) }));
@@ -554,16 +583,16 @@ export function hubStoreContract(make: StoreFactory): void {
     it('tool call claim: one winner under 10 concurrent claims', async () => {
       await store.tx((t) => t.insertToolCall(toolCallFixture()));
       const results = await Promise.all(
-        Array.from({ length: 10 }, (_, i) => store.tx((t) => t.claimToolCall('tc1', `node-${i}`, lease(30_000), iso(0)))),
+        Array.from({ length: 10 }, (_, i) => store.tx((t) => t.claimToolCall('m1', 'tc1', `node-${i}`, lease(30_000), iso(0)))),
       );
       expect(results.filter(Boolean)).toHaveLength(1);
-      expect((await store.tx((t) => t.getToolCall('tc1')))?.claimedBy).toBe(`node-${results.indexOf(true)}`);
+      expect((await store.tx((t) => t.getToolCall('m1', 'tc1')))?.claimedBy).toBe(`node-${results.indexOf(true)}`);
       const errorOutcome = { ok: false, error: { code: 'tool_failed', message: 'nope', details: { n: 1 } } };
       const completes = await Promise.all(
-        Array.from({ length: 5 }, () => store.tx((t) => t.completeToolCall('tc1', errorOutcome))),
+        Array.from({ length: 5 }, () => store.tx((t) => t.completeToolCall('m1', 'tc1', errorOutcome))),
       );
       expect(completes.filter(Boolean)).toHaveLength(1);
-      expect((await store.tx((t) => t.getToolCall('tc1')))?.outcome).toEqual(errorOutcome);
+      expect((await store.tx((t) => t.getToolCall('m1', 'tc1')))?.outcome).toEqual(errorOutcome);
     });
   });
 }
