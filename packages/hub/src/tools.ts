@@ -1,6 +1,6 @@
 import type { ErrorBody } from '@uncage/protocol';
 import { z } from 'zod';
-import { publishHints } from './agent-api.js';
+import { publishHints } from './hints.js';
 import type { Bus } from './bus/index.js';
 import type { HubLogger } from './logger.js';
 import type { HubStore, HubTx, ToolCallOutcome, ToolCallRecord } from './store/types.js';
@@ -50,6 +50,34 @@ export function defineTool<I extends z.ZodType>(t: {
 export const TOOL_LEASE_MS = 60_000;
 /** Most runnable calls one ingest picks up for its machine. */
 const RUNNABLE_BATCH = 20;
+/** Most tool calls one hub instance runs at once; the rest wait unclaimed (still pending in the store). */
+export const MAX_CONCURRENT_TOOL_CALLS = 20;
+
+/** A FIFO counting semaphore. */
+function semaphore(max: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async (fn) => {
+    if (active >= max) await new Promise<void>((r) => waiting.push(r));
+    else active++;
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+/** The outcome as it will be stored and sent (a JSON round trip), or an `internal` error when it has no JSON form. */
+function jsonOutcome(outcome: ToolCallOutcome): ToolCallOutcome {
+  try {
+    return JSON.parse(JSON.stringify(outcome)) as ToolCallOutcome;
+  } catch {
+    return { ok: false, error: { code: 'internal', message: 'Tool result is not JSON-serializable' } };
+  }
+}
 
 export type ToolRunnerDeps = {
   store: HubStore;
@@ -116,6 +144,7 @@ export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
     byName.set(tool.name, tool);
   }
   const pending = new Set<Promise<unknown>>();
+  const limit = semaphore(MAX_CONCURRENT_TOOL_CALLS);
 
   const track = (p: Promise<unknown>) => {
     const settled = p.catch((e: unknown) => logger.warn('uncage hub: background tool work failed', { error: String(e) }));
@@ -126,8 +155,9 @@ export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
 
   async function runToolCall(id: string): Promise<void> {
     const start = deps.now();
+    const leaseUntil = new Date(start.getTime() + TOOL_LEASE_MS);
     const claimed = await store.tx(async (t) => {
-      const ok = await t.claimToolCall(id, deps.nodeId, new Date(start.getTime() + TOOL_LEASE_MS).toISOString(), start.toISOString());
+      const ok = await t.claimToolCall(id, deps.nodeId, leaseUntil.toISOString(), start.toISOString());
       if (!ok) return null;
       const call = (await t.getToolCall(id))!;
       const session = await t.getSession(call.sessionId);
@@ -149,7 +179,10 @@ export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
       } else {
         // The handler runs outside any transaction; its signal aborts when the lease runs out.
         const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(new Error('Tool call lease expired')), TOOL_LEASE_MS);
+        const timer = setTimeout(
+          () => ac.abort(new Error('Tool call lease expired')),
+          Math.max(0, leaseUntil.getTime() - deps.now().getTime()),
+        );
         try {
           const result = await tool.handler(parsed.data, {
             user: { id: session.userId },
@@ -166,12 +199,29 @@ export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
       }
     }
 
-    const seq = await store.tx(async (t) => {
-      const machine = await t.lockMachine(call.machineId);
-      if (!machine) return null;
-      if (!(await t.completeToolCall(id, outcome, deps.nodeId))) return null;
-      return (await appendToolResult(t, machine.id, id, outcome, deps.now().toISOString())).seq;
-    });
+    // A result with no JSON form would make the store throw on every attempt, leaving the call to
+    // run again after each lease; it is answered as an internal error instead.
+    const final = jsonOutcome(outcome);
+    const complete = () =>
+      store.tx(async (t) => {
+        const machine = await t.lockMachine(call.machineId);
+        if (!machine) return null;
+        if (!(await t.completeToolCall(id, final, deps.nodeId))) return null;
+        return (await appendToolResult(t, machine.id, id, final, deps.now().toISOString())).seq;
+      });
+    let seq: number | null;
+    try {
+      seq = await complete();
+    } catch (first) {
+      logger.warn('uncage hub: tool call completion failed; retrying once', { toolCallId: id, error: String(first) });
+      try {
+        seq = await complete();
+      } catch (e) {
+        // The call stays claimed; once the lease expires the next ingest for this machine runs it again.
+        logger.warn('uncage hub: tool call completion failed; left for lease expiry', { toolCallId: id, error: String(e) });
+        return;
+      }
+    }
     if (seq !== null) await publishHints(bus, [{ log: { kind: 'machine', id: call.machineId }, seq }], logger);
   }
 
@@ -180,7 +230,7 @@ export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
     const ids = new Set([...inserted, ...runnable.map((c) => c.id)]);
     await Promise.all(
       [...ids].map((id) =>
-        runToolCall(id).catch((e: unknown) => logger.warn('uncage hub: tool call failed', { toolCallId: id, error: String(e) })),
+        limit(() => runToolCall(id)).catch((e: unknown) => logger.warn('uncage hub: tool call failed', { toolCallId: id, error: String(e) })),
       ),
     );
   }

@@ -4,7 +4,8 @@ import { machineAuth } from './auth.js';
 import { waitForLog, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse, jsonResponse as json, readJson } from './http/errors.js';
 import type { RouteContext, Router } from './http/router.js';
-import { ingest, type Hint } from './ingest.js';
+import { publishHints } from './hints.js';
+import { ingest } from './ingest.js';
 import type { HubLogger } from './logger.js';
 import type { HubStore, MachineRecord } from './store/types.js';
 import type { ToolRunner } from './tools.js';
@@ -54,19 +55,6 @@ function parseAfter(url: URL): number {
     throw new HubHttpError(400, { code: 'invalid_request', message: '`after` must be a non-negative integer' });
   }
   return n;
-}
-
-/** Publishes hints after commit. A failed hint only delays readers until their next poll, so it is logged, never thrown. */
-export async function publishHints(bus: Bus, hints: Hint[], logger: HubLogger): Promise<void> {
-  await Promise.all(
-    hints.map(async (h) => {
-      try {
-        await bus.notify(h.log, h.seq);
-      } catch (e) {
-        logger.warn('uncage hub: bus hint publish failed', { log: h.log, seq: h.seq, error: String(e) });
-      }
-    }),
-  );
 }
 
 /** Registers `POST /agent/hello`, `GET /agent/commands` and `POST /agent/reports` (machine token auth). */

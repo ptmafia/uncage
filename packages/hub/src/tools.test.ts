@@ -174,6 +174,128 @@ describe('site tools', () => {
     expect(results[0]!.args).toEqual({ toolCallId: 'tc1', ok: false, error: { code: 'internal', message: 'db down' } });
   });
 
+  it('a result with no JSON form is answered internal once and never re-run', async () => {
+    const hub = make();
+    echo.mockResolvedValueOnce({ n: 1n });
+    await post(hub, 0, [call(1, 'tc1')]);
+    await hub.idle();
+    const results = await toolResults();
+    expect(results).toHaveLength(1);
+    expect(results[0]!.args).toEqual({ toolCallId: 'tc1', ok: false, error: { code: 'internal', message: 'Tool result is not JSON-serializable' } });
+    expect(await store.tx((t) => t.getToolCall('tc1'))).toMatchObject({ state: 'done' });
+    now = new Date(now.getTime() + 120_000);
+    await post(hub, 1, [event(2)]);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledTimes(1);
+    expect(await toolResults()).toHaveLength(1);
+  });
+
+  it('a failed completion transaction is retried once, then left for lease expiry', async () => {
+    let failures = 0;
+    const flaky: HubStore = {
+      shared: store.shared,
+      close: () => store.close(),
+      tx: (fn) =>
+        store.tx((t) =>
+          fn({
+            ...t,
+            completeToolCall: async (...args) => {
+              if (failures > 0) {
+                failures--;
+                throw new Error('connection reset');
+              }
+              return t.completeToolCall(...args);
+            },
+          }),
+        ),
+    };
+    const warnings: string[] = [];
+    const hub = make({ store: flaky, logger: { warn: (m) => void warnings.push(m) } });
+    failures = 1;
+    await post(hub, 0, [call(1, 'tc1')]);
+    await hub.idle();
+    expect(await toolResults()).toHaveLength(1);
+    expect(echo).toHaveBeenCalledTimes(1);
+
+    failures = 2;
+    await post(hub, 1, [call(2, 'tc2')]);
+    await hub.idle();
+    expect(await toolResults()).toHaveLength(1);
+    expect(await store.tx((t) => t.getToolCall('tc2'))).toMatchObject({ state: 'running', claimedBy: 'node-a' });
+    expect(warnings).toContain('uncage hub: tool call completion failed; left for lease expiry');
+    // after the lease, the next ingest runs it again
+    now = new Date(now.getTime() + 60_001);
+    await post(hub, 2, [event(3)]);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledTimes(3);
+    expect((await toolResults()).map((c) => c.id)).toEqual(['tool:tc1', 'tool:tc2']);
+  });
+
+  it('runs at most 20 handlers at once per hub; the rest run later', async () => {
+    const hub = make();
+    let inFlight = 0;
+    let max = 0;
+    let open!: () => void;
+    const full = new Promise<void>((r) => (open = r));
+    echo.mockImplementation(async (input) => {
+      inFlight++;
+      max = Math.max(max, inFlight);
+      if (inFlight === 20) open();
+      await full;
+      await new Promise((r) => setTimeout(r, 1));
+      inFlight--;
+      return { echoed: input.q };
+    });
+    await post(hub, 0, Array.from({ length: 30 }, (_, i) => call(i + 1, `tc${i}`)));
+    await hub.idle();
+    expect(max).toBe(20);
+    expect(echo).toHaveBeenCalledTimes(30);
+    const results = await toolResults();
+    expect(results).toHaveLength(30);
+    expect(new Set(results.map((c) => c.id)).size).toBe(30);
+  });
+
+  it('the handler signal aborts when the lease runs out on the injected clock', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      // the injected clock moves 50 s between the claim and the handler start: 10 s of lease left
+      const slowClock: HubStore = {
+        shared: store.shared,
+        close: () => store.close(),
+        tx: (fn) =>
+          store.tx((t) =>
+            fn({
+              ...t,
+              claimToolCall: async (...args) => {
+                const ok = await t.claimToolCall(...args);
+                now = new Date(now.getTime() + 50_000);
+                return ok;
+              },
+            }),
+          ),
+      };
+      const hub = make({ store: slowClock });
+      let release!: () => void;
+      let started!: (s: AbortSignal) => void;
+      const signalP = new Promise<AbortSignal>((r) => (started = r));
+      echo.mockImplementationOnce(async (_input, ctx) => {
+        started(ctx.signal);
+        await new Promise<void>((r) => (release = r));
+        return null;
+      });
+      await post(hub, 0, [call(1, 'tc1')]);
+      const signal = await signalP;
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal.aborted).toBe(true);
+      release();
+      await hub.idle();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('background work goes through waitUntil when given', async () => {
     const promises: Promise<unknown>[] = [];
     const hub = make({ waitUntil: (p) => void promises.push(p) });

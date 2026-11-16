@@ -1,7 +1,7 @@
 import type { HubEvent, ToolDescriptor } from '@uncage/protocol';
 import { z } from 'zod';
 import { decide } from './approvals.js';
-import { publishHints } from './agent-api.js';
+import { publishHints } from './hints.js';
 import { waitForLog, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse, jsonResponse as json, readJson } from './http/errors.js';
 import type { RouteContext, Router } from './http/router.js';
