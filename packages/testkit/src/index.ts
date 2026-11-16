@@ -1,5 +1,6 @@
 export { hubStoreContract, machineFixture, runFixture, sessionFixture, type StoreFactory } from './store-contract.js';
 export { busContract, type BusFactory } from './bus-contract.js';
+export { kernelScenarios } from './kernel-scenarios.js';
 export { issueMachineToken } from './machines.js';
 export { startHubHarness, HARNESS_USER_HEADER, type HubHarness, type HubHarnessOptions } from './hub-harness.js';
 export {

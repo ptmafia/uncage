@@ -17,6 +17,11 @@ export type HubHarnessOptions = {
   longPollMs?: number;
   streamMaxMs?: number;
   pollIntervalMs?: number;
+  /**
+   * The store every node shares (default: a fresh in-memory PGlite store, closed with the harness).
+   * A store passed here must be empty of machine `m1`; it stays open after `close()`.
+   */
+  store?: HubStore;
 };
 
 export type HubHarness = {
@@ -38,13 +43,15 @@ const PUBLIC_URL = 'https://site.test';
 const BASE_PATH = '/uncage';
 
 /**
- * Starts `nodes` hubs over one in-memory PGlite store, with one machine registered for `user`.
+ * Starts `nodes` hubs over one store (in-memory PGlite unless `store` is given), with one machine
+ * registered for `user`.
  * No sockets: `fetchAs` hands each `Request` to a hub's `handle()`.
  */
 export async function startHubHarness(opts: HubHarnessOptions = {}): Promise<HubHarness> {
   const nodes = opts.nodes ?? 1;
   const user = opts.user ?? 'u1';
-  const store = await pgliteHubStore({});
+  const ownsStore = !opts.store;
+  const store = opts.store ?? (await pgliteHubStore({}));
   const at = new Date().toISOString();
   const machineId = 'm1';
   const machineToken = await issueMachineToken(store, {
@@ -104,7 +111,7 @@ export async function startHubHarness(opts: HubHarnessOptions = {}): Promise<Hub
         try {
           await Promise.all(hubs.map((h) => h.close()));
         } finally {
-          await store.close();
+          if (ownsStore) await store.close();
         }
       })()),
   };

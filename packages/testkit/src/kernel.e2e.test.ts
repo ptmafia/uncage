@@ -148,6 +148,8 @@ describe.each(['memory', 'poll'] as const)('kernel golden path across two nodes 
 
     // The browser follows the session's events on node 1 for the whole run.
     const following = followSession(browser, h.baseUrl, session.id, (evs) => evs.some((e) => e.type === 'run.completed'));
+    // Awaited below; if an assertion fails first, its rejection must not surface as unhandled.
+    following.catch(() => undefined);
 
     const started = await browser(`${h.baseUrl}/api/sessions/${session.id}/runs`, {
       method: 'POST',
