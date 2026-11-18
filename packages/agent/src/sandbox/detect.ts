@@ -21,6 +21,27 @@ const defaultCheck: CommandCheck = (file, args) =>
  */
 export const LANDLOCK_PROBE: readonly string[] = ['--rox', '/', '--connect-tcp', '1', '--', '/bin/true'];
 
+/**
+ * The oldest landrun whose `LANDLOCK_PROBE` was verified to request every Landlock right Uncage
+ * relies on (0.1.17: ABI 9 with pathname Unix sockets). `LANDLOCK_PROBE` proves only that the rules
+ * landrun asks for are enforced; an older landrun could ask for fewer (Task 10 review minor).
+ */
+export const LANDRUN_MIN_VERSION = '0.1.17';
+
+const versionAtLeast = (text: string | null, min: string): boolean => {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(text ?? '');
+  if (!m) return false;
+  const have = m.slice(1, 4).map(Number);
+  const want = min.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if (have[i] !== want[i]) return have[i]! > want[i]!;
+  return true;
+};
+
+const defaultLandrunVersion = (): Promise<string | null> =>
+  new Promise((resolve) => {
+    execFile('landrun', ['--version'], { timeout: 5000, windowsHide: true }, (err, stdout) => resolve(err === null ? String(stdout) : null));
+  });
+
 export type DetectOptions = {
   platform?: NodeJS.Platform;
   /** Forces the result (tests, `uncage doctor --sandbox <kind>`). */
@@ -29,6 +50,8 @@ export type DetectOptions = {
   env?: Record<string, string | undefined>;
   exists?: (path: string) => boolean;
   run?: CommandCheck;
+  /** `landrun --version` output (null: it failed). */
+  landrunVersion?: () => Promise<string | null>;
 };
 
 /** How much each kind confines (Landlock limits TCP by port only and not UDP, ledger X37). */
@@ -39,7 +62,8 @@ const STRENGTH: Record<SandboxKind, number> = { seatbelt: 3, bwrap: 3, landlock:
  * - darwin: `seatbelt` when `/usr/bin/sandbox-exec` exists;
  * - linux: `bwrap` when `bwrap --ro-bind / / true` succeeds (user namespaces allowed), else
  *   `landlock` when landrun enforces every rule here (`LANDLOCK_PROBE`: Landlock ABI ≥ 9, so
- *   pathname Unix sockets such as the D-Bus session bus or docker.sock are confined), else `weak`
+ *   pathname Unix sockets such as the D-Bus session bus or docker.sock are confined) and landrun is
+ *   at least `LANDRUN_MIN_VERSION`, else `weak`
  *   (labelled): a Landlock that would silently drop a rule is never reported as a sandbox;
  * - anything else (win32): `weak` (working directory and egress proxy only, labelled).
  * `force` (a caller's explicit choice: tests, `uncage doctor --sandbox <kind>`) overrides the
@@ -64,7 +88,7 @@ async function detectHost(o: DetectOptions): Promise<SandboxKind> {
   if (platform === 'darwin') return exists(SANDBOX_EXEC) ? 'seatbelt' : 'weak';
   if (platform === 'linux') {
     if (await run('bwrap', ['--ro-bind', '/', '/', 'true'])) return 'bwrap';
-    if (await run('landrun', [...LANDLOCK_PROBE])) return 'landlock';
+    if ((await run('landrun', [...LANDLOCK_PROBE])) && versionAtLeast(await (o.landrunVersion ?? defaultLandrunVersion)(), LANDRUN_MIN_VERSION)) return 'landlock';
   }
   return 'weak';
 }
