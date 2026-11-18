@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, realpath, stat } from 'node:fs/promises';
+import { connect, createServer, type AddressInfo, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { CapabilityManifest, RuntimeMeta } from '@uncage/protocol';
@@ -58,6 +59,31 @@ function fakeProxy() {
 }
 
 const granted = (m: CapabilityManifest | null) => ({ manifest: async () => m });
+
+/** Linux sandbox tools at fixed paths (the wrap is inspected, not run). */
+const LINUX_TOOLS = { bwrap: '/usr/bin/bwrap', landrun: '/usr/local/bin/landrun', bridgeMain: '/opt/uncage/bridge-main.js', node: '/opt/node/bin/node' };
+
+/** A fake proxy that listens nowhere but reports the Unix socket it was asked for. */
+function fakeSocketProxy() {
+  const started: EgressProxyOptions[] = [];
+  let closed = 0;
+  const startProxy: SandboxedRunEnvironmentOptions['startProxy'] = async (opts) => {
+    started.push(opts);
+    const socketPath = opts.listen && 'socketPath' in opts.listen ? opts.listen.socketPath : null;
+    return { url: socketPath ? `unix:${socketPath}` : 'http://127.0.0.1:47001', port: socketPath ? 0 : 47001, socketPath, close: async () => void closed++ };
+  };
+  return { started, startProxy, closed: () => closed };
+}
+
+/** A TCP server on 127.0.0.1 that answers every chunk upper-cased. */
+async function upperServer(): Promise<Server> {
+  const s = createServer((c) => c.on('data', (d) => c.write(d.toString().toUpperCase())).on('error', () => {}));
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', () => r()));
+  return s;
+}
+
+/** The values that follow each `flag` in `args`. */
+const flagValues = (a: string[], flag: string) => a.flatMap((x, i) => (x === flag ? [a[i + 1]!] : []));
 
 describe('sandboxedRunEnvironment', () => {
   it('prepare starts a proxy with origin, allow list and model hosts and cleanup closes it', async () => {
@@ -199,12 +225,19 @@ describe('sandboxedRunEnvironment', () => {
     expect(withKey.unavailable('site1', meta())).toBeNull();
   });
 
-  it('a sandbox kind this build cannot wrap makes every runtime unavailable, never a weaker run', async () => {
-    const p = fakeProxy();
-    const env = sandboxedRunEnvironment({ home: await home(), env: { X_KEY: 'k' }, grants: granted(manifest()), sandbox: 'bwrap', startProxy: p.startProxy });
-    expect(env.unavailable('site1', meta())).toEqual({ reason: expect.stringMatching(/bwrap/) });
-    await expect(env.prepare(args(meta()))).rejects.toThrow(RunUnavailableError);
-    expect(p.started).toEqual([]);
+  it('a Linux sandbox whose tools are missing makes every runtime unavailable, never a weaker run', async () => {
+    for (const [sandbox, linux] of [
+      ['bwrap', { ...LINUX_TOOLS, bwrap: null }],
+      ['bwrap', { ...LINUX_TOOLS, bridgeMain: null }],
+      ['landlock', { ...LINUX_TOOLS, landrun: null }],
+    ] as const) {
+      const p = fakeProxy();
+      const env = sandboxedRunEnvironment({ home: await home(), env: { X_KEY: 'k' }, grants: granted(manifest()), sandbox, platform: 'linux', linux, startProxy: p.startProxy });
+      await env.refresh('site1', [meta()]);
+      expect(env.unavailable('site1', meta())).toEqual({ reason: expect.stringMatching(/bwrap|landrun|bridge/) });
+      await expect(env.prepare(args(meta()))).rejects.toThrow(RunUnavailableError);
+      expect(p.started).toEqual([]);
+    }
   });
 
   it('a broker login is injected only into its runtime and refresh re-reads it', async () => {
@@ -268,6 +301,70 @@ describe('sandboxedRunEnvironment', () => {
     await expect(env.prepare(args(meta()))).rejects.toThrow('no port');
     const runs = join(h, '.uncage', 'sites', 'site.test', 'runs');
     expect(await readdirOrEmpty(runs)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('bwrap runs behind the bridge: proxy on a private Unix socket, the MCP port forwarded', async () => {
+    const h = await home();
+    const p = fakeSocketProxy();
+    const mcp = await upperServer();
+    const mcpPort = (mcp.address() as AddressInfo).port;
+    const env = sandboxedRunEnvironment({ home: h, env: { PATH: '/usr/bin', X_KEY: 'k' }, grants: granted(manifest()), sandbox: 'bwrap', platform: 'linux', linux: LINUX_TOOLS, startProxy: p.startProxy });
+    try {
+      await env.refresh('site1', [meta()]);
+      expect(env.unavailable('site1', meta())).toBeNull();
+      const run = await env.prepare(args(meta(), { loopbackPorts: [mcpPort] }));
+      expect(run).toMatchObject({ outerSandbox: true, isolation: 'isolated' });
+      // The proxy listens on a Unix socket in a private (0700) dir; the run reaches it via the bridge port.
+      const listen = p.started[0]!.listen as { socketPath: string };
+      expect((await stat(dirname(listen.socketPath))).mode & 0o777).toBe(0o700);
+      expect(run.proxy).toEqual({ url: 'http://127.0.0.1:3128' });
+      expect(run.env).toMatchObject({ HTTPS_PROXY: 'http://127.0.0.1:3128', NO_PROXY: '127.0.0.1,localhost', GIT_CONFIG_GLOBAL: '/dev/null' });
+      const spec = run.wrap!({ file: '/opt/node/bin/claude', args: ['-p'] });
+      expect(spec.file).toBe('/bin/sh');
+      expect(spec.args[3]).toBe('/usr/bin/bwrap');
+      const a = spec.args.slice(4);
+      expect(a).toEqual(expect.arrayContaining(['--unshare-all', '--die-with-parent']));
+      expect(flagValues(a, '--bind')).toEqual(expect.arrayContaining([run.workspace, run.scratchDir, run.stateDir]));
+      expect(flagValues(a, '--ro-bind')).toEqual(expect.arrayContaining([listen.socketPath, '/opt/uncage/bridge-main.js']));
+      expect(flagValues(a, '--chdir')).toEqual([run.workspace]);
+      const bridge = a.indexOf('/opt/uncage/bridge-main.js', a.indexOf('--chdir'));
+      expect(a.slice(bridge - 1, bridge + 3)).toEqual(['/opt/node/bin/node', '/opt/uncage/bridge-main.js', listen.socketPath, '3128']);
+      // The site MCP server's port: the agent serves a Unix socket that reaches it.
+      const fwd = a[bridge + 3]!;
+      expect(fwd.startsWith(`${mcpPort}=`)).toBe(true);
+      const sock = fwd.slice(String(mcpPort).length + 1);
+      expect(dirname(sock)).toBe(dirname(listen.socketPath));
+      const answer = await new Promise<string>((resolve, reject) => {
+        const c = connect(sock, () => c.write('tools/list'));
+        c.once('data', (d) => {
+          resolve(d.toString());
+          c.destroy();
+        });
+        c.once('error', reject);
+      });
+      expect(answer).toBe('TOOLS/LIST');
+      expect(a.slice(-3)).toEqual(['--', '/opt/node/bin/claude', '-p']);
+      await run.cleanup();
+      expect(p.closed()).toBe(1);
+      expect(await exists(dirname(listen.socketPath))).toBe(false);
+    } finally {
+      mcp.close();
+    }
+  });
+
+  it('landlock wraps the run in landrun limited to the proxy and MCP ports', async () => {
+    const p = fakeSocketProxy();
+    const env = sandboxedRunEnvironment({ home: await home(), env: { PATH: '/usr/bin', X_KEY: 'k' }, grants: granted(manifest()), sandbox: 'landlock', platform: 'linux', linux: LINUX_TOOLS, startProxy: p.startProxy });
+    const run = await env.prepare(args(meta(), { loopbackPorts: [47002] }));
+    expect(p.started[0]!.listen).toBeUndefined();
+    expect(run).toMatchObject({ outerSandbox: true, proxy: { url: 'http://127.0.0.1:47001' } });
+    const spec = run.wrap!({ file: '/usr/bin/node', args: ['x'] });
+    expect(spec.args.slice(0, 1)).toEqual(['-c']);
+    expect(spec.args[3]).toBe('/usr/local/bin/landrun');
+    expect(flagValues(spec.args, '--connect-tcp')).toEqual(['47001,47002']);
+    expect(flagValues(spec.args, '--rwx')).toEqual(expect.arrayContaining([run.workspace, run.scratchDir]));
+    expect(spec.args.slice(-2)).toEqual(['/usr/bin/node', 'x']);
+    await run.cleanup();
   });
 
   it('describeSandbox reports the kind, plan and profile', async () => {

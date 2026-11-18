@@ -1,7 +1,11 @@
-import { realpathSync } from 'node:fs';
-import { rm, writeFile } from 'node:fs/promises';
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import type { Server } from 'node:net';
+import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { manifestHash, type CapabilityManifest, type RunPermission, type RuntimeMeta } from '@uncage/protocol';
+import { findCommand } from '@uncage/protocol/node';
 import { ensureDir } from '../fsutil.js';
 import { runtimeStateDir, siteDir, workspaceDir } from '../paths.js';
 import { startEgressProxy, type EgressDecision, type EgressProxy } from '../proxy/proxy.js';
@@ -17,10 +21,20 @@ import {
 import { withProxyEnv } from '../runtime/host.js';
 import { effectiveAllow } from '../trust/hosts.js';
 import type { SandboxKind } from '../trust/types.js';
+import { forwardUnixToTcp, type BridgeForward } from './bridge.js';
+import { bwrapWrap } from './bwrap.js';
 import { claudeKeychainBroker, type CredentialBroker, type CredentialLogin } from './credentials.js';
 import { detectSandbox } from './detect.js';
+import { landrunWrap } from './landlock.js';
 import { nodePlanFs, planSandbox, type PlanFs, type SandboxPlan } from './plan.js';
 import { seatbeltProfile, seatbeltWrap } from './seatbelt.js';
+
+/**
+ * The programs the Linux sandboxes run (absolute paths; null: not available). Defaults: `bwrap` and
+ * `landrun` from the agent's `PATH`, the bridge built next to the agent (`dist/sandbox/bridge-main.js`),
+ * the agent's own Node.
+ */
+export type LinuxSandboxTools = { bwrap?: string | null; landrun?: string | null; bridgeMain?: string | null; node?: string };
 
 /** Where the run environment reads a site's accepted manifest (the verified grant's, or null). */
 export type ManifestSource = { manifest(site: string): Promise<CapabilityManifest | null> };
@@ -40,6 +54,8 @@ export type SandboxedRunEnvironmentOptions = {
   platform?: NodeJS.Platform;
   /** Default the real filesystem (tests inject one). */
   planFs?: PlanFs;
+  /** Linux sandbox programs (default: found on this computer, see `LinuxSandboxTools`). */
+  linux?: LinuxSandboxTools;
 };
 
 export type SandboxedRunEnvironment = RunEnvironment & {
@@ -55,9 +71,38 @@ export type SandboxedRunEnvironment = RunEnvironment & {
  */
 const TMP_VARS = ['TMPDIR', 'TMP', 'TEMP', 'CLAUDE_CODE_TMPDIR'] as const;
 
-/** The sandbox kinds this build can confine runs with (bwrap and Landlock arrive with Task 10). */
-const WRAPPED: ReadonlySet<SandboxKind> = new Set(['seatbelt', 'weak']);
-const notWrapped = (k: SandboxKind): string => `this agent cannot run anything under the ${k} sandbox yet`;
+/** The port the bubblewrap bridge serves the proxy on inside the run (the next free one if taken). */
+const BRIDGE_PROXY_PORT = 3128;
+
+/** The bridge entry built next to the agent: `dist/sandbox/bridge-main.js` (from `dist/index.js` or from source). */
+function defaultBridgeMain(): string | null {
+  for (const rel of ['./sandbox/bridge-main.js', '../../dist/sandbox/bridge-main.js']) {
+    const p = fileURLToPath(new URL(rel, import.meta.url));
+    if (existsSync(p)) return realpathSync(p);
+  }
+  return null;
+}
+
+/** System dirs that are symlinks here (merged /usr), recreated inside bubblewrap. */
+function systemLinks(): { path: string; target: string }[] {
+  return ['/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32'].flatMap((path) => {
+    try {
+      return lstatSync(path).isSymbolicLink() ? [{ path, target: readlinkSync(path) }] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+type ResolvedTools = { bwrap: string | null; landrun: string | null; bridgeMain: string | null; node: string };
+
+/** Why a run cannot be confined by `k` with these tools (null: it can). */
+function missingTool(k: SandboxKind, t: ResolvedTools): string | null {
+  if (k === 'bwrap' && t.bwrap === null) return 'bubblewrap (bwrap) is not installed on this computer';
+  if (k === 'bwrap' && t.bridgeMain === null) return "this agent build lacks the bubblewrap network bridge (dist/sandbox/bridge-main.js)";
+  if (k === 'landlock' && t.landrun === null) return 'landrun is not installed on this computer';
+  return null;
+}
 
 /** An audit-safe host: at most 253 characters of `[a-z0-9.:[\]*_-]`, anything else as `_`. */
 export function auditHost(host: string): string {
@@ -87,7 +132,12 @@ function nodePrefix(): string[] {
  *   `network.allow` and the runtime's `modelHosts` (`effectiveAllow`); each distinct proxy decision
  *   is audited `network.<host>` through `PrepareArgs.audit`. On `seatbelt` it writes the run's
  *   profile next to (not inside) the scratch dir, where the run cannot rewrite it, and wraps every
- *   backend launch in `sandbox-exec`. `TMPDIR` (and the names in `TMP_VARS`) point to `tmp/` in the
+ *   backend launch in `sandbox-exec`. On `bwrap` the proxy listens on a Unix socket in a private
+ *   (0700) temp dir, each loopback port (the site MCP server) gets a socket there that reaches it,
+ *   and every launch runs in bubblewrap behind the bridge (`HTTPS_PROXY=http://127.0.0.1:3128`
+ *   inside the run's own network namespace). On `landlock` every launch runs under `landrun`,
+ *   which may connect to the proxy's and the loopback ports only, on any host (ledger X37). A
+ *   missing `bwrap`, bridge or `landrun` makes every runtime unavailable, never a weaker run. `TMPDIR` (and the names in `TMP_VARS`) point to `tmp/` in the
  *   scratch dir; in a real sandbox `GIT_CONFIG_GLOBAL=/dev/null` (git refuses to start when it may
  *   not read `~/.gitconfig`, and the user's git config is not the site's).
  * - `cleanup` closes the proxy, removes the profile, then runs the base cleanup.
@@ -105,11 +155,29 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
   const logins = new Map<CredentialBroker, CredentialLogin>();
   let kind: SandboxKind | undefined = o.sandbox;
   let detecting: Promise<SandboxKind> | undefined;
+  let tools: ResolvedTools | undefined;
+  let resolving: Promise<ResolvedTools> | undefined;
 
+  const linuxTools = async (): Promise<ResolvedTools> => {
+    if (tools) return tools;
+    const l = o.linux ?? {};
+    resolving ??= (async () => ({
+      bwrap: l.bwrap !== undefined ? l.bwrap : await findCommand('bwrap', { env: source }),
+      landrun: l.landrun !== undefined ? l.landrun : await findCommand('landrun', { env: source }),
+      bridgeMain: l.bridgeMain !== undefined ? l.bridgeMain : defaultBridgeMain(),
+      node: l.node ?? realpathSync(process.execPath),
+    }))();
+    tools = await resolving;
+    return tools;
+  };
+
+  /** The sandbox kind, with the Linux sandbox programs resolved when it needs them. */
   const sandboxKind = async (): Promise<SandboxKind> => {
-    if (kind) return kind;
-    detecting ??= detectSandbox();
-    kind = await detecting;
+    if (!kind) {
+      detecting ??= detectSandbox();
+      kind = await detecting;
+    }
+    if (kind === 'bwrap' || kind === 'landlock') await linuxTools();
     return kind;
   };
   /** Before detection, answer as for a real sandbox (the stricter answer). */
@@ -144,7 +212,8 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
 
     unavailable(_site, meta) {
       if (!confined()) return null;
-      if (kind !== undefined && !WRAPPED.has(kind)) return { reason: notWrapped(kind) };
+      const missing = kind !== undefined && tools !== undefined ? missingTool(kind, tools) : null;
+      if (missing !== null) return { reason: missing };
       const broker = brokerOf(meta);
       return gate(meta, broker && logins.get(broker));
     },
@@ -164,7 +233,8 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
       const manifest = await loadManifest(a.site);
       const meta = a.runtime;
       const real = k !== 'weak';
-      if (!WRAPPED.has(k)) throw new RunUnavailableError(`runtime "${meta.id}": ${notWrapped(k)}`);
+      const missing = k === 'bwrap' || k === 'landlock' ? missingTool(k, await linuxTools()) : null;
+      if (missing !== null) throw new RunUnavailableError(`runtime "${meta.id}": ${missing}`);
 
       let credentials: Record<string, string> = {};
       if (real) {
@@ -183,6 +253,13 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
       const base = await defaultRunEnvironment({ home: o.home, env: { ...source, ...credentials }, ...(o.extraEnv && { extraEnv: o.extraEnv }), shell }).prepare(a);
       const profileFile = `${base.scratchDir}.sb`;
       let proxy: EgressProxy | undefined;
+      /** bwrap: the private dir of the proxy's and the loopback forwards' Unix sockets. */
+      let socketDir: string | undefined;
+      const forwards: Server[] = [];
+      const closeForwards = async (): Promise<void> => {
+        await Promise.all(forwards.splice(0).map((f) => new Promise<void>((r) => f.close(() => r()))));
+        if (socketDir !== undefined) await rm(socketDir, { recursive: true, force: true });
+      };
       try {
         if (real && base.isolation !== 'isolated') throw new Error('a sandboxed run needs isolated state');
         const tmp = join(base.scratchDir, 'tmp');
@@ -205,10 +282,27 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
             detail: { port: d.port, method: auditHost(d.method), runtime: meta.id },
           });
         };
-        proxy = await startProxy({ allow, onDecision });
+        // bwrap: the run has its own network namespace, so the proxy (and each loopback server)
+        // listens on a Unix socket in a private dir, which the bridge serves inside on 127.0.0.1.
+        const loopbackPorts = a.loopbackPorts ?? [];
+        const loopbackSockets: BridgeForward[] = [];
+        if (k === 'bwrap') {
+          socketDir = await mkdtemp(join(tmpdir(), 'uncage-'));
+          proxy = await startProxy({ allow, onDecision, listen: { socketPath: join(socketDir, 'proxy') } });
+          for (const port of loopbackPorts) {
+            const socket = join(socketDir, `l${port}`);
+            forwards.push(await forwardUnixToTcp(socket, port));
+            loopbackSockets.push({ port, socket });
+          }
+        } else {
+          proxy = await startProxy({ allow, onDecision });
+        }
+        let innerPort = BRIDGE_PROXY_PORT;
+        while (loopbackPorts.includes(innerPort)) innerPort++;
+        let proxyUrl = proxy.url;
 
         let wrap: PreparedExec['wrap'] = null;
-        if (k === 'seatbelt') {
+        if (real) {
           const plan = planSandbox({
             home: o.home,
             siteKey: a.siteKey,
@@ -221,15 +315,21 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
             executableDirs: nodePrefix(),
             pathDirs: (base.env.PATH ?? '').split(delimiter),
             platform,
-            proxyPort: proxy.port,
+            proxyPort: proxy.socketPath !== null ? null : proxy.port,
             proxySocket: proxy.socketPath,
             ...(a.loopbackPorts && { loopbackPorts: a.loopbackPorts }),
             fs: planFs,
           });
-          await writeFile(profileFile, seatbeltProfile(plan), { mode: 0o600 });
-          wrap = seatbeltWrap(profileFile);
-        } else if (real) {
-          throw new RunUnavailableError(`runtime "${meta.id}": ${notWrapped(k)}`);
+          if (k === 'seatbelt') {
+            await writeFile(profileFile, seatbeltProfile(plan), { mode: 0o600 });
+            wrap = seatbeltWrap(profileFile);
+          } else if (k === 'bwrap') {
+            const t = await linuxTools();
+            wrap = bwrapWrap(plan, { bwrap: t.bwrap!, bridgeMain: t.bridgeMain!, node: t.node, innerPort, cwd: base.workspace, loopbackSockets, links: systemLinks() });
+            proxyUrl = `http://127.0.0.1:${innerPort}`;
+          } else {
+            wrap = landrunWrap(plan, { landrun: (await linuxTools()).landrun! });
+          }
         }
 
         const runEnv: Record<string, string> = { ...base.env, NODE_USE_ENV_PROXY: '1' };
@@ -238,15 +338,16 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
         const running = proxy;
         return {
           ...base,
-          env: withProxyEnv(runEnv, running.url),
+          env: withProxyEnv(runEnv, proxyUrl),
           shell,
           network: { allow },
-          proxy: { url: running.url },
+          proxy: { url: proxyUrl },
           wrap,
           outerSandbox: real,
           cleanup: async () => {
             try {
               await running.close();
+              await closeForwards();
             } finally {
               await rm(profileFile, { force: true });
               await base.cleanup();
@@ -255,6 +356,7 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
         };
       } catch (e) {
         await proxy?.close().catch(() => {});
+        await closeForwards().catch(() => {});
         await rm(profileFile, { force: true }).catch(() => {});
         await base.cleanup().catch(() => {});
         throw e;
