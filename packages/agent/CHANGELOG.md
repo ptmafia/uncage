@@ -1,5 +1,11 @@
 # @uncage/agent
 
+## 1.0.0-next.0
+
+### Major Changes
+
+- Rewrite for Uncage 1.0. The agent is now a small outbound-only process: one site link per hub (HTTP long-poll, WebSocket, or `auto`), a durable bounded outbox with report cursors (no gap detection or resend-from-local-log), a JSONL audit log, a `GrantGuard` seam that every command and runtime action passes (placeholder guard until phase 4), and isolated runtime loading (unstable runtime interface until phase 3). It stores no session data: state is `~/.uncage/sites/<siteKey>/{state.json,outbox.jsonl,audit.jsonl}`. Breaking: no compatibility with 0.x wire formats, files, or APIs, and `@uncage/core` is no longer a dependency.
+
 ## 0.4.0
 
 ### Minor Changes

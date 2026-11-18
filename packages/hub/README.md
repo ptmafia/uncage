@@ -46,9 +46,17 @@ server.listen(3000);
 // shutdown: await detach(); await hub.close();
 ```
 
-`toNodeHandler` streams responses chunk by chunk (SSE flushes per event) and aborts the request's
-signal when the client disconnects. `attachWebSocket` pings every 30 s (`heartbeatMs`) and drops a
-socket that misses two pongs; HTTP agents keep working without it.
+`toNodeHandler(hub)` returns `(req, res, next?)`. It streams responses chunk by chunk (SSE flushes
+per event) and aborts the request's signal when the client disconnects. Paths outside `hub.basePath`
+(and paths the hub does not own) go to `next()` when given, as Express/Connect middleware, else
+answer 404. It routes on `req.originalUrl` when present, so a mount prefix is not a problem.
+
+`attachWebSocket(hub, server, opts?)` is async (it loads `ws` lazily and throws a clear error if it
+is missing) and resolves to `detach()`, which stops accepting upgrades and closes its sockets with
+1001. It upgrades `<basePath>/agent/ws` (override with `path`), authenticates the machine token
+before upgrading (a refusal is a plain HTTP response, e.g. 401), pings every 30 s (`heartbeatMs`) and
+drops a socket that misses two pongs. Frames are limited to `MAX_AGENT_FRAME_BYTES`. HTTP agents keep
+working without it.
 
 ## Delivery model
 

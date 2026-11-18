@@ -1,4 +1,123 @@
 # @uncage/agent
 
-The Uncage 1.0 rewrite of this package is in progress.
-The 0.4 agent remains on `main`; the full 1.0 README arrives with the release docs.
+The Uncage 1.0 agent: a small process on a user's machine that dials out to one or more Uncage
+hubs, receives commands (start a run, cancel it, answer an approval, deliver a site tool result),
+runs them on local runtimes (coding agents), and reports what happened back. Nothing connects to the
+machine; the agent only makes outbound requests.
+
+> 1.0 is in development (`1.0.0-next`). This package does not carry the 0.x API or its files.
+
+## Install
+
+Most people never install this package directly: the `uncage` CLI (phase 6 of the rebuild) installs
+and supervises it. The CLI is not back yet on this branch (`design/1.0`), so for now the agent is a
+library you start from your own script or from tests.
+
+```sh
+pnpm add @uncage/agent
+```
+
+## Start an agent
+
+```ts
+import { createAgent, importRuntime, unrestrictedGrantGuard } from '@uncage/agent';
+
+const agent = createAgent({
+  sites: [{ hubUrl: 'https://app.example.com/api/uncage', token: process.env.UNCAGE_MACHINE_TOKEN! }],
+  runtimes: [importRuntime('my-runtime', 'my-runtime-package')],
+  grants: unrestrictedGrantGuard(), // phase-2 placeholder, see "Grants"
+});
+
+await agent.start(); // resolves once every site loop has started, not once connected
+agent.status(); // per site: state, transport, lastError, outbox stats, activeRuns
+// shutdown: await agent.stop();
+```
+
+`sites[].hubUrl` is the hub's base URL including its base path. `token` is the machine token (a
+string or an async function, read again on every `hello` and HTTP request). Two sites may not share
+a host (`createAgent` throws). Other options: `home` (default `os.homedir()`), `name`, `os`,
+`agentVersion` (sent in `hello`), `outbox` bounds, `logger`, `fetch`, and `link` (reconnect
+`backoff`, default 250 ms to 30 s, and `flushDelayMs`, default 20 ms).
+
+## What is stored locally
+
+Per site, under `<home>/.uncage/sites/<siteKey>/` (`siteKey` is the hub URL host with port,
+lowercased, characters outside `[a-z0-9.-]` replaced by `_`):
+
+| File | Content |
+| --- | --- |
+| `state.json` | the command cursor, the 4096 most recent command ids, active run ids, and a `sessionId` to `{ runtime, nativeRef?, settings? }` map |
+| `outbox.jsonl` | reports not yet confirmed by the hub |
+| `audit.jsonl` | one line per command or runtime action (and `audit.jsonl.1`, the previous generation) |
+
+Files are created `0600` (directories `0700`) on POSIX; rewrites are atomic. **No session data is
+stored**: no messages, no event history, no prompts. The hub owns sessions, runs and logs; the agent
+only remembers enough to resume (a native runtime session reference, where its cursors stand).
+A corrupt `state.json` is renamed `state.json.corrupt-<timestamp>` and the agent starts empty.
+
+If the agent restarts while runs were active, each one is reported `run.incomplete` with reason
+`agent_restarted`; on `agent.stop()` active runs end `run.incomplete` with `agent_stopped`.
+
+## Transports
+
+Per site `transport` is `auto` (default), `ws` or `http`. Both carry the same bodies; see the
+[agent protocol reference](../../apps/docs/src/content/docs/reference/agent-protocol.md).
+
+- `http`: `POST /agent/hello`, long-poll `GET /agent/commands?after=`, `POST /agent/reports`.
+- `ws`: one WebSocket at `<base>/agent/ws` (`wss` for https); frames `hello`, `pull`, `reports`.
+  The agent pings every third of an idle timeout (75 s) and drops a silent connection.
+- `auto`: tries WebSocket first and falls back to HTTP only when the upgrade is refused with 404,
+  405, 426 or 501 (the server does not offer WebSocket); it tries WebSocket again after 5 minutes.
+  Any other failure (401, 503, network) is retried with backoff on WebSocket.
+
+Failures are classified as `unauthorized`, `incompatible`, `gap`, `rejected` or `unavailable`.
+After a network or 5xx error the link reconnects with exponential backoff and full jitter. A
+`revoke` command, or a hub answer of `unauthorized`, ends the link for good (`revoked`; pair the
+machine again). A protocol the hub does not share ends it as `incompatible`. Readers ignore unknown
+frame types, command ops, event types and fields.
+
+## Outbox and overflow
+
+Reports (events, tool calls) are written to `outbox.jsonl` before they are sent, numbered with a
+contiguous `seq` the hub confirms with a cursor. After a crash or a lost connection the agent resends
+from the hub's cursor; the hub applies each report once. Batches stay within 1000 reports and 4 MiB.
+
+The outbox is bounded: 64 MiB and 24 hours by default (`outbox: { maxBytes, maxAgeMs }`). Over a
+bound the agent drops the oldest **incremental** events (`message.delta`, `tool.updated`) that were
+never sent, keeps everything else, and ends the affected run as `run.incomplete` with reason
+`outbox_overflow`, `droppedReports` (how many) and `outcome` (the terminal event the run would have had, e.g. `run.completed`). A run that lost incremental events
+therefore never looks complete.
+
+## Audit log
+
+Every command and every runtime action (a site tool call, an approval decision) passes the grant
+guard and is appended to `audit.jsonl` as `{ at, site, sessionId?, runId?, action, grantRef,
+decision, detail? }` with `decision` of `allow`, `deny` or `info`. Entries never contain prompt text
+or tool inputs, only lengths. The file rotates to `audit.jsonl.1` at 10 MiB (one generation kept).
+
+## Runtimes
+
+`runtimes` is a list of sources `{ id, load() }`. `importRuntime(id, specifier, exportName?)` loads
+a module with `import()`; the export (default `default`) is a runtime or a factory returning one.
+Pass a package name or file URL. Each source is loaded and probed in isolation, with a timeout: one
+that throws, times out or reports `available: false` is marked unavailable with a reason and does not
+affect the others or the agent. The statuses are in `agent.runtimes()` and in `hello`.
+
+The runtime interface in this phase (`HostedRuntime`, `RuntimeSource`, ...) is **unstable**: phase 3
+replaces it with the neutral `Runtime` contract in `@uncage/protocol`.
+
+## Grants
+
+Every command and runtime action calls `GrantGuard.check(site, action)` inside the agent; a denial is
+audited and answered with the matching error. `unrestrictedGrantGuard()` allows everything and is a
+phase-2 placeholder for tests and development: **it must not be the default of a shipped CLI**.
+Phase 4 provides the real, grant-backed guard.
+
+## Status
+
+Phase 2 of the 1.0 rebuild: agent core, transports, outbox, audit and runtime hosting, tested end to
+end against the hub over HTTP and WebSocket in `@uncage/testkit` (including a fake runtime). Not yet
+implemented: grants (phase 4), the neutral runtime contract and real runtimes (phase 3), the CLI
+(phase 6). CI also runs this package's tests on Windows.
+
+MIT licensed. Docs: https://uncage-dev.vercel.app/docs/

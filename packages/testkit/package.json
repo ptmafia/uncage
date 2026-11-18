@@ -1,7 +1,7 @@
 {
   "name": "@uncage/testkit",
   "version": "1.0.0-next.0",
-  "description": "Fake runtime adapter and adapter contract suite for Uncage tests",
+  "description": "Test kit for Uncage 1.0: hub store and bus contracts, agent transport contract, hub harness, Node hub with WebSocket, fake agent and fake runtime",
   "type": "module",
   "engines": {
     "node": ">=22"
