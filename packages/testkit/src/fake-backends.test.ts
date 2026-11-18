@@ -285,7 +285,7 @@ describe('fake ACP agent', () => {
     try {
       const a = acpBuilt(baseEnv());
       await init(a.conn);
-      const site: McpServer = { type: 'http', name: 'site', url: mcp.url, headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }] };
+      const site: McpServer = { type: 'http', name: 'uncage_site', url: mcp.url, headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }] };
       const { sessionId } = await a.conn.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [site] });
       await a.conn.agent.request(methods.agent.session.setMode, { sessionId, modeId: 'acceptEdits' });
       const pre = skillsPreamble([{ name: 'my-skill', description: 'd', markdown: '# s' }]);

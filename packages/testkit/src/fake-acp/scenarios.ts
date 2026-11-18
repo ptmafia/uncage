@@ -11,8 +11,8 @@
  *   simple          one message `Hello from fake ACP` in 2 chunks
  *   approval        an `execute` tool call (`echo hello`) that asks `session/request_permission`;
  *                   allow → completed, reject → failed
- *   site-tool       a `mcp__site__echo` tool call (asks permission), then `tools/call` `echo` with
- *                   `{ text: 'hi' }` on the session's `site` MCP server (http or stdio); the message
+ *   site-tool       a `mcp__uncage_site__echo` tool call (asks permission), then `tools/call` `echo` with
+ *                   `{ text: 'hi' }` on the session's `uncage_site` MCP server (http or stdio); the message
  *                   echoes the result text
  *   slow            a chunk every 50 ms until `session/cancel` (stop reason `cancelled`)
  *   crash           one chunk, then the process exits with code 1
@@ -107,9 +107,12 @@ export const FAKE_ACP_PERMISSION_OPTIONS: PermissionOption[] = [
   { optionId: 'reject-always', name: 'Always reject', kind: 'reject_always' },
 ];
 
-/** The session's `site` MCP server in the shape `callMcpTool` takes. */
+/** The MCP server name Uncage gives the site tools (collision-unlikely with an agent's own servers). */
+const SITE_SERVER = 'uncage_site';
+
+/** The session's `uncage_site` MCP server in the shape `callMcpTool` takes. */
 function siteServer(s: FakeSession): FakeMcpServer {
-  const decl = s.mcpServers.find((m) => m.name === 'site');
+  const decl = s.mcpServers.find((m) => m.name === SITE_SERVER);
   if (!decl) throw new Error('no site MCP server');
   if ('type' in decl && decl.type === 'http') {
     return { type: 'http', url: decl.url, headers: Object.fromEntries(decl.headers.map((h) => [h.name, h.value])) };
@@ -276,7 +279,7 @@ export function createFakeAcpAgent(o: FakeAcpOptions): AgentApp {
         break;
       }
       case 'site-tool': {
-        const toolCall = { toolCallId: 'call_site_echo', title: 'mcp__site__echo', kind: 'other' as const, rawInput: { text: 'hi' } };
+        const toolCall = { toolCallId: 'call_site_echo', title: `mcp__${SITE_SERVER}__echo`, kind: 'other' as const, rawInput: { text: 'hi' } };
         await send({ sessionUpdate: 'tool_call', status: 'pending', ...toolCall });
         const answer = await ask(toolCall);
         if (answer === 'cancelled') {
