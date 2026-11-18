@@ -2,10 +2,13 @@ import { silentLogger, type AgentLogger } from '../logger.js';
 import type { HostedRuntime, RuntimeInfo, RuntimeSource } from './types.js';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+/** Longest runtime `reason` kept: it travels in the hello body, which the hub caps (64 KiB). */
+export const MAX_REASON_CHARS = 512;
 
 type Entry = { info: RuntimeInfo; runtime?: HostedRuntime };
 
-const reasonOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+const clip = (s: string): string => (s.length > MAX_REASON_CHARS ? `${s.slice(0, MAX_REASON_CHARS - 3)}...` : s);
+const reasonOf = (e: unknown): string => clip(e instanceof Error ? e.message : String(e));
 
 /** Reject with `timed out after <ms>ms` unless `p` settles first. */
 function within<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -58,9 +61,9 @@ export class RuntimeRegistry {
             this.timeoutMs,
           );
           const info: RuntimeInfo = { id: s.id, available: probe.available === true };
-          if (probe.version !== undefined) info.version = probe.version;
-          if (!info.available) info.reason = probe.reason ?? 'unavailable';
-          else if (probe.reason !== undefined) info.reason = probe.reason;
+          if (probe.version !== undefined) info.version = clip(String(probe.version));
+          if (!info.available) info.reason = clip(String(probe.reason ?? 'unavailable'));
+          else if (probe.reason !== undefined) info.reason = clip(String(probe.reason));
           this.logger.info('runtime: loaded', { runtime: s.id, available: info.available, reason: info.reason });
           return info.available ? { info, runtime } : { info };
         } catch (e) {

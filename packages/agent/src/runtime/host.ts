@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ErrorBody, RunPermission, ToolDescriptor } from '@uncage/protocol';
+import { MAX_REPORTS_BODY_BYTES, type ErrorBody, type RunPermission, type ToolDescriptor } from '@uncage/protocol';
 import { jsonBytes, type AuditEntry, type AuditLog } from '../audit.js';
 import type { GrantAction, GrantDecision, GrantGuard } from '../grants.js';
 import { silentLogger, type AgentLogger } from '../logger.js';
@@ -27,6 +27,8 @@ export type StartRunArgs = {
 export type AuditDetail = NonNullable<AuditEntry['detail']>;
 
 const DEFAULT_CANCEL_GRACE_MS = 5000;
+/** Largest site tool call input (JSON bytes): its report must fit a report batch with room to spare. */
+export const MAX_TOOL_INPUT_BYTES = MAX_REPORTS_BODY_BYTES - 64 * 1024;
 
 /** Runtime event types forwarded to the hub as-is (§7.1: a fixed set; extras go in payload fields). */
 const FORWARDED: ReadonlySet<string> = new Set([
@@ -73,7 +75,6 @@ const unavailableRuntime = (id: string, why: string): ErrorBody => ({
   code: 'runtime_unavailable',
   message: `runtime "${id}": ${why}`,
 });
-
 
 /**
  * Phase-2 internal runtime interface (unstable; its runtime seam is replaced by the protocol
@@ -174,6 +175,28 @@ export class RuntimeHost {
       ...(Object.keys(detail).length > 0 && { detail }),
     });
     return d;
+  }
+
+  /**
+   * Audit an action the host refuses on its own (never asked of the guard): one `deny` entry named
+   * like `check` names it, with `detail.code` set to `code`.
+   */
+  async refuse(
+    action: GrantAction,
+    code: string,
+    ctx: { sessionId?: string; runId?: string; detail?: AuditDetail } = {},
+  ): Promise<void> {
+    const name = action.kind === 'command' ? `command.${action.op}` : action.kind === 'siteTool' ? `tool.${action.name}` : 'approval.decide';
+    const sessionId = ctx.sessionId ?? action.sessionId;
+    const runId = ctx.runId ?? action.runId;
+    await this.audit.append({
+      ...(sessionId !== undefined && { sessionId }),
+      ...(runId !== undefined && { runId }),
+      action: name,
+      grantRef: null,
+      decision: 'deny',
+      detail: { ...ctx.detail, code },
+    });
   }
 
   /**
@@ -371,11 +394,19 @@ export class RuntimeHost {
     };
     let iterator: AsyncIterator<HostRuntimeEvent> | undefined;
     const CUT = Symbol('cut');
+    // One listener per run on `abandoned` (not one per event): it ends whichever step is pending.
+    let cutStep: (() => void) | undefined;
+    void run.abandoned.then(() => cutStep?.());
     try {
       iterator = runtime.run(input, ctx)[Symbol.asyncIterator]();
+      const it = iterator;
       for (;;) {
         if (run.ended) break;
-        const step = await Promise.race([iterator.next(), run.abandoned.then((): typeof CUT => CUT)]);
+        const step = await new Promise<IteratorResult<HostRuntimeEvent> | typeof CUT>((resolve, reject) => {
+          cutStep = () => resolve(CUT);
+          it.next().then(resolve, reject);
+        });
+        cutStep = undefined;
         if (step === CUT || run.ended) break;
         if (step.done) break;
         const terminal = await this.onEvent(run, step.value);
@@ -493,12 +524,20 @@ export class RuntimeHost {
 
   private async callSiteTool(run: ActiveRun, name: string, input: unknown): Promise<SiteToolOutcome> {
     if (run.ended || run.cancelled) throw abortError();
+    const action: GrantAction = { kind: 'siteTool', name, sessionId: run.sessionId, runId: run.runId };
+    const inputBytes = jsonBytes(input);
     if (!run.tools.some((t) => t.name === name)) {
+      await this.refuse(action, 'tool_not_offered', { detail: { inputBytes } });
       return { ok: false, error: { code: 'tool_not_offered', message: `tool "${name}" was not offered to this run` } };
     }
+    // Its report could never be delivered (the hub refuses oversized batches): refuse it here.
+    if (inputBytes > MAX_TOOL_INPUT_BYTES) {
+      await this.refuse(action, 'invalid_request', { detail: { inputBytes } });
+      return { ok: false, error: { code: 'invalid_request', message: 'tool input too large' } };
+    }
     const d = await this.check(
-      { kind: 'siteTool', name, sessionId: run.sessionId, runId: run.runId },
-      { sessionId: run.sessionId, runId: run.runId, detail: { inputBytes: jsonBytes(input) } },
+      action,
+      { sessionId: run.sessionId, runId: run.runId, detail: { inputBytes } },
     );
     if (!d.allow) return { ok: false, error: { code: d.code, message: d.message } };
     if (run.ended || run.cancelled) throw abortError();

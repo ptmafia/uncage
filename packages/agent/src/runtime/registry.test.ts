@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { RuntimeRegistry } from './registry.js';
+import { MAX_REASON_CHARS, RuntimeRegistry } from './registry.js';
 import { importRuntime, type HostedRuntime, type RuntimeSource } from './types.js';
 
 const fake = (id: string, probe: HostedRuntime['probe'] = async () => ({ available: true, version: '1.2.3' })): HostedRuntime => ({
@@ -55,6 +55,20 @@ describe('RuntimeRegistry', () => {
     expect(reg.get('b')).toBeUndefined();
     expect(reg.get('d')).toBeDefined();
     expect(reg.get('nope')).toBeUndefined();
+  });
+
+  it(`truncates a runtime reason to ${MAX_REASON_CHARS} characters`, async () => {
+    const long = 'r'.repeat(100_000);
+    const reg = new RuntimeRegistry([
+      inline(fake('a', async () => { throw new Error(long); })),
+      inline(fake('b', async () => ({ available: false, reason: long }))),
+      inline(fake('c', async () => ({ available: true, reason: long }))),
+    ]);
+    await reg.load();
+    for (const info of reg.describe()) {
+      expect(info.reason?.length).toBe(MAX_REASON_CHARS);
+      expect(info.reason?.endsWith('...')).toBe(true);
+    }
   });
 
   it('a duplicate id is unavailable and never loaded', async () => {

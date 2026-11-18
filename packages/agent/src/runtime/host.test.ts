@@ -7,7 +7,7 @@ import { AuditLog, readAudit } from '../audit.js';
 import { unrestrictedGrantGuard, type GrantGuard } from '../grants.js';
 import type { OutgoingReport } from '../outbox.js';
 import { SiteState } from '../state.js';
-import { RuntimeHost, type StartRunArgs } from './host.js';
+import { MAX_TOOL_INPUT_BYTES, RuntimeHost, type StartRunArgs } from './host.js';
 import { RuntimeRegistry } from './registry.js';
 import type { HostedRuntime, HostRunContext, HostRunInput, HostRuntimeEvent } from './types.js';
 
@@ -404,6 +404,47 @@ describe('RuntimeHost', () => {
     expect(h.types()).toEqual(['run.started', 'run.completed']);
     const audits = await h.auditEntries();
     expect(audits.find((a) => a.action === 'tool.forbidden')).toMatchObject({ decision: 'deny', grantRef: 'g-2' });
+    // an unoffered call is audited as a deny too (never asked of the guard)
+    expect(audits.find((a) => a.action === 'tool.unoffered')).toMatchObject({
+      sessionId: 's1',
+      runId: 'r1',
+      decision: 'deny',
+      grantRef: null,
+      detail: { code: 'tool_not_offered', inputBytes: 7 },
+    });
+  });
+
+  it('a site tool call whose input could never be reported is refused invalid_request and audited', async () => {
+    const checked: string[] = [];
+    const guard: GrantGuard = { check: (_s, a) => (checked.push(a.kind), { allow: true, grantRef: null }) };
+    const outcomes: unknown[] = [];
+    const rt = scripted('fake', async function* (_i, ctx) {
+      outcomes.push(await ctx.callSiteTool('t', { blob: 'b'.repeat(MAX_TOOL_INPUT_BYTES) }));
+    });
+    const h = await setup([rt], { guard });
+    await h.start({ tools: [tool('t')] });
+    await h.ended();
+    expect(outcomes).toEqual([{ ok: false, error: { code: 'invalid_request', message: 'tool input too large' } }]);
+    expect(h.reports.filter((r) => r.kind === 'toolCall')).toEqual([]);
+    expect(checked).not.toContain('siteTool');
+    expect((await h.auditEntries()).find((a) => a.action === 'tool.t')).toMatchObject({ decision: 'deny', detail: { code: 'invalid_request' } });
+  });
+
+  it('a long run does not pile up one abandon listener per event', async () => {
+    const N = 2000;
+    const rt = scripted('fake', async function* () {
+      for (let i = 0; i < N; i++) yield { type: 'message.delta', payload: { messageId: 'm', chunkIndex: i, text: 'x' } };
+    });
+    const h = await setup([rt]);
+    const race = vi.spyOn(Promise, 'race');
+    try {
+      await h.start();
+      await h.ended();
+      expect(race.mock.calls.length).toBeLessThan(N / 10);
+    } finally {
+      race.mockRestore();
+    }
+    expect(h.types().filter((t) => t === 'message.delta')).toHaveLength(N);
   });
 
   it('site tool round-trip: toolCall then toolResult resolves the runtime', async () => {
