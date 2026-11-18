@@ -1,5 +1,11 @@
 # @uncage/runtime-claude
 
+## 1.0.0-next.0
+
+### Major Changes
+
+- Rebuilt on the 1.0 `Runtime` contract of `@uncage/protocol` (breaking; the 0.x `claudeAdapter`, permission modes and `allowBypass` are gone). The default export `createClaudeRuntime` is loaded by the agent with `importRuntime`. One Claude Code process per run (the user's `claude` on PATH, Agent SDK 0.3.327), started with exactly the run's environment, ended on cancel (interrupt, then kill after 3 s) and after the run. Tiers `read` / `write` / `grant` map to `default` / `acceptEdits` with a tool allowlist and `permissions.ask` on shell and web tools; nothing is loaded from the workspace or the user's settings, claude.ai connectors and bundled skills are off. Site tools in process, site skills as a plugin under the run's scratch dir, per-site state through `CLAUDE_CONFIG_DIR` when `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` is set. Verified live (docs/compatibility.md).
+
 ## 0.4.0
 
 ### Minor Changes

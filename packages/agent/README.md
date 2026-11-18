@@ -24,7 +24,7 @@ import { createAgent, importRuntime, unrestrictedGrantGuard } from '@uncage/agen
 
 const agent = createAgent({
   sites: [{ hubUrl: 'https://app.example.com/api/uncage', token: process.env.UNCAGE_MACHINE_TOKEN! }],
-  runtimes: [importRuntime('my-runtime', 'my-runtime-package')],
+  runtimes: [importRuntime('claude', import.meta.resolve('@uncage/runtime-claude'))],
   grants: unrestrictedGrantGuard(), // phase-2 placeholder, see "Grants"
 });
 
@@ -36,8 +36,9 @@ agent.status(); // per site: state, transport, lastError, outbox stats, activeRu
 `sites[].hubUrl` is the hub's base URL including its base path. `token` is the machine token (a
 string or an async function, read again on every `hello` and HTTP request). Two sites may not share
 a site key, i.e. the same host and port (`createAgent` throws). Other options: `home` (default `os.homedir()`), `name`, `os`,
-`agentVersion` (sent in `hello`), `outbox` bounds, `logger`, `fetch`, and `link` (reconnect
-`backoff`, default 250 ms to 30 s, and `flushDelayMs`, default 20 ms).
+`agentVersion` (sent in `hello`), `outbox` bounds, `logger`, `fetch`, `link` (reconnect
+`backoff`, default 250 ms to 30 s, and `flushDelayMs`, default 20 ms) and `environment` (where runs
+execute, see "Runtimes").
 
 ## What is stored locally
 
@@ -119,15 +120,65 @@ never contain prompt text, tool inputs, commands or paths, only kinds, names, le
 
 ## Runtimes
 
-`runtimes` is a list of sources `{ id, load() }` that load a `Runtime` (the neutral contract in
-`@uncage/protocol`). `importRuntime(id, specifier, { exportName?, options? })` loads a module with
-`import()`; the export (default `default`) is a runtime or a factory `(options) => runtime` (possibly
-async). Pass a resolved package specifier or a file URL. Each source is loaded, probed and asked for
-its capabilities in isolation, each step with a 15 s timeout: one that throws, times out, reports
-`available: false`, has a `meta.id` other than `id` (`id mismatch`) or declares capabilities that
-fail the protocol schema (`invalid capabilities: …`) is marked unavailable with a reason and does not
-affect the others or the agent. The statuses (with capabilities) are in `agent.runtimes()` and in
-`hello`.
+The agent does not depend on any runtime package (`@uncage/runtime-claude`, `-codex`, `-acp`); it
+loads them on demand. `runtimes` is a list of sources `{ id, load() }` that load a `Runtime` (the
+neutral contract in `@uncage/protocol`, described in the
+[runtimes reference](../../apps/docs/src/content/docs/reference/runtimes.md)).
+`importRuntime(id, specifier, { exportName?, options? })` loads a module with `import()`; the export
+(default `default`) is a runtime or a factory `(options) => runtime` (possibly async). Pass a
+resolved specifier (`import.meta.resolve('@uncage/runtime-claude')`) or a file URL: relative ones
+resolve against the agent's own module. Each source is loaded, probed and asked for its capabilities
+in isolation, each step with a 15 s timeout: one that throws, times out, reports `available: false`,
+has a `meta.id` other than `id` (`id mismatch`) or declares capabilities that fail the protocol
+schema (`invalid capabilities: …`) is marked unavailable with a reason and does not affect the others
+or the agent. The statuses (with capabilities) are in `agent.runtimes()` and in `hello`.
+
+### Run environment
+
+Every run is prepared by a `RunEnvironment` (option `environment`): `siteShell(site)` (`none` or
+`workspace`), `isolation(meta)` (`isolated` or `shared` native state) and `prepare(args)`, which
+returns the run's `PreparedExec`: workspace, scratch dir, state dir, child env, shell, network
+allowlist, proxy, launch wrapper, whether an outer sandbox is present, and `cleanup()`. Phase 4
+builds it from the grant, the OS sandbox and the proxy. The default, `defaultRunEnvironment({ home,
+env?, extraEnv?, shell? })`:
+
+- workspace `<home>/Uncage/<siteKey>` and scratch dir `<home>/.uncage/sites/<siteKey>/runs/<runId>`
+  (both `0700`; the scratch dir is removed after the run's terminal event);
+- **isolated** native state in `<home>/.uncage/runtime-state/<siteKey>/<runtimeId>` (`0700`) when the
+  runtime can relocate its state (`meta.stateEnv`) and one of its `meta.credentialEnv` variables is
+  set; otherwise **shared** (the user's own runtime state). Each runtime's isolation is in
+  `hello.runtimes` (`RuntimeInfo.isolation`);
+- the child env is the agent's env cut to `BASE_ENV_ALLOW` (OS basics, locale, proxy and CA
+  variables), the runtime's `requiredEnv` and `credentialEnv`, and `extraEnv`;
+- shell `shell` (default `workspace`) for every site; no network allowlist, proxy, wrapper or outer
+  sandbox.
+
+From the prepared exec the host derives `RunExec.innerSandbox` (the runtime's own sandbox: on for
+`nests`, on for `standalone-only` only without an outer sandbox, off for `none`) and, when a proxy
+is set, routes the env through it (both cases of `HTTPS_PROXY` / `HTTP_PROXY`, `NO_PROXY` keeping
+loopback reachable). A site whose shell is `none` sees a runtime that cannot enforce it
+(`enforcement.shellNone: false`) as unavailable, and its sessions and runs are refused
+`runtime_unavailable`.
+
+### Site tools over MCP
+
+For a runtime that declares `siteTools: 'mcp-http'`, the host starts one loopback MCP server per run
+(`startSiteMcpServer`, Streamable HTTP with JSON responses, `http://127.0.0.1:<port>/mcp`) when the
+run offers tools, and passes it as `RunInput.siteTools.mcp` (`{ name: 'site', url, token }`). Every
+request needs the per-run bearer token (else 401). `tools/call` goes through the same
+`callSiteTool` as in-process tools: guard, confirmation and audit. When the run ends or is
+cancelled, in-flight calls answer `run_ended` and the server closes.
+
+### Events
+
+The host maps runtime events to hub events: `message.started` (with `role: 'assistant'`),
+`message.delta` (with a per-message `chunkIndex`), `message.completed` and `tool.*` as they are,
+`warning` → `system.warning`, `run.ended` → `run.completed` (with `durationMs`) or `run.failed`.
+`session.ref` is stored in `state.json` and never reported; the next run of the session resumes it,
+and a `native_session_lost` failure clears it. Invalid or unknown events are dropped, `extensions`
+over 16 KiB are dropped with one `system.warning`, and a runtime that ends without `run.ended` or
+throws fails `runtime_error`. On cancel the runtime's signal aborts; a runtime that ignores it is cut
+off after the cancel grace and reported `run.cancelled`.
 
 ## Grants
 
@@ -150,9 +201,11 @@ Phase 4 provides the real, grant-backed guard.
 
 ## Status
 
-Phase 2 of the 1.0 rebuild: agent core, transports, outbox, audit and runtime hosting, tested end to
-end against the hub over HTTP and WebSocket in `@uncage/testkit` (including a fake runtime), now on
-the neutral `Runtime` contract. Not yet implemented: grants (phase 4), real runtimes (phase 3), the
-CLI (phase 6). CI also runs this package's tests on Windows.
+Phases 2 and 3 of the 1.0 rebuild: agent core, transports, outbox, audit and runtime hosting, tested
+end to end against the hub over HTTP and WebSocket in `@uncage/testkit` (with a fake runtime), and the
+three runtime packages on the `Runtime` contract (live results in
+[compatibility.md](../../docs/compatibility.md#10-runtimes-phase-3)). Not yet implemented: grants,
+the OS sandbox and the network proxy (phase 4), the CLI (phase 6). CI also runs this package's tests
+on Windows.
 
 MIT licensed. Docs: https://uncage-dev.vercel.app/docs/

@@ -1,5 +1,11 @@
 # @uncage/runtime-acp
 
+## 1.0.0-next.0
+
+### Major Changes
+
+- Rebuilt on the 1.0 `Runtime` contract of `@uncage/protocol` (breaking; the 0.x `acpAdapter`, the shared agent process, `agent.yaml` configuration and the ACP registry / discovery / consent are gone; discovery returns with the CLI). The default export `acpRuntime` takes a preset (`claude`, `gemini`, `opencode`) or a command. One agent process per run (ACP v1 over stdio, `@agentclientprotocol/sdk` 2.7.0), ended on cancel and after the run together with its process group (POSIX). Tiers map to the `plan` / `acceptEdits` session modes with Uncage answering only in-workspace edits itself; a looser mode fails `policy_denied`. Site tools through the agent's per-run MCP server (`uncage_site`, HTTP or a stdio bridge), skills in the prompt with files under the run's scratch dir. The `claude` preset pins Claude Code's own settings and is verified live with claude-agent-acp 0.108.0; Gemini CLI and OpenCode are not (docs/compatibility.md).
+
 ## 0.4.0
 
 ### Minor Changes

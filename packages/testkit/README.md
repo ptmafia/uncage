@@ -23,5 +23,9 @@ Contract suites and test doubles for the Uncage 1.0 delivery kernel (private, wo
   `shell`, `unknown-native`, `remember <w>` / `recall`, `not-logged-in`); their `UNCAGE_FAKE_*` env
   knobs are listed at the top of each `server.ts`.
 
+- `runtimeLiveSuite(name, make, opts)` / `liveAgentE2e(name, specifier, opts)`: the live suite each runtime
+  package runs against its real backend (`src/*.live.test.ts`, `pnpm --filter <runtime> live`).
+  It runs only with `UNCAGE_LIVE=1` (`LIVE`), never in CI; results are in `docs/compatibility.md`.
+
 `UNCAGE_PG_URL=postgres://… pnpm --filter @uncage/testkit test` also runs the store and bus
 contracts and the kernel scenarios against a real Postgres (`src/store.docker.test.ts`).
