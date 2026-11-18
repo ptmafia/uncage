@@ -356,12 +356,15 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
       // Nothing from the workspace or the user's settings: no hooks, CLAUDE.md, MCP or permission rules.
       settingSources: [],
       plugins: plugin ? [{ type: 'local', path: plugin }] : [],
-      // Only the site's own skills (plugin-qualified), never Claude Code's bundled or discovered ones.
-      ...(plugin && { skills: input.skills.map((s) => `${SKILLS_PLUGIN_NAME}:${s.name}`) }),
+      // Only the site's own skills (plugin-qualified), never Claude Code's bundled or discovered ones:
+      // omitting the option loads every bundled skill (seen live, Task 9), so no site skills is `[]`.
+      skills: plugin ? input.skills.map((s) => `${SKILLS_PLUGIN_NAME}:${s.name}`) : [],
       // `permissions.ask`: Claude Code would otherwise run read-only shell commands, acceptEdits
       // file commands (mkdir, rm, mv, …) and fetches of preapproved hosts without asking; a
       // tool-wide ask rule sends every call of those tools through canUseTool (I4).
-      settings: { disableSkillShellExecution: true, permissions: { ask: tier.ask } },
+      // `disableClaudeAiConnectors`: with `settingSources: []` Claude Code still connects the
+      // user's claude.ai MCP connectors (seen live, Task 9); a site's run never gets them.
+      settings: { disableSkillShellExecution: true, disableClaudeAiConnectors: true, permissions: { ask: tier.ask } },
       tools: tier.tools,
       permissionMode: tier.permissionMode,
       canUseTool,

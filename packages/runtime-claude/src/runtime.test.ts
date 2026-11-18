@@ -52,7 +52,8 @@ describe('createClaudeRuntime', () => {
     expect(options.plugins).toEqual([{ type: 'local', path: join(exec.scratchDir, 'claude-plugin') }]);
     expect(options.plugins![0]!.path.startsWith(exec.scratchDir)).toBe(true);
     expect(options.cwd).toBe(exec.workspace);
-    expect(options.settings).toEqual({ disableSkillShellExecution: true, permissions: { ask: ['Bash', 'WebFetch', 'WebSearch'] } });
+    // The user's claude.ai connectors (MCP tools of their account) never reach a site's run (seen live, Task 9).
+    expect(options.settings).toEqual({ disableSkillShellExecution: true, disableClaudeAiConnectors: true, permissions: { ask: ['Bash', 'WebFetch', 'WebSearch'] } });
     expect(options.mcpServersDelivery).toBe('argv');
     expect(options.sandbox).toEqual({ enabled: false, autoAllowBashIfSandboxed: false });
     expect(options.includePartialMessages).toBe(true);
@@ -145,11 +146,11 @@ describe('createClaudeRuntime', () => {
     expect(readdirSync(exec.workspace)).toEqual([]);
   });
 
-  it('no skills: no plugin and no skills option', async () => {
+  it('no skills: no plugin and an empty skills filter (no bundled skills)', async () => {
     const { runtime, calls } = setup();
     await collect(runtime.run(contractInput({ prompt: 'simple', dir }), contractContext()));
     expect(lastRun(calls).options.plugins).toEqual([]);
-    expect(lastRun(calls).options).not.toHaveProperty('skills');
+    expect(lastRun(calls).options.skills).toEqual([]);
   });
 
   it('model and effort come from settings; default is omitted', async () => {
@@ -197,7 +198,7 @@ describe('createClaudeRuntime', () => {
     ] as const;
     for (const [permission, shell, ask] of cases) {
       await collect(runtime.run(contractInput({ prompt: 'simple', dir, permission, exec: contractExec(dir, { shell }) }), contractContext()));
-      expect(lastRun(calls).options.settings, `${permission}/${shell}`).toEqual({ disableSkillShellExecution: true, permissions: { ask } });
+      expect(lastRun(calls).options.settings, `${permission}/${shell}`).toEqual({ disableSkillShellExecution: true, disableClaudeAiConnectors: true, permissions: { ask } });
     }
   });
 
