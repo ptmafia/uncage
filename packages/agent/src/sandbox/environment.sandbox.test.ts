@@ -89,6 +89,7 @@ describe.skipIf(!enabled)('seatbelt.sandbox: real Claude Code', () => {
       await rm(siteDir(home, key), { recursive: true, force: true });
       await rm(join(home, '.uncage', 'runtime-state', key), { recursive: true, force: true });
       await rmdir(join(home, 'Uncage')).catch(() => {});
+      await rmdir(join(home, '.uncage', 'runtime-state')).catch(() => {});
     }
   }, 180_000);
 });

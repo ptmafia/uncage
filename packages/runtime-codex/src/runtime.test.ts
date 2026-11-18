@@ -368,6 +368,8 @@ describe('codex runtime', () => {
       credentialEnv: ['CODEX_API_KEY', 'OPENAI_API_KEY'],
       requiredEnv: ['OPENAI_BASE_URL'],
       modelHosts: ['api.openai.com', 'chatgpt.com', 'auth.openai.com'],
+      credentialPaths: ['~/.codex/auth.json'],
+      sharedStatePaths: ['~/.codex'],
     });
   });
 });

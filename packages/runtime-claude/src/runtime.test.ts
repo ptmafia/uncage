@@ -6,7 +6,7 @@ import { collect, contractContext, contractExec, contractInput } from '@uncage/t
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLAUDE_FALLBACK_MODELS } from './capabilities.js';
 import { LOGIN_HINT, NOT_FOUND_HINT } from './probe.js';
-import { createClaudeRuntime, KILL_GRACE_MS, modelProbeEnv, NOT_ALLOWED_MESSAGE, SHELL_DISABLED_MESSAGE } from './runtime.js';
+import { claudePaths, createClaudeRuntime, KILL_GRACE_MS, modelProbeEnv, NOT_ALLOWED_MESSAGE, SHELL_DISABLED_MESSAGE } from './runtime.js';
 import { scriptedExecFile, scriptedQuery } from './test-utils.js';
 
 const isAlive = (pid: number): boolean => {
@@ -310,6 +310,16 @@ describe('createClaudeRuntime', () => {
       credentialEnv: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'],
       requiredEnv: ['ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'],
       modelHosts: ['api.anthropic.com', 'claude.ai', 'console.anthropic.com', 'statsig.anthropic.com'],
+      ...claudePaths(),
     });
+  });
+
+  it('sandbox paths: no credential file on macOS (keychain login), the login file elsewhere', () => {
+    expect(claudePaths('darwin')).toEqual({
+      installPaths: ['~/.local/share/claude', '~/.local/bin', '~/.claude/local', '~/.npm-global'],
+      credentialPaths: [],
+      sharedStatePaths: ['~/.claude', '~/.claude.json'],
+    });
+    expect(claudePaths('linux').credentialPaths).toEqual(['~/.claude/.credentials.json']);
   });
 });

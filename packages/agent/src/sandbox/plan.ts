@@ -117,7 +117,8 @@ const uniq = (xs: string[]): string[] => [...new Set(xs)];
  * - read-write: the workspace (read-only for a `read` run), the scratch dir (which holds `TMPDIR`),
  *   the runtime's per-site state dir, and its `sharedStatePaths` only with `shared` isolation;
  * - read-only: the platform's system dirs, the child's PATH dirs and the agent's executable dirs, the
- *   runtime's `installPaths` and `credentialPaths` (`~` = home). Such a dir is dropped when it is the
+ *   runtime's `installPaths`, and its `credentialPaths` with `shared` isolation only (an isolated run
+ *   logs in through its env, ledger C1) (`~` = home). Such a dir is dropped when it is the
  *   home or a parent of it, or lies in, or contains, a denied tree (ledger X36): another site's
  *   workspace or state, the agent's own state, keys and personal files are never readable;
  * - denied: `~/.uncage`, `~/Uncage` (the own workspace is allowed again after it), `~/.ssh`,
@@ -158,7 +159,10 @@ export function planSandbox(a: PlanArgs): SandboxPlan {
   };
 
   const system = (SYSTEM_READ_ONLY[a.platform] ?? []).filter((d) => fs.exists(d)).map(real);
-  const declared = [...a.pathDirs, ...a.executableDirs, ...(a.meta.installPaths ?? []), ...(a.meta.credentialPaths ?? [])]
+  // Login files only where the runtime reads them: with its default (shared) state. An isolated run
+  // logs in through its env, so a site's AI never reads the user's login (and its refresh token).
+  const credentials = a.isolation === 'shared' ? (a.meta.credentialPaths ?? []) : [];
+  const declared = [...a.pathDirs, ...a.executableDirs, ...(a.meta.installPaths ?? []), ...credentials]
     .map(safeRead)
     .filter((p): p is string => p !== null);
   const readOnly = uniq([...system, ...declared, ...(a.permission === 'read' ? [workspace] : [])]);

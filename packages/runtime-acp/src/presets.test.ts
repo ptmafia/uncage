@@ -21,12 +21,16 @@ describe('ACP presets', () => {
       credentialEnv: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'],
       requiredEnv: ['ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'],
       modelHosts: ['api.anthropic.com', 'claude.ai', 'console.anthropic.com', 'statsig.anthropic.com'],
+      installPaths: ['~/.local/share/claude', '~/.local/bin', '~/.claude/local', '~/.npm-global'],
+      credentialPaths: process.platform === 'darwin' ? [] : ['~/.claude/.credentials.json'],
+      sharedStatePaths: ['~/.claude', '~/.claude.json'],
     });
     expect(acpRuntimeFromPreset('gemini').meta).toMatchObject({
       id: 'acp-gemini',
       stateEnv: null,
       credentialEnv: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
       modelHosts: ['generativelanguage.googleapis.com', 'oauth2.googleapis.com'],
+      sharedStatePaths: ['~/.gemini'],
     });
     expect(acpRuntimeFromPreset('opencode').meta).toMatchObject({ id: 'acp-opencode', stateEnv: null, credentialEnv: [], requiredEnv: [], modelHosts: [] });
   });

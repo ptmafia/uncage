@@ -2,6 +2,7 @@ import { createClaudeRuntime } from './runtime.js';
 
 export {
   CLAUDE_META,
+  claudePaths,
   createClaudeRuntime,
   KILL_GRACE_MS,
   LINGER_KILL_MS,

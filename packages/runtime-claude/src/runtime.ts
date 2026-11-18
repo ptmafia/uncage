@@ -24,6 +24,26 @@ import { claudeTier, SHELL_TOOLS } from './tiers.js';
 /** The shared process-tree timings (`@uncage/protocol/node`). */
 export { KILL_GRACE_MS, LINGER_KILL_MS };
 
+/**
+ * Where Claude Code lives on disk, for the OS sandbox (paths under `~` are the user's home):
+ * - `installPaths` (read-only): the native installer's versions (`~/.local/share/claude`, where the
+ *   `~/.local/bin/claude` link points; live-verified with 2.1.318 under Seatbelt on macOS 26), its
+ *   link dir, the legacy local npm install (`~/.claude/local`) and a user npm prefix
+ *   (`~/.npm-global`); system-wide installs (Homebrew, `/usr/local`) are system dirs already;
+ * - `credentialPaths` (read-only, shared state only): the login file, Linux and Windows only. On
+ *   macOS the login is the `Claude Code-credentials` keychain item, which no sandbox may read
+ *   (ledger C1): the agent's keychain broker hands a sandboxed run its access token instead;
+ * - `sharedStatePaths` (read-write, shared state only, i.e. without an OS sandbox): the user's own
+ *   state dir and its settings file.
+ */
+export function claudePaths(platform: NodeJS.Platform = process.platform): Pick<RuntimeMeta, 'installPaths' | 'credentialPaths' | 'sharedStatePaths'> {
+  return {
+    installPaths: ['~/.local/share/claude', '~/.local/bin', '~/.claude/local', '~/.npm-global'],
+    credentialPaths: platform === 'darwin' ? [] : ['~/.claude/.credentials.json'],
+    sharedStatePaths: ['~/.claude', '~/.claude.json'],
+  };
+}
+
 export const CLAUDE_META: RuntimeMeta = {
   id: 'claude',
   displayName: 'Claude Code',
@@ -31,6 +51,7 @@ export const CLAUDE_META: RuntimeMeta = {
   credentialEnv: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'],
   requiredEnv: ['ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'],
   modelHosts: ['api.anthropic.com', 'claude.ai', 'console.anthropic.com', 'statsig.anthropic.com'],
+  ...claudePaths(),
 };
 
 /**

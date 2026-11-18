@@ -101,6 +101,12 @@ describe('planSandbox', () => {
     expect(p.readWrite).toContain(`${HOME}/.uncage/runtime-state/a.test/claude`);
   });
 
+  it('credential files are readable only with shared state (an isolated run logs in through its env)', () => {
+    const m = meta({ credentialPaths: ['~/.claude/.credentials.json'] });
+    expect(planSandbox(args({ meta: m })).readOnly).not.toContain(`${HOME}/.claude/.credentials.json`);
+    expect(planSandbox(args({ meta: m, isolation: 'shared', stateDir: null })).readOnly).toContain(`${HOME}/.claude/.credentials.json`);
+  });
+
   it('read permission makes the workspace read-only', () => {
     const p = planSandbox(args({ permission: 'read' }));
     expect(p.readWrite).not.toContain(`${HOME}/Uncage/a.test`);
@@ -128,7 +134,7 @@ describe('planSandbox', () => {
     expect(p.denyUnder).toContain('/private/var/h/.ssh');
   });
 
-  it('platform system dirs, installs and credentials are read-only; loopback ports are kept', () => {
+  it('platform system dirs and installs are read-only; loopback ports are kept', () => {
     const p = planSandbox(
       args({
         meta: meta({ credentialPaths: ['~/.claude/.credentials.json'], installPaths: ['~/.local/share/claude', '~/.nope'] }),
@@ -136,9 +142,7 @@ describe('planSandbox', () => {
         loopbackPorts: [41000],
       }),
     );
-    expect(p.readOnly).toEqual(
-      expect.arrayContaining(['/usr', '/bin', '/System', '/private/etc', '/opt/node', '/Library/Developer/CommandLineTools', `${HOME}/.claude/.credentials.json`]),
-    );
+    expect(p.readOnly).toEqual(expect.arrayContaining(['/usr', '/bin', '/System', '/private/etc', '/opt/node', '/Library/Developer/CommandLineTools']));
     expect(p.readOnly).not.toContain('/Applications/Xcode.app');
     expect(p.readOnly).not.toContain(`${HOME}/.nope`);
     expect(p.allowLoopbackPorts).toEqual([41000]);

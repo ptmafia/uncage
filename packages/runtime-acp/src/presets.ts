@@ -8,8 +8,8 @@ export interface AcpPreset {
   installUrl: string;
   /** Run end to end against the real agent; otherwise protocol-compatible but unverified. */
   verifiedLive: boolean;
-  /** The preset's `RuntimeMeta` facts (state env, credential env, required env, model hosts). */
-  meta: Pick<RuntimeMeta, 'stateEnv' | 'credentialEnv' | 'requiredEnv' | 'modelHosts'>;
+  /** The preset's `RuntimeMeta` facts (state env, credential env, required env, model hosts, sandbox paths). */
+  meta: Pick<RuntimeMeta, 'stateEnv' | 'credentialEnv' | 'requiredEnv' | 'modelHosts' | 'installPaths' | 'credentialPaths' | 'sharedStatePaths'>;
   /**
    * `_meta` sent with `session/new` / `load` / `resume` to pin the agent's own permission rules, so
    * that its session mode alone decides what it does without asking (then tiers can be exact).
@@ -68,6 +68,12 @@ export const ACP_PRESETS: readonly AcpPreset[] = [
       credentialEnv: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'],
       requiredEnv: ['ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'],
       modelHosts: ['api.anthropic.com', 'claude.ai', 'console.anthropic.com', 'statsig.anthropic.com'],
+      // Claude Code's own paths (see @uncage/runtime-claude `claudePaths`); claude-agent-acp itself is
+      // an npm global under the agent's Node prefix or a PATH dir. On macOS the login is a keychain
+      // item (no credential file): sandboxed runs get the agent broker's token (ledger C1).
+      installPaths: ['~/.local/share/claude', '~/.local/bin', '~/.claude/local', '~/.npm-global'],
+      credentialPaths: process.platform === 'darwin' ? [] : ['~/.claude/.credentials.json'],
+      sharedStatePaths: ['~/.claude', '~/.claude.json'],
     },
     sessionMeta: CLAUDE_ACP_SESSION_META,
   },
@@ -83,6 +89,9 @@ export const ACP_PRESETS: readonly AcpPreset[] = [
       credentialEnv: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
       requiredEnv: [],
       modelHosts: ['generativelanguage.googleapis.com', 'oauth2.googleapis.com'],
+      // Gemini CLI keeps its login and settings in `~/.gemini` and cannot relocate it (no state env):
+      // usable only without an OS sandbox (weak), where `~/.gemini` is its shared state.
+      sharedStatePaths: ['~/.gemini'],
     },
   },
   {

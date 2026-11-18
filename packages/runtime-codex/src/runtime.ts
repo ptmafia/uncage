@@ -47,6 +47,13 @@ import { codexTier } from './tiers.js';
 /** The shared process-tree timings (`@uncage/protocol/node`). */
 export { KILL_GRACE_MS, LINGER_KILL_MS };
 
+/**
+ * Codex's facts. For the OS sandbox (`~` = the user's home): its login file `~/.codex/auth.json`
+ * (read-only, shared state only: an isolated run logs in with `CODEX_API_KEY`/`OPENAI_API_KEY`,
+ * ledger C1) and its default state dir `~/.codex` (read-write, shared state only, i.e. without an
+ * OS sandbox). No `installPaths`: Codex installs through npm (the agent's Node prefix, or a PATH dir)
+ * or Homebrew (a system dir). Not yet run under an OS sandbox (Task 12 live).
+ */
 export const CODEX_META: RuntimeMeta = {
   id: 'codex',
   displayName: 'Codex',
@@ -54,6 +61,8 @@ export const CODEX_META: RuntimeMeta = {
   credentialEnv: ['CODEX_API_KEY', 'OPENAI_API_KEY'],
   requiredEnv: ['OPENAI_BASE_URL'],
   modelHosts: ['api.openai.com', 'chatgpt.com', 'auth.openai.com'],
+  credentialPaths: ['~/.codex/auth.json'],
+  sharedStatePaths: ['~/.codex'],
 };
 
 /** The env var that carries the site MCP server's bearer token (named in the MCP config, never in argv). */
