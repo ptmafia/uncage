@@ -136,7 +136,9 @@ const uniq = (xs: string[]): string[] => [...new Set(xs)];
  *   `~/Documents`, `~/Desktop`, `~/Downloads`, cloud credential dirs, `~/.gnupg`, and on macOS
  *   `~/Library/Keychains` (ledger C1) and Homebrew's `var` trees (`SYSTEM_DENY_UNDER`).
  * Every path is resolved to its real path (a missing one is kept as given). Throws when the
- * workspace is, or contains, the home or a denied tree (a malformed site key such as `..`).
+ * workspace is, or contains, the home or a denied tree (a malformed site key such as `..`). No
+ * read-only entry is the home, a parent of it or of a denied tree of it (a system dir containing
+ * the home is dropped too): Landlock cannot deny inside an allowed tree, so `planSandbox` asserts it.
  */
 export function planSandbox(a: PlanArgs): SandboxPlan {
   const fs = a.fs ?? nodePlanFs;
@@ -144,15 +146,18 @@ export function planSandbox(a: PlanArgs): SandboxPlan {
   const home = real(a.home);
   const expand = (p: string): string => (p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p);
 
-  const denyUnder = uniq(
-    [
-      ...[...DENY_UNDER_HOME, ...(a.platform === 'darwin' ? ['Library/Keychains'] : [])].map((d) => join(home, d)),
-      ...(SYSTEM_DENY_UNDER[a.platform] ?? []),
-    ].flatMap((literal) => {
+  const withTargets = (literals: string[]): string[] =>
+    literals.flatMap((literal) => {
       const target = fs.realpath(literal);
       return target !== null && target !== literal ? [literal, target] : [literal];
-    }),
-  );
+    });
+  const homeDenied = withTargets([...DENY_UNDER_HOME, ...(a.platform === 'darwin' ? ['Library/Keychains'] : [])].map((d) => join(home, d)));
+  const denyUnder = uniq([...homeDenied, ...withTargets([...(SYSTEM_DENY_UNDER[a.platform] ?? [])])]);
+  /**
+   * True when a read-only `p` would contain the home or a denied tree of the home. (Homebrew's `var`
+   * inside a read-only toolchain is denied by Seatbelt's deny-under; Linux has no such entry.)
+   */
+  const exposes = (p: string): boolean => within(p, home) || homeDenied.some((d) => within(p, d));
 
   const workspace = real(a.workspace);
   if (within(workspace, home) || denyUnder.some((d) => within(workspace, d))) {
@@ -170,12 +175,12 @@ export function planSandbox(a: PlanArgs): SandboxPlan {
     if (!raw || !isAbsolute(expand(raw))) return null;
     const p = fs.realpath(expand(raw));
     if (p === null) return null;
-    if (within(p, home)) return null;
-    if (denyUnder.some((d) => within(d, p) || within(p, d))) return null;
+    if (exposes(p) || denyUnder.some((d) => within(d, p) || within(p, d))) return null;
     return p;
   };
 
-  const system = (SYSTEM_READ_ONLY[a.platform] ?? []).filter((d) => fs.exists(d)).map(real);
+  // A system dir that contains the home (a home under /opt) is dropped like any other (Landlock).
+  const system = (SYSTEM_READ_ONLY[a.platform] ?? []).filter((d) => fs.exists(d)).map(real).filter((d) => !exposes(d));
   // Login files only where the runtime reads them: with its default (shared) state. An isolated run
   // logs in through its env, so a site's AI never reads the user's login (and its refresh token).
   const credentials = a.isolation === 'shared' ? (a.meta.credentialPaths ?? []) : [];
@@ -183,6 +188,10 @@ export function planSandbox(a: PlanArgs): SandboxPlan {
     .map(safeRead)
     .filter((p): p is string => p !== null);
   const readOnly = uniq([...system, ...declared, ...(a.permission === 'read' ? [workspace] : [])]);
+  // Landlock (and bubblewrap's binds) cannot deny inside an allowed tree: no read-only entry may be
+  // the home, a parent of it, or a parent of a denied tree of the home.
+  const parent = readOnly.find(exposes);
+  if (parent !== undefined) throw new Error(`the read-only path ${JSON.stringify(parent)} contains the home or a denied tree`);
 
   return {
     home,

@@ -39,6 +39,7 @@ type Copy = {
   newItem(line: string): string;
   identity(w: IdentityWarning, i: SiteIdentity): string;
   weak: string;
+  landlock: string;
   shared(runtime: string): string;
 };
 
@@ -69,6 +70,7 @@ const EN: Copy = {
       lookalike: `Warning: ${i.registrableDomain} looks like ${i.lookalikeOf ?? 'a site'}, which you already connected. It may be an imitation.`,
     })[w],
   weak: "Isolation on this computer is weaker: the site's AI can read files outside its folder.",
+  landlock: "Network isolation on this computer is by port only: the site's AI can reach any server on the port of its web proxy.",
   shared: (rt) => `${rt} keeps one conversation history shared with your other sites on this computer.`,
 };
 
@@ -140,6 +142,7 @@ export function grantText(i: GrantTextInput, locale: ConfirmLocale): GrantText {
 
   const warnings = i.identity.warnings.map((w) => c.identity(w, i.identity));
   if (i.sandbox === 'weak') warnings.push(c.weak);
+  if (i.sandbox === 'landlock') warnings.push(c.landlock);
   for (const r of runtimes) if (r.available && r.isolation === 'shared') warnings.push(c.shared(r.meta.displayName));
 
   // Belt and braces: whatever else reached a line (URL, runtime names, reasons) is made safe too.

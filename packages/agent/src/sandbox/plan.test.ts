@@ -167,4 +167,28 @@ describe('planSandbox', () => {
     expect(linux.readOnly).not.toContain('/lib32');
     expect(linux.denyUnder).not.toContain(`${HOME}/Library/Keychains`);
   });
+
+  it('plan has no readOnly parent of home', () => {
+    // Landlock cannot deny inside an allowed tree, so no read-only entry may contain the home or a
+    // denied tree: a home under a system dir (/opt) drops that system dir.
+    const h = '/opt/users/u';
+    const p = planSandbox(
+      args({
+        home: h,
+        workspace: `${h}/Uncage/a.test`,
+        scratchDir: `${h}/.uncage/sites/a.test/runs/r1`,
+        stateDir: `${h}/.uncage/runtime-state/a.test/claude`,
+        platform: 'linux',
+        executableDirs: ['/opt/users', '/usr/local'],
+        pathDirs: ['/', '/opt'],
+        fs: fakeFs({ missing: ['/lib32', '/libx32'] }),
+      }),
+    );
+    expect(p.readOnly).toEqual(expect.arrayContaining(['/usr', '/etc', '/usr/local']));
+    for (const r of p.readOnly) {
+      expect(inside(r, h)).toBe(false);
+      for (const d of p.denyUnder) expect(inside(r, d)).toBe(false);
+    }
+    expect(p.readOnly).not.toContain('/opt');
+  });
 });

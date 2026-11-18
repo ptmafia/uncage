@@ -62,11 +62,18 @@ describe('grantText', () => {
     ]);
   });
 
+  it('landlock adds the port-only network warning (ledger X37)', () => {
+    expect(grantText(input({ sandbox: 'landlock' }), 'en').warnings).toEqual([
+      "Network isolation on this computer is by port only: the site's AI can reach any server on the port of its web proxy.",
+    ]);
+    expect(grantText(input({ sandbox: 'bwrap' }), 'en').warnings).toEqual([]);
+  });
+
   it('weak sandbox adds the weaker-isolation warning', () => {
     expect(grantText(input({ sandbox: 'weak' }), 'en').warnings).toEqual([
       "Isolation on this computer is weaker: the site's AI can read files outside its folder.",
     ]);
-    for (const sandbox of ['seatbelt', 'bwrap', 'landlock'] as const) {
+    for (const sandbox of ['seatbelt', 'bwrap'] as const) {
       expect(grantText(input({ sandbox }), 'en').warnings).toEqual([]);
     }
   });
