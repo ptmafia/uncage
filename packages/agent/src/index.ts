@@ -2,3 +2,10 @@ export { silentLogger, type AgentLogger } from './logger.js';
 export { agentDir, siteDir, siteKey } from './paths.js';
 export { SiteState, type SessionRef } from './state.js';
 export { AuditLog, readAudit, type AuditEntry } from './audit.js';
+export {
+  Outbox,
+  DROPPABLE_EVENT_TYPES,
+  TERMINAL_RUN_EVENTS,
+  type OutgoingReport,
+  type DistributiveOmit,
+} from './outbox.js';
