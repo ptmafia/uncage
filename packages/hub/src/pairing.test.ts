@@ -346,6 +346,20 @@ describe('manifest delivery and grant state', () => {
     expect((await send('POST', '/agent/grant', { token: out.token, body: { state: 'bogus' } })).status).toBe(400);
   });
 
+  it('a grant the hub cannot read is ignored, never a rejected hello (I5, ledger "Ruling (final B5)")', async () => {
+    await reset({ capabilities: manifest });
+    const out = await paired();
+    const hash = await manifestHash(manifest);
+    expect((await send('POST', '/agent/grant', { token: out.token, body: { state: 'accepted', version: 3, hash } })).status).toBe(204);
+    for (const grant of [{ state: 'declined', version: 3, hash }, { state: 'accepted', version: 3, hash: `sha256:${'a'.repeat(200)}` }, { state: 'accepted', version: 'three', hash }]) {
+      const r = await hello(out.token, grant);
+      expect(r.status, JSON.stringify(grant)).toBe(200);
+    }
+    expect((await send('POST', '/agent/grant', { token: out.token, body: { state: 'declined', version: 3, hash } })).status).toBe(204);
+    expect((await machines())[0]!.grant).toEqual({ state: 'accepted', version: 3, hash });
+    expect(await commandsOf(out.machineId)).toEqual([]);
+  });
+
   it('a reported grant hash that differs from the manifest enqueues grantUpdate once per hash', async () => {
     await reset({ capabilities: manifest });
     const out = await paired();

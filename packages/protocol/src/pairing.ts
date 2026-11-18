@@ -5,13 +5,19 @@ export const TICKET_WARNING = 'Do not send this command to anyone, including sup
 export const TICKET_TTL_MS = 600_000;
 export const PAIR_CODE_TTL_MS = 120_000;
 
-/** What the agent has accepted for a site: `none`, a grant awaiting confirmation, or an accepted manifest. */
+const GRANT_STATES: readonly string[] = ['none', 'pending', 'accepted'];
+
+/**
+ * What the agent has accepted for a site: `none`, a grant awaiting confirmation, or an accepted
+ * manifest. A state this side does not know (from a newer peer) parses as `unknown` (I5: record and
+ * ignore, never reject the message); `unknown` is never sent.
+ */
 export const GrantStatusSchema = z.looseObject({
-  state: z.enum(['none', 'pending', 'accepted']),
+  state: z.string().transform((s): GrantStatus['state'] => (GRANT_STATES.includes(s) ? (s as GrantStatus['state']) : 'unknown')),
   version: z.number().int().nullable(),
   hash: z.string().nullable(),
 });
-export type GrantStatus = { state: 'none' | 'pending' | 'accepted'; version: number | null; hash: string | null };
+export type GrantStatus = { state: 'none' | 'pending' | 'accepted' | 'unknown'; version: number | null; hash: string | null };
 
 /** `GET /.well-known/uncage`. */
 export const SiteDiscoverySchema = z.looseObject({ hub: z.string(), pairPage: z.string() });

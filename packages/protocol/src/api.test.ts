@@ -28,16 +28,26 @@ describe('phase 4 additions', () => {
     const base = { protocol: { min: [1, 0], max: [1, 3] }, agentVersion: '1', name: 'n', os: 'o', runtimes: [] };
     expect(AgentHelloRequestSchema.parse(base).grant).toBeUndefined();
     expect(AgentHelloRequestSchema.parse({ ...base, grant }).grant).toEqual(grant);
-    expect(AgentHelloRequestSchema.safeParse({ ...base, grant: { state: 'bogus', version: null, hash: null } }).success).toBe(false);
+    // I5 (ledger "Ruling (final B5)"): a grant state from a newer agent is `unknown`, a grant that
+    // cannot be read is dropped; neither rejects the hello.
+    expect(AgentHelloRequestSchema.parse({ ...base, grant: { state: 'declined', version: null, hash: null } }).grant).toEqual({ state: 'unknown', version: null, hash: null });
+    const garbled = AgentHelloRequestSchema.safeParse({ ...base, grant: { state: 'accepted', version: 'two', hash: null } });
+    expect(garbled.success).toBe(true);
+    expect(garbled.data?.grant).toBeUndefined();
     const res = { protocol: [1, 0], reportCursor: 0, commandCursorHint: 0 };
     expect(AgentHelloResponseSchema.parse(res).manifest).toBeUndefined();
     expect(AgentHelloResponseSchema.parse({ ...res, manifest: { version: 1, hash: 'sha256:ab' } }).manifest).toEqual({ version: 1, hash: 'sha256:ab' });
+    // A manifest summary the agent cannot read is dropped, not the hello answer.
+    expect(AgentHelloResponseSchema.parse({ ...res, manifest: { version: 1.5, hash: 7 } }).manifest).toBeUndefined();
   });
   it('MachineView round-trips with and without the new fields', () => {
     const m = { id: 'm', name: 'n', os: 'o', lastSeenAt: AT, online: true };
     const full = { ...m, createdAt: AT, ip: null, connectedVia: 'ticket', grant };
     expect(MachinesListResponseSchema.parse({ machines: [m, full] }).machines[1]).toEqual(full);
-    expect(MachinesListResponseSchema.safeParse({ machines: [{ ...m, connectedVia: 'carrier' }] }).success).toBe(false);
+    // I5: a value from a newer hub is kept (connectedVia) or `unknown` (grant state), never a failed list.
+    const newer = MachinesListResponseSchema.parse({ machines: [{ ...m, connectedVia: 'passkey', grant: { state: 'revoked', version: 1, hash: 'h' } }, { ...m, grant: { state: 1 } }] });
+    expect(newer.machines[0]).toMatchObject({ connectedVia: 'passkey', grant: { state: 'unknown', version: 1, hash: 'h' } });
+    expect(newer.machines[1]!.grant).toBeUndefined();
   });
 });
 

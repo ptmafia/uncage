@@ -56,7 +56,9 @@ describe('pairing wire types', () => {
     ).toBe(true);
     expect(TicketIssueResponseSchema.safeParse({ ticket: 't', expiresAt: 'x', command: 'c', warning: TICKET_WARNING }).success).toBe(true);
   });
-  it('rejects an unknown grant state', () => {
-    expect(GrantStatusSchema.safeParse({ state: 'revoked', version: null, hash: null }).success).toBe(false);
+  it('maps a grant state it does not know to unknown (I5)', () => {
+    expect(GrantStatusSchema.parse({ state: 'revoked', version: null, hash: null }).state).toBe('unknown');
+    expect(GrantStatusSchema.parse({ state: 'pending', version: 1, hash: 'h' }).state).toBe('pending');
+    expect(GrantStatusSchema.safeParse({ version: null, hash: null }).success).toBe(false);
   });
 });

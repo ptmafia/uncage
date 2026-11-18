@@ -99,11 +99,26 @@ async function markStale(t: HubTx, commands: Command[]): Promise<Command[]> {
   return out;
 }
 
+/** A grant state the hub records (never `unknown`). */
+type RecordedGrant = GrantStatus & { state: Exclude<GrantStatus['state'], 'unknown'> };
+
 /** A reported grant; the hash is the agent's, bounded so it cannot bloat the machine row. */
 const ReportedGrantSchema = GrantStatusSchema.extend({ hash: z.string().max(128).nullable() });
 
+/**
+ * A grant an agent reported, or null when the hub cannot record it (a state it does not know, an
+ * over-long hash): I5, logged and ignored, never a rejected hello or report (ledger "Ruling (final
+ * B5)"). The hub only displays it (I4).
+ */
+function reportedGrant(raw: unknown, logger: HubLogger, machineId: string): RecordedGrant | null {
+  const r = ReportedGrantSchema.safeParse(raw);
+  if (r.success && r.data.state !== 'unknown') return { ...r.data, state: r.data.state };
+  logger.warn('ignoring a reported grant this hub cannot record', { machineId });
+  return null;
+}
+
 /** Records `grant` on the machine row and enqueues `grantUpdate` when it is not the served manifest. */
-async function recordGrant(t: HubTx, machineId: string, grant: GrantStatus, served: ServedManifest, at: string): Promise<Hint[]> {
+async function recordGrant(t: HubTx, machineId: string, grant: RecordedGrant, served: ServedManifest, at: string): Promise<Hint[]> {
   await t.updateMachine(machineId, { grantState: grant.state, grantVersion: grant.version, grantHash: grant.hash });
   if (grant.hash === served.hash) return [];
   const cmd = await t.appendCommand(machineId, {
@@ -146,7 +161,7 @@ export function createAgentCore(deps: AgentApiDeps): AgentCore {
           details: { hub: PROTOCOL, agent },
         });
       }
-      const grant = hello.grant === undefined ? undefined : parse(ReportedGrantSchema, hello.grant);
+      const grant = hello.grant === undefined ? null : reportedGrant(hello.grant, logger, machine.id);
       const served = await deps.served();
       const { hints, ...out } = await store.tx(async (t) => {
         await t.updateMachine(machine.id, {
@@ -172,7 +187,10 @@ export function createAgentCore(deps: AgentApiDeps): AgentCore {
     },
 
     async grant(machine, body) {
-      const grant = parse(ReportedGrantSchema, body);
+      // A body that is no grant report at all is refused; one the hub cannot record is ignored (I5).
+      parse(GrantStatusSchema, body);
+      const grant = reportedGrant(body, logger, machine.id);
+      if (!grant) return;
       const served = await deps.served();
       const hints = await store.tx((t) => recordGrant(t, machine.id, grant, served, nowIso()));
       await publishHints(bus, hints, logger);

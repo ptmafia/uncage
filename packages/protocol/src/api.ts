@@ -27,8 +27,11 @@ export const AgentHelloRequestSchema = z.looseObject({
   name: z.string(),
   os: z.string(),
   runtimes: z.array(z.unknown()),
-  /** What the agent holds for this site; absent from agents that predate phase 4. */
-  grant: GrantStatusSchema.optional(),
+  /**
+   * What the agent holds for this site; absent from agents that predate phase 4. One that cannot be
+   * read is dropped (I5): the hub only displays it, and never rejects the hello for it.
+   */
+  grant: GrantStatusSchema.optional().catch(undefined),
 });
 export type AgentHelloRequest = {
   protocol: ProtocolRange;
@@ -45,7 +48,7 @@ export const AgentHelloResponseSchema = z.looseObject({
   reportCursor: Seq,
   commandCursorHint: Seq,
   /** The manifest the hub currently serves; absent from a hub that predates phase 4. */
-  manifest: z.looseObject({ version: z.number().int(), hash: z.string() }).optional(),
+  manifest: z.looseObject({ version: z.number().int(), hash: z.string() }).optional().catch(undefined),
 });
 export type AgentHelloResponse = {
   protocol: ProtocolVersion;
@@ -162,8 +165,10 @@ export const MachineViewSchema = z.looseObject({
   // Optional on the wire: a hub that predates phase 4 omits them.
   createdAt: z.string().optional(),
   ip: z.string().nullable().optional(),
-  connectedVia: z.enum(['loopback', 'ticket']).nullable().optional(),
-  grant: GrantStatusSchema.optional(),
+  // I5: a value from a newer hub is kept (`connectedVia`) or dropped (a `grant` that cannot be read),
+  // never a failed list.
+  connectedVia: z.string().nullable().optional(),
+  grant: GrantStatusSchema.optional().catch(undefined),
 });
 export type MachineView = {
   id: string;
@@ -173,7 +178,8 @@ export type MachineView = {
   online: boolean;
   createdAt?: string;
   ip?: string | null;
-  connectedVia?: 'loopback' | 'ticket' | null;
+  /** `loopback` or `ticket`; a newer hub may send another value. */
+  connectedVia?: 'loopback' | 'ticket' | (string & {}) | null;
   grant?: GrantStatus;
 };
 
