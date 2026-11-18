@@ -37,6 +37,27 @@ export { createGrantGuard, type GrantGuardOptions, type SiteGrantGuard } from '.
 export { DEFAULT_PORT, effectiveAllow, hostAllowed, splitAuthority } from './trust/hosts.js';
 export { pathInWorkspace } from './trust/paths-check.js';
 export type { SandboxKind } from './trust/types.js';
+export {
+  DEFAULT_HUB_PATH,
+  editDistance,
+  registrableDomain,
+  siteIdentity,
+  skeleton,
+  type IdentityWarning,
+  type SiteIdentity,
+} from './trust/identity.js';
+export { grantText, type ConfirmLocale, type GrantText, type GrantTextInput, type GrantTextRuntime } from './trust/confirm-text.js';
+export {
+  DIALOG_TIMEOUT_S,
+  defaultExec,
+  dialogBody,
+  powershellScript,
+  showGrantDialog,
+  type DialogAnswer,
+  type DialogDeps,
+  type ExecFn,
+} from './trust/confirm-dialog.js';
+export { confirmGrant, pickConfirmMode, type ConfirmDeps, type ConfirmMode, type ConfirmOutcome } from './trust/confirm.js';
 export { importRuntime, type RuntimeSource } from './runtime/load.js';
 export { RuntimeRegistry } from './runtime/registry.js';
 export {
