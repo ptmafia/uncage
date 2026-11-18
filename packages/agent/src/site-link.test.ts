@@ -7,7 +7,7 @@ import type { HubEvent } from '@uncage/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createAgent } from './agent.js';
 import { readAudit } from './audit.js';
-import { unrestrictedGrantGuard } from './grants.js';
+import { unrestrictedGrantGuard, type GrantGuard } from './grants.js';
 import { siteDir, siteKey } from './paths.js';
 import { RuntimeRegistry } from './runtime/registry.js';
 import type { HostedRuntime, HostRunContext, HostRunInput, HostRuntimeEvent } from './runtime/types.js';
@@ -26,6 +26,8 @@ type TestHub = {
   calls: string[];
   /** Makes report POSTs fail like a network error. */
   failPosts: boolean;
+  /** Answers report POSTs with this HTTP status instead of passing them to the hub. */
+  postStatus?: number;
   /** Rewrites the hello body before the hub sees it. */
   helloBody?: (b: Record<string, unknown>) => Record<string, unknown>;
   api(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Record<string, unknown>>;
@@ -71,6 +73,9 @@ async function startHub(): Promise<TestHub> {
       const path = new URL(req.url).pathname;
       th.calls.push(`${req.method} ${path}`);
       if (th.failPosts && path.endsWith('/agent/reports')) throw new TypeError('fetch failed');
+      if (th.postStatus && path.endsWith('/agent/reports')) {
+        return Response.json({ code: 'internal', message: 'boom' }, { status: th.postStatus });
+      }
       if (th.helloBody && path.endsWith('/agent/hello')) {
         const body = th.helloBody((await req.json()) as Record<string, unknown>);
         req = new Request(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(body), signal: req.signal });
@@ -134,18 +139,23 @@ async function registryOf(rt: HostedRuntime): Promise<RuntimeRegistry> {
   return registry;
 }
 
-function link(th: TestHub, home: string, registry: RuntimeRegistry): SiteLink {
+function link(
+  th: TestHub,
+  home: string,
+  registry: RuntimeRegistry,
+  o: { guard?: GrantGuard; backoff?: { minMs: number; maxMs: number } } = {},
+): SiteLink {
   const l = new SiteLink({
     site: { hubUrl: HUB_URL, token: TOKEN, transport: 'http' },
     home,
     registry,
-    guard: unrestrictedGrantGuard(),
+    guard: o.guard ?? unrestrictedGrantGuard(),
     hello: { agentVersion: '1.0.0-test', name: 'box', os: 'linux' },
     logger: process.env.DEBUG_LINK
       ? { debug: console.log, info: console.log, warn: console.log, error: console.log }
       : { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
     fetch: th.fetch,
-    backoff: { minMs: 10, maxMs: 50 },
+    backoff: o.backoff ?? { minMs: 10, maxMs: 50 },
     flushDelayMs: 5,
   });
   closers.push(() => l.stop());
@@ -264,6 +274,56 @@ describe('SiteLink', () => {
       'run.completed',
     ]);
     expect(rt.calls).toBe(1);
+  });
+
+  it('a hub that answers hello but fails every post is backed off', async () => {
+    const th = await startHub();
+    th.postStatus = 500;
+    const l = link(th, await newHome(), await registryOf(scripted(chatty)), { backoff: { minMs: 50, maxMs: 400 } });
+    await l.start();
+    await th.api('POST', '/sessions', { machineId: 'm1', runtime: 'fake' });
+    await new Promise((r) => setTimeout(r, 2000));
+    const hellos = th.calls.filter((c) => c.endsWith('/agent/hello')).length;
+    // Without backoff growth this is ~60 (one hello per failed post every ~30 ms).
+    expect(hellos).toBeGreaterThan(1);
+    expect(hellos).toBeLessThanOrEqual(20);
+    expect(l.status().outbox.count).toBe(1);
+  });
+
+  it('stop() lets an in-flight startRun settle, then ends it; nothing runs after stop', async () => {
+    const th = await startHub();
+    let slow = false;
+    let checking!: () => void;
+    const checked = new Promise<void>((r) => (checking = r));
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const guard: GrantGuard = {
+      async check(_site, a) {
+        if (slow && a.kind === 'command' && a.op === 'startRun') {
+          checking();
+          await gate;
+        }
+        return { allow: true, grantRef: null };
+      },
+    };
+    const rt = scripted(blocking);
+    const l = link(th, await newHome(), await registryOf(rt), { guard });
+    await l.start();
+    const sessionId = await readySession(th);
+    slow = true;
+    const runId = await startRun(th, sessionId);
+    await checked;
+    const stopping = l.stop();
+    await new Promise((r) => setTimeout(r, 50));
+    release();
+    await stopping;
+    const calls = rt.calls;
+    expect(l.status().activeRuns).toBe(0);
+    await expect.poll(runState(th, runId), poll).toBe('incomplete');
+    const incomplete = (await th.events(sessionId)).find((e) => e.type === 'run.incomplete');
+    expect(incomplete?.payload).toMatchObject({ runId, reason: 'agent_stopped' });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(rt.calls).toBe(calls);
   });
 
   it('unauthorized stops the link', async () => {

@@ -14,6 +14,16 @@ export type AuditEntry = {
   detail?: Record<string, string | number | boolean | null>;
 };
 
+/** Bytes of `v` as JSON, for audit details (0 for undefined, -1 when it cannot be serialized). */
+export function jsonBytes(v: unknown): number {
+  if (v === undefined) return 0;
+  try {
+    return Buffer.byteLength(JSON.stringify(v) ?? '');
+  } catch {
+    return -1;
+  }
+}
+
 /** Append-only JSONL audit log; at `maxBytes` the file moves to `<file>.1` (one generation kept). */
 export class AuditLog {
   private readonly maxBytes: number;

@@ -86,7 +86,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-type Session = { pull: AbortController; flush: AbortController };
+type Session = { pull: AbortController; flush: AbortController; pulling?: Promise<void> };
 
 /**
  * The agent's connection to one hub: owns the site's state, audit log, outbox and runtime host,
@@ -126,6 +126,8 @@ export class SiteLink {
   private readonly halt = new AbortController();
   private session: Session | undefined;
   private readonly wakers = new Set<() => void>();
+  /** Failed connection attempts since the last progress (a pull answered or a batch acked). */
+  private attempt = 0;
 
   constructor(o: SiteLinkOptions) {
     this.o = o;
@@ -205,6 +207,8 @@ export class SiteLink {
     }
     this.draining = true;
     this.session?.pull.abort();
+    // Let a command being processed settle first, so a startRun cannot launch after stopAll.
+    await this.session?.pulling;
     if (!this.halted) {
       await this.host.stopAll('agent_stopped');
       const deadline = Date.now() + STOP_FLUSH_MS;
@@ -218,10 +222,14 @@ export class SiteLink {
     if (this.st !== 'revoked' && this.st !== 'incompatible') this.st = 'stopped';
   }
 
-  /** Test hook (simulates a crash): ends the loops without stopping runs or flushing. */
+  /**
+   * @internal Test hook (simulates a crash): ends the loops without reporting or flushing. Active
+   * runs are aborted silently and stay in state, so the next start reports them `agent_restarted`.
+   */
   async abandon(): Promise<void> {
     await this.starting?.catch(() => {});
     this.abandoned = true;
+    this.host?.discardAll();
     await this.end();
     this.st = 'stopped';
   }
@@ -271,12 +279,10 @@ export class SiteLink {
 
   private async run(): Promise<void> {
     const { logger } = this.o;
-    let attempt = 0;
     while (!this.halted) {
       try {
         const res = await this.transport.hello({ ...this.o.hello, protocol: PROTOCOL, runtimes: this.o.registry.describe() });
         if (this.halted) break;
-        attempt = 0;
         this.transportKind = this.transport.kind;
         // Nothing is in flight here: the previous session's loops have ended.
         await this.outbox.adopt(res.reportCursor);
@@ -312,8 +318,10 @@ export class SiteLink {
           return;
         }
         this.st = 'offline';
-        const cap = Math.min(this.backoff.maxMs, this.backoff.minMs * 2 ** Math.min(attempt, 30));
-        attempt++;
+        // `attempt` resets only on progress, so a hub that answers hello but fails every pull or
+        // post is still backed off.
+        const cap = Math.min(this.backoff.maxMs, this.backoff.minMs * 2 ** Math.min(this.attempt, 30));
+        this.attempt++;
         const delay = Math.random() * cap;
         logger.warn('hub connection lost; retrying', { site: this.key, error: this.lastError, delayMs: Math.round(delay) });
         await sleep(delay, this.halt.signal);
@@ -343,7 +351,8 @@ export class SiteLink {
       s.flush.abort();
       this.notify();
     };
-    await Promise.all([this.pullLoop(s.pull.signal).catch(fail), this.flushLoop(s.flush.signal).catch(fail)]);
+    s.pulling = this.pullLoop(s.pull.signal).catch(fail);
+    await Promise.all([s.pulling, this.flushLoop(s.flush.signal).catch(fail)]);
     this.session = undefined;
     if (failure) throw failure.e;
   }
@@ -357,6 +366,7 @@ export class SiteLink {
         if (signal.aborted) return;
         throw e;
       }
+      this.attempt = 0;
       for (const cmd of commands) {
         if (signal.aborted) return;
         if (cmd.seq <= this.state.commandCursor) continue;
@@ -397,6 +407,7 @@ export class SiteLink {
         throw e;
       }
       await this.outbox.ack(cursor);
+      this.attempt = 0;
     }
   }
 

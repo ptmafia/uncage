@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ErrorBody, RunPermission, ToolDescriptor } from '@uncage/protocol';
-import type { AuditEntry, AuditLog } from '../audit.js';
+import { jsonBytes, type AuditEntry, type AuditLog } from '../audit.js';
 import type { GrantAction, GrantDecision, GrantGuard } from '../grants.js';
 import { silentLogger, type AgentLogger } from '../logger.js';
 import type { OutgoingReport } from '../outbox.js';
@@ -74,14 +74,6 @@ const unavailableRuntime = (id: string, why: string): ErrorBody => ({
   message: `runtime "${id}": ${why}`,
 });
 
-function byteLength(v: unknown): number {
-  if (v === undefined) return 0;
-  try {
-    return Buffer.byteLength(JSON.stringify(v) ?? '');
-  } catch {
-    return -1;
-  }
-}
 
 /**
  * Phase-2 internal runtime interface (unstable; its runtime seam is replaced by the protocol
@@ -108,6 +100,11 @@ export class RuntimeHost {
   private readonly runs = new Map<string, ActiveRun>();
   private readonly approvals = new Map<string, Waiter<'allow' | 'deny'> & { run: ActiveRun }>();
   private readonly toolCalls = new Map<string, Waiter<SiteToolOutcome> & { run: ActiveRun }>();
+  /**
+   * Set by `stopAll` (reason) or `discardAll` (silent): a run launched afterwards never reaches its
+   * runtime; it is reported `run.incomplete` with that reason, or (silent) not at all.
+   */
+  private halted: { reason: string; silent: boolean } | undefined;
   /** Reports are enqueued strictly in call order. */
   private emitChain: Promise<unknown> = Promise.resolve();
 
@@ -273,6 +270,7 @@ export class RuntimeHost {
 
   /** Abort every run and report `run.incomplete { runId, reason, droppedReports: 0 }` as its terminal event. */
   async stopAll(reason: string): Promise<void> {
+    if (!this.halted) this.halted = { reason, silent: false };
     await Promise.all(
       [...this.runs.values()].map((run) =>
         run.ended
@@ -282,7 +280,50 @@ export class RuntimeHost {
     );
   }
 
+  /**
+   * Crash simulation (test hook): abort every run and stop consuming it, without reporting anything
+   * or writing state. Runs launched later are dropped silently.
+   */
+  discardAll(): void {
+    this.halted = { reason: 'discarded', silent: true };
+    for (const run of this.runs.values()) {
+      if (run.ended) continue;
+      run.ended = true;
+      clearTimeout(run.graceTimer);
+      run.ac.abort();
+      this.rejectWaits(run);
+      run.abandon();
+    }
+    this.runs.clear();
+  }
+
+  /** The session and run of a pending site tool call, when this host issued it. */
+  toolCallRun(toolCallId: string): { sessionId: string; runId: string } | undefined {
+    const w = this.toolCalls.get(toolCallId);
+    return w ? { sessionId: w.run.sessionId, runId: w.run.runId } : undefined;
+  }
+
   private launch(runtime: HostedRuntime, a: StartRunArgs): void {
+    if (this.halted) {
+      if (this.halted.silent) return;
+      // Stopped between validation and launch: the run never starts; end it so the hub does not wait.
+      const reason = this.halted.reason;
+      this.logger.warn('run launched after stop; reporting it incomplete', { runId: a.runId, reason });
+      void (async () => {
+        await this.emit({
+          kind: 'event',
+          sessionId: a.sessionId,
+          runId: a.runId,
+          type: 'run.incomplete',
+          payload: { runId: a.runId, reason, droppedReports: 0 },
+          at: this.now().toISOString(),
+        });
+        await this.state.removeRun(a.runId).catch((e: unknown) => {
+          this.logger.error('could not remove run from state', { runId: a.runId, error: e instanceof Error ? e.message : String(e) });
+        });
+      })();
+      return;
+    }
     let abandon!: () => void;
     const abandoned = new Promise<void>((r) => (abandon = r));
     const run: ActiveRun = {
@@ -457,7 +498,7 @@ export class RuntimeHost {
     }
     const d = await this.check(
       { kind: 'siteTool', name, sessionId: run.sessionId, runId: run.runId },
-      { sessionId: run.sessionId, runId: run.runId, detail: { inputBytes: byteLength(input) } },
+      { sessionId: run.sessionId, runId: run.runId, detail: { inputBytes: jsonBytes(input) } },
     );
     if (!d.allow) return { ok: false, error: { code: d.code, message: d.message } };
     if (run.ended || run.cancelled) throw abortError();

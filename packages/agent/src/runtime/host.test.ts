@@ -498,6 +498,56 @@ describe('RuntimeHost', () => {
     }
   });
 
+  it('a run launched after stopAll is reported run.incomplete and never reaches the runtime', async () => {
+    const rt = scripted('fake', async function* () {});
+    const h = await setup([rt]);
+    await h.host.stopAll('agent_stopped');
+    await h.start({ runId: 'late' });
+    await h.ended('late');
+    expect(rt.inputs).toEqual([]);
+    expect(h.types('late')).toEqual(['run.incomplete']);
+    expect(h.events('late')[0]?.payload).toEqual({ runId: 'late', reason: 'agent_stopped', droppedReports: 0 });
+  });
+
+  it('discardAll aborts runs without reporting or touching state', async () => {
+    let aborted = false;
+    const rt = scripted('fake', async function* (_i, ctx) {
+      yield { type: 'message.started', payload: { messageId: 'm', role: 'assistant' } };
+      await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+      aborted = true;
+      yield { type: 'message.delta', payload: { messageId: 'm', chunkIndex: 0, text: 'late' } };
+    });
+    const h = await setup([rt]);
+    await h.start({ runId: 'a' });
+    await vi.waitFor(() => expect(h.types('a')).toEqual(['run.started', 'message.started']));
+    h.host.discardAll();
+    await vi.waitFor(() => expect(aborted).toBe(true));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.types('a')).toEqual(['run.started', 'message.started']);
+    expect(h.host.active()).toEqual([]);
+    // Left for the next process to report as agent_restarted.
+    expect(h.state.activeRuns().map((r) => r.runId)).toEqual(['a']);
+    // Later launches are silent too.
+    const r = h.host.startRun({ commandId: 'x', sessionId: 's2', runId: 'b', prompt: 'p', permission: 'write', tools: [], runtime: 'fake', settings: {} });
+    if (r.ok) r.launch();
+    await new Promise((res) => setTimeout(res, 20));
+    expect(h.types('b')).toEqual([]);
+    expect(rt.inputs).toHaveLength(1);
+  });
+
+  it('toolCallRun names the run of a pending tool call', async () => {
+    const rt = scripted('fake', async function* (_i, ctx) {
+      await ctx.callSiteTool('t', {});
+    });
+    const h = await setup([rt]);
+    await h.start({ tools: [tool('t')] });
+    await vi.waitFor(() => expect(h.reports.some((r) => r.kind === 'toolCall')).toBe(true));
+    const call = h.reports.find((r) => r.kind === 'toolCall') as Extract<OutgoingReport, { kind: 'toolCall' }>;
+    expect(h.host.toolCallRun(call.toolCallId)).toEqual({ sessionId: 's1', runId: 'r1' });
+    expect(h.host.toolCallRun('nope')).toBeUndefined();
+    await h.host.stopAll('agent_stopped');
+  });
+
   it('audit entries never contain the prompt or tool input', async () => {
     const rt = scripted('fake', async function* (_i, ctx) {
       await ctx.callSiteTool('lookup', { secret: 'tool-input-secret' });

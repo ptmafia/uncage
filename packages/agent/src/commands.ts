@@ -1,5 +1,5 @@
 import { CommandArgsSchemas, type Command, type CommandOp, type ErrorBody, type RunPermission, type ToolDescriptor } from '@uncage/protocol';
-import type { AuditLog } from './audit.js';
+import { jsonBytes, type AuditLog } from './audit.js';
 import type { GrantGuard } from './grants.js';
 import type { AgentLogger } from './logger.js';
 import type { AuditDetail, ReportSink, RuntimeHost } from './runtime/host.js';
@@ -37,14 +37,6 @@ type Args = {
 
 const isOp = (op: string): op is CommandOp => Object.hasOwn(CommandArgsSchemas, op);
 
-function byteLength(v: unknown): number {
-  if (v === undefined) return 0;
-  try {
-    return Buffer.byteLength(JSON.stringify(v) ?? '');
-  } catch {
-    return -1;
-  }
-}
 
 const errMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -169,7 +161,7 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
 
     case 'toolResult': {
       const a = parsed.data as Args['toolResult'];
-      const d = await check({}, { ok: a.ok, resultBytes: byteLength(a.result) });
+      const d = await check({ ...host.toolCallRun(a.toolCallId) }, { ok: a.ok, resultBytes: jsonBytes(a.result) });
       if (d.allow) {
         host.toolResult(a);
       } else {
