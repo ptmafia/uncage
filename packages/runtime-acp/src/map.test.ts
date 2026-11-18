@@ -1,164 +1,132 @@
 import type { SessionUpdate } from '@agentclientprotocol/sdk';
+import { MAX_EXTENSIONS_BYTES, type RuntimeEvent } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
-import { approvalInput, createAcpMapper, toolCategory } from './map.js';
+import { approvalRequest, createAcpMapper, toolKind, toolOutput } from './map.js';
 
-const mapper = () => {
+const mapper = (siteTools: string[] = []) => {
   let n = 0;
-  return createAcpMapper(() => `id_${++n}`);
+  return createAcpMapper({ newId: () => `id${++n}`, siteTools: new Set(siteTools) });
 };
-const chunk = (text: string, messageId?: string): SessionUpdate => ({
+const chunk = (text: string, messageId?: string, _meta?: Record<string, unknown>): SessionUpdate => ({
   sessionUpdate: 'agent_message_chunk',
   content: { type: 'text', text },
-  ...(messageId ? { messageId } : {}),
+  ...(messageId && { messageId }),
+  ...(_meta && { _meta }),
 });
+const all = (m: ReturnType<typeof mapper>, updates: SessionUpdate[]): RuntimeEvent[] => updates.flatMap((u) => m.update(u));
 
-describe('toolCategory', () => {
-  it.each([
-    ['execute', 'shell'],
-    ['read', 'file'],
-    ['edit', 'file'],
-    ['delete', 'file'],
-    ['move', 'file'],
-    ['search', 'file'],
-    ['fetch', 'network'],
-    ['think', 'other'],
-    ['switch_mode', 'other'],
-    ['other', 'other'],
-    [undefined, 'other'],
-    [null, 'other'],
-  ] as const)('%s → %s', (kind, category) => {
-    expect(toolCategory(kind)).toBe(category);
+describe('toolKind', () => {
+  it('maps every ACP kind', () => {
+    expect(['read', 'search', 'edit', 'delete', 'move', 'execute', 'fetch', 'think', 'switch_mode', 'other', undefined].map((k) => toolKind(k as never))).toEqual([
+      'read',
+      'read',
+      'edit',
+      'edit',
+      'edit',
+      'shell',
+      'network',
+      'other',
+      'other',
+      'other',
+      'other',
+    ]);
+    expect(toolKind('other', true)).toBe('site');
   });
 });
 
 describe('createAcpMapper', () => {
-  it('opens a message on the first chunk, appends deltas, and closes it at the end of the turn', () => {
+  it('a message starts at its first chunk and completes at the next non-message update or the end', () => {
     const m = mapper();
-    expect([...m.update(chunk('Hel')), ...m.update(chunk('lo')), ...m.finish('end_turn')]).toEqual([
-      { type: 'message.started', messageId: 'id_1' },
-      { type: 'message.delta', messageId: 'id_1', text: 'Hel' },
-      { type: 'message.delta', messageId: 'id_1', text: 'lo' },
-      { type: 'message.completed', messageId: 'id_1', text: 'Hello' },
-      { type: 'run.completed' },
+    expect(all(m, [chunk('Hel'), chunk('lo')])).toEqual([
+      { type: 'message.started', messageId: 'id1' },
+      { type: 'message.delta', messageId: 'id1', text: 'Hel' },
+      { type: 'message.delta', messageId: 'id1', text: 'lo' },
     ]);
-  });
-
-  it('a new messageId closes the open message; a reused id gets a fresh one', () => {
-    const m = mapper();
-    const events = [...m.update(chunk('a', 'm1')), ...m.update(chunk('b', 'm2')), ...m.update(chunk('c', 'm1')), ...m.flush()];
-    expect(events.filter((e) => e.type === 'message.completed')).toEqual([
-      { type: 'message.completed', messageId: 'm1', text: 'a' },
-      { type: 'message.completed', messageId: 'm2', text: 'b' },
-      { type: 'message.completed', messageId: 'id_1', text: 'c' },
+    expect(m.update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'ls', kind: 'execute', status: 'pending', rawInput: { command: 'ls' } })).toEqual([
+      { type: 'message.completed', messageId: 'id1', text: 'Hello' },
+      { type: 'tool.started', toolId: 't1', name: 'ls', kind: 'shell', title: 'ls', input: { command: 'ls' } },
     ]);
+    expect(all(m, [chunk('a', 'n1'), chunk('b', 'n2')]).filter((e) => e.type === 'message.completed')).toEqual([{ type: 'message.completed', messageId: 'n1', text: 'a' }]);
+    expect(m.finish('end_turn')).toEqual([{ type: 'message.completed', messageId: 'n2', text: 'b' }, { type: 'run.ended', outcome: 'completed' }]);
   });
 
-  it('drops thoughts, user chunks, usage, commands, notices and mode updates', () => {
+  it('tool updates: in_progress content → tool.updated, completed, failed (declined when Uncage rejected it)', () => {
     const m = mapper();
-    const dropped: SessionUpdate[] = [
-      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'hmm' } },
-      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hi' } },
-      { sessionUpdate: 'usage_update', used: 1, size: 2 },
-      { sessionUpdate: 'available_commands_update', availableCommands: [] },
-      { sessionUpdate: 'current_mode_update', currentModeId: 'x' },
-    ];
-    expect(dropped.flatMap((u) => m.update(u))).toEqual([]);
-  });
-
-  it('maps a tool call lifecycle; a duplicate tool_call id is an update', () => {
-    const m = mapper();
-    const events = [
-      ...m.update(chunk('before')),
-      ...m.update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'ls', kind: 'execute', rawInput: { command: 'ls' } }),
-      ...m.update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'ls', content: [{ type: 'content', content: { type: 'text', text: 'a.txt' } }] }),
-      ...m.update({
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 't1',
-        status: 'completed',
-        content: [{ type: 'diff', path: '/w/a.txt', oldText: 'x\n', newText: 'y\n' }, { type: 'terminal', terminalId: 'term' }],
-      }),
-    ];
-    expect(events).toEqual([
-      { type: 'message.started', messageId: 'id_1' },
-      { type: 'message.delta', messageId: 'id_1', text: 'before' },
-      { type: 'message.completed', messageId: 'id_1', text: 'before' },
-      { type: 'tool.started', toolId: 't1', name: 'execute', title: 'ls', category: 'shell', input: { command: 'ls' } },
-      { type: 'tool.updated', toolId: 't1', output: 'a.txt' },
-      { type: 'tool.completed', toolId: 't1', output: '/w/a.txt\n-x\n+y' },
+    m.update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Edit a', kind: 'edit' });
+    expect(m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'in_progress', content: [{ type: 'diff', path: '/w/a', oldText: 'x\n', newText: 'y\n' }] })).toEqual([
+      { type: 'tool.updated', toolId: 't1', output: '/w/a\n-x\n+y' },
     ]);
-  });
+    expect(m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' })).toEqual([{ type: 'tool.completed', toolId: 't1', output: '/w/a\n-x\n+y' }]);
+    // A finished tool never reports again.
+    expect(m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'failed' })).toEqual([]);
 
-  it('a failed tool is tool.failed, declined when the user rejected it; an unknown update id starts the tool', () => {
-    const m = mapper();
+    m.update({ sessionUpdate: 'tool_call', toolCallId: 't2', title: 'rm', kind: 'execute' });
     m.markDeclined('t2');
-    expect([
-      ...m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't2', title: 'Write', kind: 'edit', status: 'failed' }),
-      ...m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't2', status: 'completed' }),
-    ]).toEqual([
-      { type: 'tool.started', toolId: 't2', name: 'edit', title: 'Write', category: 'file' },
-      { type: 'tool.failed', toolId: 't2', error: 'Declined', declined: true },
+    expect(m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't2', status: 'failed' })).toEqual([{ type: 'tool.failed', toolId: 't2', error: 'Declined', declined: true }]);
+    m.update({ sessionUpdate: 'tool_call', toolCallId: 't3', title: 'x' });
+    expect(m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't3', status: 'failed' })).toEqual([{ type: 'tool.failed', toolId: 't3', error: 'Tool failed' }]);
+  });
+
+  it("a call of the run's site server is kind site, named by the tool", () => {
+    const m = mapper(['echo']);
+    expect(m.update({ sessionUpdate: 'tool_call', toolCallId: 's1', title: 'mcp__uncage_site__echo', kind: 'other' })).toEqual([
+      { type: 'tool.started', toolId: 's1', name: 'echo', kind: 'site', title: 'mcp__uncage_site__echo' },
     ]);
-    expect(m.update({ sessionUpdate: 'tool_call', toolCallId: 't3', title: 'x', name: 'mcp__x', status: 'failed', content: [{ type: 'content', content: { type: 'text', text: 'boom' } }] })).toEqual([
-      { type: 'tool.started', toolId: 't3', name: 'mcp__x', title: 'x', category: 'other' },
-      { type: 'tool.failed', toolId: 't3', error: 'boom' },
+    expect(m.update({ sessionUpdate: 'tool_call', toolCallId: 's2', title: 'mcp__other__echo', kind: 'other' })).toEqual([
+      expect.objectContaining({ name: 'mcp__other__echo', kind: 'other' }),
     ]);
   });
 
-  it('a plan is one synthetic step: started, updated, completed by the next message', () => {
+  it('a plan is one Plan step with the checklist; a later plan opens a new step', () => {
     const m = mapper();
-    const plan = (s: 'pending' | 'completed'): SessionUpdate => ({
-      sessionUpdate: 'plan',
-      entries: [
-        { content: 'read', priority: 'high', status: 'completed' },
-        { content: 'write', priority: 'low', status: s },
-      ],
-    });
-    expect([...m.update(plan('pending')), ...m.update(plan('completed')), ...m.update(chunk('ok'))].slice(0, 4)).toEqual([
-      { type: 'tool.started', toolId: 'plan_id_1', name: 'plan', title: 'Plan', category: 'other' },
-      { type: 'tool.updated', toolId: 'plan_id_1', output: '- [x] read\n- [x] write' },
-      { type: 'tool.completed', toolId: 'plan_id_1', output: '- [x] read\n- [x] write' },
-      { type: 'message.started', messageId: 'id_2' },
-    ]);
-    // A plan revised after its step closed opens a new step; no step completes twice.
-    const later = [...m.update(plan('pending')), ...m.finish('end_turn')];
-    expect(later.filter((e) => e.type !== 'message.completed')).toEqual([
-      { type: 'tool.started', toolId: 'plan_id_3', name: 'plan', title: 'Plan', category: 'other' },
-      { type: 'tool.completed', toolId: 'plan_id_3', output: '- [x] read\n- [ ] write' },
-      { type: 'run.completed' },
-    ]);
+    const plan = (status: 'pending' | 'completed'): SessionUpdate => ({ sessionUpdate: 'plan', entries: [{ content: 'read', priority: 'high', status }] });
+    expect(m.update(plan('pending'))).toEqual([{ type: 'tool.started', toolId: 'plan_id1', name: 'Plan', kind: 'other', title: 'Plan' }]);
+    expect(m.update(plan('completed'))).toEqual([{ type: 'tool.updated', toolId: 'plan_id1', output: '- [x] read' }]);
+    expect(m.update(chunk('ok'))[0]).toEqual({ type: 'tool.completed', toolId: 'plan_id1', output: '- [x] read' });
+    m.flush();
+    expect(m.update(plan('pending'))[0]).toMatchObject({ type: 'tool.started', toolId: 'plan_id3' });
   });
 
-  it.each([
-    ['max_tokens', [{ type: 'warning', code: 'acp_max_tokens', message: expect.any(String) }, { type: 'run.completed' }]],
-    ['max_turn_requests', [{ type: 'warning', code: 'acp_max_turn_requests', message: expect.any(String) }, { type: 'run.completed' }]],
-    ['refusal', [{ type: 'warning', code: 'acp_refusal', message: expect.any(String) }, { type: 'run.completed' }]],
-    ['cancelled', [{ type: 'run.interrupted', reason: 'aborted' }]],
-    ['end_turn', [{ type: 'run.completed' }]],
-  ] as const)('stop reason %s', (stop, expected) => {
-    expect(mapper().finish(stop)).toEqual(expected);
+  it('thoughts, commands and mode updates are dropped; usage goes to run.ended; _meta goes to extensions', () => {
+    const m = mapper();
+    expect(
+      all(m, [
+        { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'hmm' } },
+        { sessionUpdate: 'available_commands_update', availableCommands: [] },
+        { sessionUpdate: 'current_mode_update', currentModeId: 'plan' },
+        { sessionUpdate: 'usage_update', used: 5, size: 10, _meta: { x: 1 } },
+      ]),
+    ).toEqual([]);
+    expect(m.update(chunk('a', undefined, { vendor: { k: 1 } }))[1]).toEqual({ type: 'message.delta', messageId: 'id1', text: 'a', extensions: { vendor: { k: 1 } } });
+    const big = m.update(chunk('b', undefined, { blob: 'x'.repeat(MAX_EXTENSIONS_BYTES) }));
+    expect(big).toEqual([expect.objectContaining({ type: 'warning', code: 'extensions_dropped' }), { type: 'message.delta', messageId: 'id1', text: 'b' }]);
+    expect(m.finish('end_turn').at(-1)).toEqual({ type: 'run.ended', outcome: 'completed', extensions: { usage: { used: 5, size: 10 } } });
+  });
+
+  it('stop reasons: limits and refusal warn then complete; cancelled ends nothing', () => {
+    for (const r of ['max_tokens', 'max_turn_requests', 'refusal'] as const) {
+      expect(mapper().finish(r)).toEqual([expect.objectContaining({ type: 'warning', code: `acp_${r}` }), { type: 'run.ended', outcome: 'completed' }]);
+    }
+    expect(mapper().finish('cancelled')).toEqual([]);
   });
 });
 
-describe('approvals', () => {
-  it('builds the approval input from the tool call and what the mapper knows', () => {
-    const m = mapper();
-    m.update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'git push', kind: 'execute', rawInput: { command: 'git push' } });
-    expect(approvalInput({ toolCallId: 't1' }, m.tool('t1'), '/w')).toEqual({
-      toolId: 't1',
-      category: 'shell',
-      title: 'git push',
-      availableDecisions: ['allow_once', 'deny'],
-      target: { command: 'git push', cwd: '/w' },
+describe('approvalRequest and toolOutput', () => {
+  it('takes fields from the request, falling back to what the tool call said', () => {
+    expect(approvalRequest({ toolCallId: 't', kind: 'edit' }, { title: 'Write a', kind: 'edit', input: { file_path: '/w/a' }, site: false })).toEqual({
+      toolId: 't',
+      kind: 'edit',
+      title: 'Write a',
+      path: '/w/a',
+      extensions: { acpKind: 'edit' },
     });
-    expect(approvalInput({ toolCallId: 't2', title: 'Edit a.txt', kind: 'edit', locations: [{ path: '/w/a.txt' }] }, undefined, '/w')).toMatchObject({
-      category: 'file',
-      title: 'Edit a.txt',
-      target: { path: '/w/a.txt' },
-    });
-    expect(approvalInput({ toolCallId: 't3', kind: 'fetch', rawInput: { url: 'https://example.com/x' } }, undefined, '/w')).toMatchObject({
-      category: 'network',
-      title: 'Tool',
-      target: { host: 'example.com' },
-    });
+    expect(approvalRequest({ toolCallId: 't', title: 'git', kind: 'execute', rawInput: { command: ['git', 'status'] } }, undefined)).toMatchObject({ command: 'git status' });
+  });
+
+  it('flattens content, resources and diffs; ignores terminals', () => {
+    expect(toolOutput([{ type: 'content', content: { type: 'text', text: 'a' } }, { type: 'terminal', terminalId: 't' }, { type: 'content', content: { type: 'resource_link', uri: 'file:///x', name: 'x' } }])).toBe(
+      'a\nfile:///x',
+    );
+    expect(toolOutput([])).toBeUndefined();
   });
 });

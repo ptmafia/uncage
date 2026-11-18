@@ -1,6 +1,6 @@
 {
   "name": "@uncage/runtime-acp",
-  "version": "0.4.0",
+  "version": "1.0.0-next.0",
   "description": "Uncage runtime adapter for any Agent Client Protocol (ACP) agent over stdio",
   "type": "module",
   "engines": {
@@ -24,17 +24,19 @@
     "build": "tsup",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint .",
-    "registry:snapshot": "tsup && node scripts/snapshot-registry.mjs",
-    "smoke": "tsup && node scripts/smoke.ts"
+    "lint": "eslint ."
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.4.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@agentclientprotocol/sdk": "2.7.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@uncage/protocol": "workspace:^",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.108.0",
+    "@electric-sql/pglite": "^0.5.15",
+    "@uncage/agent": "workspace:^",
+    "@uncage/hub": "workspace:^",
     "@uncage/testkit": "workspace:*"
   },
   "license": "MIT",

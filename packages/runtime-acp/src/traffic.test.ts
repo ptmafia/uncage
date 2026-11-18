@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BRIDGE_TOKEN_ENV } from './site-mcp.js';
+import { SITE_TOKEN_ENV } from './bridge.js';
 import { redactAcpTraffic } from './traffic.js';
 
 describe('redactAcpTraffic', () => {
@@ -12,8 +12,8 @@ describe('redactAcpTraffic', () => {
         sessionId: 's1',
         cwd: '/tmp/x',
         mcpServers: [
-          { type: 'http', name: 'site', url: 'http://127.0.0.1:1/mcp', headers: [{ name: 'Authorization', value: 'Bearer abc.DEF_123-xyz' }] },
-          { name: 'site', command: '/node', args: ['bridge.js', 'http://127.0.0.1:1/mcp'], env: [{ name: BRIDGE_TOKEN_ENV, value: 'tok-secret' }] },
+          { type: 'http', name: 'uncage_site', url: 'http://127.0.0.1:1/mcp', headers: [{ name: 'Authorization', value: 'Bearer abc.DEF_123-xyz' }] },
+          { name: 'uncage_site', command: '/node', args: ['bridge.js', 'http://127.0.0.1:1/mcp'], env: [{ name: SITE_TOKEN_ENV, value: 'tok-secret' }] },
         ],
       },
     };

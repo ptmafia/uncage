@@ -5,3 +5,4 @@ packages:
   - 'packages/testkit'
   - 'packages/runtime-claude'
   - 'packages/runtime-codex'
+  - 'packages/runtime-acp'
