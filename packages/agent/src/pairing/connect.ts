@@ -112,6 +112,8 @@ export async function finishConnect(o: ConnectOptions, site: DiscoveredSite, bod
       },
       o.locale ?? 'en',
     );
+    // A manifest no one may accept (ledger "Ruling (final A4)"): refused without asking (and undone below).
+    if (text.refused !== undefined) throw new PairError('pair_rejected', text.refused);
     const outcome = await o.confirm(text, ex.manifestHash);
     const status = { version: ex.manifest.version, hash: ex.manifestHash };
     if (outcome === 'accepted') {

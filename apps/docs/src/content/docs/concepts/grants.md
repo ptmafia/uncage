@@ -51,7 +51,8 @@ When a computer pairs with a site, and whenever the site's manifest changes, the
 | "This site can read and write only its own folder ~/Uncage/`<key>`" | always (`maxPermission` `write` or `grant`) | The OS sandbox keeps the site's runs to that folder, and the guard refuses file requests outside it. On a computer with weaker isolation (below) only the guard and the working directory apply. |
 | "This site can read only its own folder ~/Uncage/`<key>`" | `maxPermission: 'read'` | As above, without writes. |
 | "Run commands in that folder" / "Cannot run commands" | `shell` | `workspace` / `none`. |
-| "Reach these websites: …" | always | The site's host followed by `network.allow`. |
+| "Reach these websites: …" | always | The site's host followed by the `network.allow` rules that name the internet. |
+| "Reach services on this computer or your local network: …" | `network.allow` names any | Rules for `localhost`, `*.localhost`, a loopback, private or link-local IP address, or a name without a public suffix (`router.lan`, `nas`). They reach programs on this computer or devices on the local network, so they are listed apart and come with a warning. |
 | "Use site tools: …", "Use site skills: …" | when there are any | `tools`, `skills`. |
 | "`<Runtime>` talks to its model service: …" | each available runtime with model hosts | Hosts the runtime needs for its model, allowed for that runtime only. |
 | "`<Runtime>` is not available here: `<reason>`" | each runtime that cannot run for this site | For example, it cannot refuse commands on a `shell: 'none'` site, or it has no per-site login (see [Sandbox](/docs/reference/sandbox/#per-site-runtime-state-and-logins)). |
@@ -61,9 +62,12 @@ When a computer pairs with a site, and whenever the site's manifest changes, the
 Warnings come first:
 
 - Site identity warnings: an international (IDN) address, a bare IP address, a link to a specific page, a site this computer never connected to, a site whose name looks like one already connected.
+- "Warning: this site's AI can reach services on this computer or your local network (…), such as databases, routers or other programs' local interfaces. Allow this only if you expect it." when `network.allow` holds such rules.
 - "Isolation on this computer is weaker: the site's AI can read files outside its folder." on computers whose sandbox is `weak` (Windows, and Linux without bubblewrap or a qualifying Landlock).
 - "Network isolation on this computer is partial: the site's AI can send UDP to any server, and reach any server on its web proxy's TCP port." on Linux with Landlock.
 - "`<Runtime>` keeps one conversation history shared with your other sites on this computer." for a runtime that runs with the user's own state (only possible under `weak`).
+
+A manifest with a wildcard over a public suffix (`*.com`, `*.co.uk`, `*.github.io`, with or without a port) cannot be accepted: it would allow every website under that suffix. Nobody is asked; the confirmation shows why and counts as a refusal (a first connect is undone and fails with `pair_rejected`), and the guard and egress proxy ignore such a rule. List the site's domains instead.
 
 Everything the site supplies (tool and skill names, hosts) is shown with control, bidi and zero-width characters replaced by `�`, and names longer than 64 characters are cut, so a site cannot rearrange or hide lines of its own confirmation.
 

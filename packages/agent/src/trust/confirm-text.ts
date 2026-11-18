@@ -1,5 +1,8 @@
+import { isIP } from 'node:net';
 import { PERMISSION_RANK, type CapabilityManifest, type RunPermission, type RuntimeMeta } from '@uncage/protocol';
 import { siteKey } from '../paths.js';
+import { isBlockedAddress, isLocalName } from '../proxy/proxy.js';
+import { isPublicSuffixWildcard, splitAuthority } from './hosts.js';
 import type { IdentityWarning, SiteIdentity } from './identity.js';
 import type { SandboxKind } from './types.js';
 
@@ -24,13 +27,26 @@ export type GrantTextInput = {
  * first, then one plain-language `lines` entry per capability. `domain` is what the terminal asks
  * the user to type (the site's host as the URL parser shows it, punycode for IDN).
  */
-export type GrantText = { title: string; lines: string[]; warnings: string[]; domain: string };
+export type GrantText = {
+  title: string;
+  lines: string[];
+  warnings: string[];
+  domain: string;
+  /**
+   * Set when the manifest cannot be accepted at all, with the reason to show (a wildcard over a
+   * public suffix, ledger "Ruling (final A4)"): nobody is asked, the confirmation declines.
+   */
+  refused?: string;
+};
 
 type Copy = {
   title(domain: string, upgrade: boolean): string;
   files(folder: string, readOnly: boolean): string;
   shell(allowed: boolean): string;
   network(hosts: string[]): string;
+  local(hosts: string[]): string;
+  localWarning(hosts: string[]): string;
+  publicSuffix(rule: string, suffix: string): string;
   tools(names: string[]): string;
   skills(names: string[]): string;
   modelHosts(runtime: string, hosts: string[]): string;
@@ -55,6 +71,10 @@ const EN: Copy = {
     readOnly ? `This site can read only its own folder ${folder}` : `This site can read and write only its own folder ${folder}`,
   shell: (allowed) => (allowed ? 'Run commands in that folder' : 'Cannot run commands'),
   network: (hosts) => `Reach these websites: ${hosts.join(', ')}`,
+  local: (hosts) => `Reach services on this computer or your local network: ${hosts.join(', ')}`,
+  localWarning: (hosts) =>
+    `Warning: this site's AI can reach services on this computer or your local network (${hosts.join(', ')}), such as databases, routers or other programs' local interfaces. Allow this only if you expect it.`,
+  publicSuffix: (rule, suffix) => `This site asks to reach every website ending in .${suffix} (${rule}). Uncage does not allow that; the site must list its domains.`,
   tools: (names) => `Use site tools: ${names.join(', ')}`,
   skills: (names) => `Use site skills: ${names.join(', ')}`,
   modelHosts: (rt, hosts) => `${rt} talks to its model service: ${hosts.join(', ')}`,
@@ -101,17 +121,31 @@ export function safeText(s: string): string {
 export function shownName(s: string): string {
   const chars = [...safeText(s)];
   const cut = chars.length > MAX_SHOWN_NAME ? `${chars.slice(0, MAX_SHOWN_NAME - 1).join('')}…` : chars.join('');
-  return /^[A-Za-z0-9._:@/*-]+$/.test(cut) ? cut : JSON.stringify(cut);
+  return /^[A-Za-z0-9._:@/*[\]-]+$/.test(cut) ? cut : JSON.stringify(cut);
 }
+/**
+ * Whether a `network.allow` rule reaches this computer or the local network (review A4): `localhost`
+ * and `*.localhost`, a loopback, private, link-local or otherwise non-public IP literal, or a name
+ * without an ICANN public suffix (`router.lan`, `nas`), which the proxy lets resolve locally.
+ */
+export function isLocalRule(rule: string): boolean {
+  const host = splitAuthority(rule)?.host;
+  if (!host) return false;
+  const bare = host.startsWith('[') ? host.slice(1, -1) : host.startsWith('*.') ? host.slice(2) : host;
+  if (isIP(bare) !== 0) return isBlockedAddress(bare);
+  return isLocalName(bare);
+}
+
 const added = (now: readonly string[], before: readonly string[] | undefined): boolean =>
   before !== undefined && now.some((x) => !before.includes(x));
 
 /**
  * The plain-language grant confirmation: what the site may do on this computer, one line per
- * capability (files, commands, websites, site tools, site skills, each runtime's model hosts listed
- * apart from the site's own, highest permission), and warnings (identity, weaker isolation, runtimes
- * whose conversation history is shared across sites). With `previous`, each line that widens it is
- * prefixed "New:".
+ * capability (files, commands, websites, services on this computer or the local network, site tools,
+ * site skills, each runtime's model hosts listed apart from the site's own, highest permission), and
+ * warnings (identity, local-network reach, weaker isolation, runtimes whose conversation history is
+ * shared across sites). With `previous`, each line that widens it is prefixed "New:". A wildcard
+ * over a public suffix sets `refused`.
  */
 export function grantText(i: GrantTextInput, locale: ConfirmLocale): GrantText {
   const c = COPY[locale];
@@ -130,7 +164,11 @@ export function grantText(i: GrantTextInput, locale: ConfirmLocale): GrantText {
   const lines: string[] = [];
   lines.push(mark(c.files(`~/Uncage/${siteKey(i.identity.origin)}`, readOnly), p !== undefined && p.maxPermission === 'read' && !readOnly));
   lines.push(mark(c.shell(m.shell === 'workspace'), p !== undefined && p.shell !== 'workspace' && m.shell === 'workspace'));
-  lines.push(mark(c.network([hostOf(i.identity.origin), ...m.network.allow.map(shownName)]), added(m.network.allow, p?.network.allow)));
+  const remote = m.network.allow.filter((r) => !isLocalRule(r));
+  const local = m.network.allow.filter(isLocalRule);
+  const prevAllow = p?.network.allow;
+  lines.push(mark(c.network([hostOf(i.identity.origin), ...remote.map(shownName)]), added(remote, prevAllow)));
+  if (local.length > 0) lines.push(mark(c.local(local.map(shownName)), added(local, prevAllow)));
   if (m.tools.length > 0) lines.push(mark(c.tools(m.tools.map(shownName)), added(m.tools, p?.tools)));
   if (m.skills.length > 0) lines.push(mark(c.skills(m.skills.map(shownName)), added(m.skills, p?.skills)));
   for (const r of runtimes) {
@@ -142,11 +180,14 @@ export function grantText(i: GrantTextInput, locale: ConfirmLocale): GrantText {
   lines.push(mark(c.permission(m.maxPermission), p !== undefined && PERMISSION_RANK[m.maxPermission] > PERMISSION_RANK[p.maxPermission]));
 
   const warnings = i.identity.warnings.map((w) => c.identity(w, i.identity));
+  if (local.length > 0) warnings.push(c.localWarning(local.map(shownName)));
   if (i.sandbox === 'weak') warnings.push(c.weak);
   if (i.sandbox === 'landlock') warnings.push(c.landlock);
   for (const r of runtimes) if (r.available && r.isolation === 'shared') warnings.push(c.shared(r.meta.displayName));
 
   // Belt and braces: whatever else reached a line (URL, runtime names, reasons) is made safe too.
   const domain = safeText(i.identity.displayHost);
-  return { title: safeText(c.title(domain, widened)), lines: lines.map(safeText), warnings: warnings.map(safeText), domain };
+  const wide = m.network.allow.find(isPublicSuffixWildcard);
+  const refused = wide !== undefined ? safeText(c.publicSuffix(shownName(wide), splitAuthority(wide)!.host.slice(2))) : undefined;
+  return { title: safeText(c.title(domain, widened)), lines: lines.map(safeText), warnings: warnings.map(safeText), domain, ...(refused !== undefined && { refused }) };
 }

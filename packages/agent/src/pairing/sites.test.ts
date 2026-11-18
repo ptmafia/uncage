@@ -383,3 +383,34 @@ describe('connect rollback (review A5/B8)', () => {
     expect(await listSites(a.home)).toEqual([]);
   });
 });
+
+describe('a manifest with a wildcard over a public suffix (review A4)', () => {
+  const WIDE: CapabilityManifest = { ...V1, network: { allow: ['*.com'] } };
+
+  it('is refused at connect without asking: the machine is revoked and nothing is kept', async () => {
+    const confirm = vi.fn<ConnectOptions['confirm']>(async () => 'accepted');
+    const h = await startPairingHub({ capabilities: WIDE });
+    closers.push(() => h.close());
+    const a = await agentHome();
+    await expect(
+      connectTicket({ url: SITE, ticket: (await h.issueTicket()).ticket, ...a, fetch: h.fetch, confirm, name: 'box', os: 'linux', runtimes: TEST_RUNTIMES, sandbox: 'seatbelt' }),
+    ).rejects.toMatchObject({ code: 'pair_rejected', message: expect.stringContaining('every website ending in .com') });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(await h.machines()).toEqual([]);
+    expect(await a.secrets.get(tokenAccount('site.test'))).toBeNull();
+    expect(await listSites(a.home)).toEqual([]);
+  });
+
+  it('is refused as an upgrade without asking: the old grant stays', async () => {
+    const { h, a, r } = await connected(V1);
+    await h.reconfigure({ ...WIDE, version: 2 });
+    await startLink(h, a);
+    await expect.poll(async () => (await a.grants.getPending(r.siteKey))?.manifest.version, poll).toBe(2);
+    const confirm = vi.fn<ConnectOptions['confirm']>(async () => 'accepted');
+    await expect(acceptSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, confirm, runtimes: TEST_RUNTIMES, sandbox: 'weak', fetch: h.fetch })).rejects.toThrow(
+      /every website ending in \.com/,
+    );
+    expect(confirm).not.toHaveBeenCalled();
+    expect((await a.grants.get(r.siteKey))?.manifest.version).toBe(1);
+  });
+});

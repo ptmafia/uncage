@@ -1,6 +1,6 @@
 import { DEFAULT_MANIFEST } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
-import { effectiveAllow, hostAllowed, splitAuthority } from './hosts.js';
+import { effectiveAllow, hostAllowed, isPublicSuffixWildcard, splitAuthority } from './hosts.js';
 
 describe('hostAllowed', () => {
   // Review Focus 2: suffix, userinfo, trailing dot, case, IP literal and port tricks.
@@ -47,6 +47,17 @@ describe('hostAllowed', () => {
   ];
   it.each(table)('hostAllowed(%j, %j, port %j) is %j', (host, rules, port, allowed) => {
     expect(hostAllowed(host, rules, port)).toBe(allowed);
+  });
+
+  it('ignores a wildcard over a public suffix (review A4)', () => {
+    for (const [host, rule] of [['a.com', '*.com'], ['a.co.uk', '*.co.uk'], ['a.github.io', '*.github.io'], ['a.com', '*.com:443']] as const) {
+      expect(hostAllowed(host, [rule], 443), rule).toBe(false);
+    }
+    expect(isPublicSuffixWildcard('*.com')).toBe(true);
+    expect(isPublicSuffixWildcard('*.example.com')).toBe(false);
+    expect(isPublicSuffixWildcard('*.lan')).toBe(false);
+    expect(isPublicSuffixWildcard('com')).toBe(false);
+    expect(hostAllowed('a.example.com', ['*.example.com'], 443)).toBe(true);
   });
 
   it('ignores invalid rules', () => {

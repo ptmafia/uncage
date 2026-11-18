@@ -1,5 +1,6 @@
 import { isIPv6 } from 'node:net';
 import { isValidNetworkRule, type CapabilityManifest, type RuntimeMeta } from '@uncage/protocol';
+import { parse as parseDomain } from 'tldts';
 
 const IPV4 = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -53,11 +54,29 @@ function parseRule(raw: string): Rule | null {
   if (!split) return null;
   if (split.host.startsWith('*.')) {
     const suffix = normalizeHost(split.host.slice(2));
-    if (!suffix || suffix.ip) return null;
+    if (!suffix || suffix.ip || publicSuffix(suffix.host)) return null;
     return { host: suffix.host, wildcard: true, port: split.port };
   }
   const exact = normalizeHost(split.host);
   return exact ? { host: exact.host, wildcard: false, port: split.port } : null;
+}
+
+/** Whether `name` is itself a public suffix (ICANN `com`, `co.uk`, or private `github.io`). */
+function publicSuffix(name: string): boolean {
+  const p = parseDomain(name, { allowPrivateDomains: true });
+  return p.publicSuffix === name && (p.isIcann === true || p.isPrivate === true);
+}
+
+/**
+ * Whether `rule` is a wildcard over a public suffix (`*.com`, `*.co.uk`, `*.github.io`, with or
+ * without a port): every website under it, which no site may ask for (ledger "Ruling (final A4)").
+ * The confirmation refuses a manifest holding one; `hostAllowed` ignores it.
+ */
+export function isPublicSuffixWildcard(rule: string): boolean {
+  const split = splitAuthority(rule);
+  if (!split?.host.startsWith('*.')) return false;
+  const suffix = normalizeHost(split.host.slice(2));
+  return suffix !== null && !suffix.ip && publicSuffix(suffix.host);
 }
 
 /**
@@ -83,6 +102,7 @@ export function splitAuthority(authority: string): { host: string; port?: number
  * - `host` must be a bare host: lowercased, one trailing dot stripped; userinfo, a port or a path in
  *   it means no match.
  * - `name` rules match exactly; `*.suffix` rules match strict subdomains only (not `suffix` itself).
+ *   A wildcard over a public suffix (`*.com`, `isPublicSuffixWildcard`) is ignored.
  * - IP literals match only an exact IP rule, never a wildcard. Numeric forms a URL parser would turn
  *   into an IPv4 address (`127.1`, `2130706433`, `0x7f.0.0.1`) never match.
  * - With `port`: a portless rule allows 443 and 80, a `host:port` rule exactly its port. Without

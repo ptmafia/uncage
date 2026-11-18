@@ -36,6 +36,22 @@ const deps = (over: Partial<ConfirmDeps> = {}): ConfirmDeps => ({
 const confirm = (mode: 'gui' | 'tty' | 'none', d: ConfirmDeps, acceptHash?: string) =>
   confirmGrant({ text, manifestHash: HASH, mode, deps: d, ...(acceptHash !== undefined && { acceptHash }) });
 
+describe('confirmGrant: an unacceptable manifest (review A4)', () => {
+  it('is declined with its reason in every mode, without asking', async () => {
+    const refused = { ...text, refused: 'This site asks to reach every website ending in .com (*.com).' };
+    for (const mode of ['gui', 'tty', 'none'] as const) {
+      const printed: string[] = [];
+      const prompt = vi.fn(async () => 'example.com');
+      const exec = ok();
+      const out = await confirmGrant({ text: refused, manifestHash: HASH, acceptHash: HASH, mode, deps: deps({ exec, isTTY: true, prompt, out: (l) => printed.push(l) }) });
+      expect(out, mode).toBe('declined');
+      expect(prompt).not.toHaveBeenCalled();
+      expect(exec).not.toHaveBeenCalled();
+      expect(printed.join('\n')).toContain(refused.refused);
+    }
+  });
+});
+
 describe('confirmGrant: tty', () => {
   it('tty requires typing the domain', async () => {
     const answers: Array<[string, string]> = [

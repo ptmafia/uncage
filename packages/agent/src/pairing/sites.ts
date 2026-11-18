@@ -133,7 +133,9 @@ export type AcceptSiteOptions = {
  * `pending` changes nothing, nor does `declined` of an upgrade: the old grant keeps deciding and the
  * manifest keeps waiting. `declined` of a site that never had an accepted grant disconnects it
  * (`revokeSite`: revoked on the hub, forgotten here), as at connect (ledger "Ruling (final A3/B8)").
- * With nothing pending, an accepted grant answers `accepted`; no grant at all rejects.
+ * With nothing pending, an accepted grant answers `accepted`; no grant at all rejects. A manifest
+ * the confirmation refuses (`GrantText.refused`) rejects with its reason without asking, handled as
+ * a decline.
  */
 export async function acceptSite(o: AcceptSiteOptions): Promise<ConfirmOutcome> {
   const entry = await entryOf(o.home, o.siteKey);
@@ -160,6 +162,11 @@ export async function acceptSite(o: AcceptSiteOptions): Promise<ConfirmOutcome> 
     },
     o.locale ?? 'en',
   );
+  // A manifest no one may accept (ledger "Ruling (final A4)"): refused without asking, as a decline.
+  if (text.refused !== undefined) {
+    if (!current) await revokeSite({ home: o.home, siteKey: o.siteKey, secrets: o.secrets, grants: o.grants, ...(o.fetch && { fetch: o.fetch }) });
+    throw new Error(text.refused);
+  }
   let outcome: ConfirmOutcome;
   if (o.confirm) outcome = await o.confirm(text, pending.manifestHash);
   else outcome = o.acceptHash !== undefined && o.acceptHash === pending.manifestHash ? 'accepted' : 'pending';

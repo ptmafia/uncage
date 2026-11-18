@@ -65,6 +65,8 @@ export async function pickConfirmMode(d: {
  *   (any case, surrounding spaces ignored) is `accepted`, anything else or no answer in time
  *   `declined`. Without a `prompt` function, as for `none`.
  * - `none`: `accepted` only when `acceptHash` is exactly `manifestHash`, else `pending` (nobody was asked).
+ *
+ * A text with `refused` is `declined` in every mode without asking (its reason printed).
  */
 export async function confirmGrant(o: {
   text: GrantText;
@@ -99,6 +101,12 @@ export async function confirmGrant(o: {
     );
     return answer.trim().toLowerCase() === t.domain.toLowerCase() ? 'accepted' : 'declined';
   };
+
+  // A manifest no one may accept (a wildcard over a public suffix): declined without asking.
+  if (t.refused !== undefined) {
+    out(safeText(t.refused));
+    return 'declined';
+  }
 
   switch (o.mode) {
     case 'none':

@@ -122,6 +122,31 @@ describe('grantText', () => {
     expect(grantText(input({ previous: MANIFEST }), 'en').lines.some((l) => l.startsWith('New:'))).toBe(false);
   });
 
+  it('rules reaching this computer or the local network get their own line and a warning (review A4)', () => {
+    const local = ['localhost:2375', 'dev.localhost', '127.0.0.1:11434', '192.168.1.1', '[::1]:5432', 'router.lan', 'printer.local', 'nas'];
+    const t = grantText(input({ manifest: { ...MANIFEST, network: { allow: ['api.example.net', '8.8.8.8', ...local] } } }), 'en');
+    expect(t.lines).toContain('Reach these websites: shop.example.com, api.example.net, 8.8.8.8');
+    expect(t.lines).toContain(`Reach services on this computer or your local network: ${local.join(', ')}`);
+    expect(t.warnings).toEqual([
+      `Warning: this site's AI can reach services on this computer or your local network (${local.join(', ')}), such as databases, routers or other programs' local interfaces. Allow this only if you expect it.`,
+    ]);
+    expect(t.refused).toBeUndefined();
+    // An upgrade that adds one marks the local line "New:".
+    const up = grantText(input({ previous: MANIFEST, manifest: { ...MANIFEST, network: { allow: [...MANIFEST.network.allow, 'localhost:2375'] } } }), 'en');
+    expect(up.lines).toContain('New: Reach services on this computer or your local network: localhost:2375');
+    expect(up.lines).toContain('Reach these websites: shop.example.com, api.example.net, *.cdn.example.net');
+    // None: no line, no warning.
+    expect(grantText(input(), 'en').lines.some((l) => l.includes('local network'))).toBe(false);
+  });
+
+  it('a wildcard over a public suffix makes the manifest unacceptable (review A4)', () => {
+    for (const rule of ['*.com', '*.co.uk', '*.github.io', '*.com:8443']) {
+      const t = grantText(input({ manifest: { ...MANIFEST, network: { allow: ['api.example.net', rule] } } }), 'en');
+      expect(t.refused, rule).toBe(`This site asks to reach every website ending in ${rule.replace(/^\*/, '').replace(/:\d+$/, '')} (${rule}). Uncage does not allow that; the site must list its domains.`);
+    }
+    expect(grantText(input(), 'en').refused).toBeUndefined();
+  });
+
   it('identity warnings come first', () => {
     const t = grantText(input({ identity: siteIdentity('https://anthroplc.com', ['anthropic.com']), sandbox: 'weak' }), 'en');
     expect(t.warnings).toEqual([
