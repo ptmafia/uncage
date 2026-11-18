@@ -251,6 +251,21 @@ function approvalPayloadRunId(payload: unknown): string | undefined {
   return isRecord(payload) && isRecord(payload.approval) ? str(payload.approval.runId) : undefined;
 }
 
+/**
+ * The run id an event is stored under, before checking that the run belongs to the session:
+ * - run lifecycle events: the envelope's, else the payload's `runId` / `run.id`;
+ * - `approval.requested`: the envelope's, else `payload.approval.runId` (the row and the event share
+ *   it); both present and different is a malformed report (`conflict`);
+ * - anything else: the envelope's.
+ */
+function eventRunId(r: EventReport, lifecycle: boolean): { runId: string | undefined } | 'conflict' {
+  if (lifecycle) return { runId: runIdOf(r) };
+  if (r.type !== 'approval.requested') return { runId: r.runId };
+  const inPayload = approvalPayloadRunId(r.payload);
+  if (r.runId !== undefined && inPayload !== undefined && r.runId !== inPayload) return 'conflict';
+  return { runId: r.runId ?? inPayload };
+}
+
 async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void> {
   if (!EVENT_TYPE_PATTERN.test(r.type)) return skip(ctx, raw, `event type ${JSON.stringify(r.type.slice(0, 200))} does not match EVENT_TYPE_PATTERN`);
   // The hub authors these itself while changing its own state (I1); an agent may not.
@@ -258,10 +273,13 @@ async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void>
   const session = await ownSession(ctx, r.sessionId);
   if (!session) return skip(ctx, raw, `session ${r.sessionId} is not this machine's`);
   const move = RUN_TRANSITIONS[r.type];
-  // Run lifecycle events carry their run id in the envelope even when the agent put it only in the payload.
-  // Any other event keeps its run id only when that run belongs to the session (else it is stored without one).
-  // An approval's run id is resolved once: the envelope's wins, else the payload's; the row and the event share it.
-  let runId = move ? runIdOf(r) : r.type === 'approval.requested' ? (r.runId ?? approvalPayloadRunId(r.payload)) : r.runId;
+  const resolved = eventRunId(r, move !== undefined);
+  if (resolved === 'conflict') {
+    return skip(ctx, raw, `approval.requested: envelope runId ${r.runId ?? ''} differs from payload.approval.runId`);
+  }
+  let { runId } = resolved;
+  // Any event but a lifecycle or approval one keeps its run id only when that run belongs to the
+  // session (else it is stored without one); those two are skipped below when their run is not.
   if (!move && r.type !== 'approval.requested' && runId !== undefined && !(await sessionRun(ctx, session, runId))) runId = undefined;
   const envelope = {
     sessionId: session.id,

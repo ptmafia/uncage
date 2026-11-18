@@ -219,6 +219,18 @@ describe('ingestReports', () => {
     expect(await events()).toHaveLength(1);
   });
 
+  it('approval.requested whose envelope and payload run ids differ is skipped as malformed', async () => {
+    await store.tx((t) => t.insertRun({ id: 'r3', sessionId: 's1', state: 'running', createdAt: AT, tools: [] }));
+    const r = await run(0, [
+      ev(1, 'approval.requested', { approval: { id: 'a1', runId: 'r3' } }, { runId: 'r1' }), // both runs are s1's
+      ev(2, 'approval.requested', { approval: { id: 'a2', runId: 'r1' } }, { runId: 'r1' }), // same id twice: fine
+    ]);
+    expect(r.skipped).toBe(1);
+    expect(await store.tx((t) => t.getApproval('m1', 'a1'))).toBeNull();
+    expect(await store.tx((t) => t.getApproval('m1', 'a2'))).toMatchObject({ runId: 'r1' });
+    expect((await events()).map((e) => e.runId)).toEqual(['r1']);
+  });
+
   it('toolCall inserts a pending tool call when the run was offered the tool', async () => {
     await store.tx((t) => t.insertRun({ id: 'r3', sessionId: 's1', state: 'running', createdAt: AT, tools: ['echo'] }));
     const tc = { seq: 1, at: AT, kind: 'toolCall', toolCallId: 'tc1', sessionId: 's1', runId: 'r3', name: 'echo', input: { q: 1 } };
