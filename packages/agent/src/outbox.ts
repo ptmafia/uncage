@@ -50,9 +50,9 @@ const isDroppable = (r: Report): boolean => r.kind === 'event' && droppable.has(
  * line per report and `{"ack":<n>}` markers. The file is rewritten atomically after every drop, after
  * `adopt`, and when acked lines exceed half the file (or 8 MiB).
  *
- * In-memory state changes synchronously in each call (so `next()` sees it at once); writes are
- * serialized. If a write fails the promise rejects, memory keeps the change, and the next write
- * rewrites the whole file.
+ * In-memory state changes synchronously in each call; writes are serialized. If a write fails the
+ * promise rejects, memory keeps the change, and the next write rewrites the whole file. `next()` only
+ * hands out reports under a numbering that is on disk, so a restart never reuses a seq the hub saw.
  */
 export class Outbox {
   private base = 0;
@@ -63,6 +63,9 @@ export class Outbox {
   private dropped = 0;
   private nextId = 1;
   private warnedOver = false;
+  /** Live droppable entries, and how many of them are in flight. */
+  private droppables = 0;
+  private inflightDroppables = 0;
 
   private chain: Promise<void> = Promise.resolve();
   private dirty = false;
@@ -127,6 +130,7 @@ export class Outbox {
     const e: Entry = { id: this.nextId++, t: this.now(), r, json, size: Buffer.byteLength(json), live: true, onDisk: 0 };
     this.entries.push(e);
     this.bytes += e.size;
+    if (isDroppable(r)) this.droppables++;
     if (this.enforce()) await this.requestRewrite();
     else await this.run(() => this.appendEntry(e));
     return e.live ? e.r.seq : 0;
@@ -136,14 +140,34 @@ export class Outbox {
    * The oldest unacknowledged reports (from `cursor + 1`), at most `count` (≤ `MAX_REPORTS`) and
    * `bytes` (≤ `MAX_REPORTS_BODY_BYTES`, counting the JSON array plus envelope slack). At least one
    * report is returned when any is pending. Returned reports are in flight until `ack`/`adopt`.
+   *
+   * Waits for queued writes first and only returns reports whose current seq is on disk. If the
+   * latest numbering cannot be written (one retry), it logs a warning and returns `[]`.
    */
-  next(max: { count?: number; bytes?: number } = {}): Report[] {
+  async next(max: { count?: number; bytes?: number } = {}): Promise<Report[]> {
+    for (let i = 0; i < 3; i++) {
+      await this.chain;
+      if (!this.dirty) return this.take(max);
+      try {
+        await this.run(async () => {
+          if (this.dirty) await this.rewrite();
+        });
+      } catch (err) {
+        this.log.warn('outbox: cannot persist the outbox; sending nothing', { error: String(err) });
+        return [];
+      }
+    }
+    this.log.warn('outbox: numbering kept changing while persisting; sending nothing this time');
+    return [];
+  }
+
+  private take(max: { count?: number; bytes?: number }): Report[] {
     const countCap = Math.min(max.count ?? MAX_REPORTS, MAX_REPORTS);
     const byteCap = Math.min(max.bytes ?? MAX_REPORTS_BODY_BYTES, MAX_REPORTS_BODY_BYTES);
     const out: Report[] = [];
     let total = ENVELOPE_SLACK + 2;
     for (const e of this.entries) {
-      if (out.length >= countCap) break;
+      if (out.length >= countCap || e.onDisk === 0) break;
       const add = e.size + (out.length > 0 ? 1 : 0);
       if (out.length > 0 && total + add > byteCap) break;
       out.push(e.r);
@@ -153,13 +177,18 @@ export class Outbox {
       this.log.warn('outbox: report exceeds the batch byte limit', { seq: out[0]?.seq, bytes: total, limit: byteCap });
     }
     const last = out.at(-1);
-    if (last) this.inflightHigh = Math.max(this.inflightHigh, last.seq);
+    if (last && last.seq > this.inflightHigh) {
+      this.inflightHigh = last.seq;
+      let n = 0;
+      for (let i = 0; i < out.length; i++) if (isDroppable((this.entries[i] as Entry).r)) n++;
+      this.inflightDroppables = n;
+    }
     return out;
   }
 
   /** Drop reports `<= cursor` (confirmed by the hub) and clear the in-flight mark. */
   ack(cursor: number): Promise<void> {
-    this.inflightHigh = 0;
+    this.clearInflight();
     if (cursor <= this.base) return Promise.resolve();
     this.removeThrough(cursor);
     this.base = cursor;
@@ -175,15 +204,21 @@ export class Outbox {
   /**
    * After a hello (nothing in flight): ack `<= hubCursor`, clear in-flight marks and renumber the rest
    * contiguously from `hubCursor + 1`. Safe because the hub applied nothing above its cursor.
+   * Resolves once the new numbering is on disk; rejects if it cannot be written.
    */
   adopt(hubCursor: number): Promise<void> {
-    this.inflightHigh = 0;
+    this.clearInflight();
     const before = this.base;
     if (hubCursor > this.base) this.removeThrough(hubCursor);
     this.base = hubCursor;
     const renumbered = this.renumberFrom(0);
-    if (hubCursor === before && !renumbered) return Promise.resolve();
+    if (hubCursor === before && !renumbered && !this.dirty) return this.chain;
     return this.requestRewrite();
+  }
+
+  private clearInflight(): void {
+    this.inflightHigh = 0;
+    this.inflightDroppables = 0;
   }
 
   /** Resolve once every queued write has finished. */
@@ -208,9 +243,10 @@ export class Outbox {
       this.warnedOver = false;
       return false;
     }
+    const canDrop = this.droppables - this.inflightDroppables > 0;
     const target = over ? Math.floor(this.maxBytes * LOW_WATER) : Infinity;
     let changed = false;
-    for (let pass = 0; pass < 4; pass++) {
+    for (let pass = 0; canDrop && pass < 4; pass++) {
       const dropped = this.dropPass(start, target, cutoff);
       if (dropped === 0) break;
       changed = true;
@@ -245,6 +281,7 @@ export class Outbox {
           e.live = false;
           this.bytes -= e.size;
           this.dropped++;
+          this.droppables--;
           n++;
           const runId = e.r.kind === 'event' ? e.r.runId : undefined;
           if (runId) this.lossy.set(runId, (this.lossy.get(runId) ?? 0) + 1);
@@ -320,6 +357,7 @@ export class Outbox {
       e.live = false;
       this.bytes -= e.size;
       this.deadBytes += e.onDisk;
+      if (isDroppable(e.r)) this.droppables--;
     }
     this.entries = this.entries.slice(n);
   }
@@ -430,11 +468,15 @@ export class Outbox {
         if (r.kind === 'event' && terminal.has(r.type) && r.runId !== undefined) this.lossy.delete(r.runId);
         const seq = this.base + this.entries.length + 1;
         const fixed = r.seq === seq ? r : ({ ...r, seq } as Report);
-        if (fixed !== r) this.dirty = true;
+        if (fixed !== r) {
+          this.dirty = true;
+          this.log.warn('outbox: renumbered a stored report on replay', { stored: r.seq, seq });
+        }
         const json = JSON.stringify(fixed);
         const onDisk = Buffer.byteLength(line) + 1;
         this.entries.push({ id: this.nextId++, t: v.t, r: fixed, json, size: Buffer.byteLength(json), live: true, onDisk });
         this.bytes += Buffer.byteLength(json);
+        if (isDroppable(fixed)) this.droppables++;
         continue;
       }
       this.dirty = true;
