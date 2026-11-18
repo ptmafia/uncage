@@ -379,14 +379,16 @@ Offline since (final review, scripted backends only): every runtime's contract s
 
 Open (release gate §12.4 stays open for Codex): every Codex model-turn test, and the Task 7 checks carried here, have not run live. Those checks are: a site tool under `write` (approve) and `grant` (`never`), elicitation vs `requestUserInput` and `_meta` placement, and whether a workspace `.codex/config.toml` is ignored. Also open: what Codex does when a ChatGPT login's token has expired and must be refreshed (the adapter answers an `account/chatgptAuthTokens/refresh` request with "method not found"): whether a run then fails `auth_required` within 30 s. Codex stays **contract-verified (scripted app-server); live pending login**, and `settingsInjectionSafe` stays `false`. The one missing piece is a Codex login on this machine: `npx -y @openai/codex@0.170.0 login` (or `CODEX_API_KEY` in the environment). For Gemini: run `npx -y @google/gemini-cli@0.68.0` once and sign in with Google (or set `GEMINI_API_KEY`), then `UNCAGE_LIVE=1 UNCAGE_LIVE_GEMINI=1 pnpm --filter @uncage/runtime-acp live`.
 
-Repo checks at the end of phase 3 (2026-11-18, after the docs and CI task): `pnpm build && pnpm typecheck && pnpm lint && pnpm turbo run test --continue --concurrency=4 --force` passed. The testkit suite also passed against `postgres:16-alpine` in Docker (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`): 9 files, 185 tests, none skipped. CI runs the runtime packages' scripted tests on Linux (Node 22 and 24) and on Windows; the Windows job has not run yet, because the branch has not been pushed.
+Repo checks at the end of phase 3 (2026-11-18, after the final-review fix wave): `pnpm build && pnpm typecheck && pnpm lint && pnpm turbo run test --continue --concurrency=4 --force` passed. The testkit suite also passed against `postgres:16-alpine` in Docker (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`): 9 files, 186 tests, none skipped. CI runs the runtime packages' scripted tests on Linux (Node 22 and 24) and on Windows; the Windows job has not run yet, because the branch has not been pushed.
+
+Live re-run after the final-review fix wave (2026-11-18, claude 2.1.318, claude-agent-acp 0.108.0): `UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-claude live` 16 passed, 3 skipped; `UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-acp live` (acp-claude) 16 passed, 3 skipped — same results as the Task 9 runs. Codex and Gemini were not re-run (no login).
 
 | Package | Test files | Tests |
 | --- | --- | --- |
-| `@uncage/protocol` | 12 passed | 66 passed |
+| `@uncage/protocol` | 12 passed | 74 passed |
 | `@uncage/hub` | 15 passed | 186 passed |
-| `@uncage/agent` | 12 passed | 150 passed |
-| `@uncage/testkit` | 8 passed, 1 skipped | 149 passed, 36 skipped (`UNCAGE_PG_URL`) |
-| `@uncage/runtime-claude` | 7 passed | 94 passed |
-| `@uncage/runtime-codex` | 5 passed | 64 passed, 1 skipped |
-| `@uncage/runtime-acp` | 8 passed | 61 passed, 2 skipped |
+| `@uncage/agent` | 12 passed | 162 passed |
+| `@uncage/testkit` | 8 passed, 1 skipped | 150 passed, 36 skipped (`UNCAGE_PG_URL`) |
+| `@uncage/runtime-claude` | 7 passed | 95 passed |
+| `@uncage/runtime-codex` | 5 passed | 67 passed, 1 skipped |
+| `@uncage/runtime-acp` | 8 passed | 65 passed, 2 skipped |
