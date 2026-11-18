@@ -268,7 +268,7 @@ describe('SiteLink', () => {
     await expect.poll(() => rt.calls, poll).toBe(1);
     // run.started + 5 runtime events + run.completed, none delivered
     await expect.poll(() => l1.status().outbox.count, poll).toBe(7);
-    expect(l1.status().lastError).toBeTypeOf('string');
+    await expect.poll(() => l1.status().lastError, poll).toBeTypeOf('string');
     await l1.stop();
     expect(await runState(th, runId)()).toBe('queued');
 
