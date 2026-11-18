@@ -6,6 +6,8 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   { files: ['scripts/**/*.mjs', 'packages/*/scripts/**/*.mjs'], languageOptions: { globals: { process: 'readonly', console: 'readonly', URL: 'readonly' } } },
+  // The sandbox attack probe runs as plain Node inside the sandbox under test.
+  { files: ['packages/agent/src/sandbox/probe.mjs'], languageOptions: { globals: { process: 'readonly', console: 'readonly', URL: 'readonly', setTimeout: 'readonly', clearTimeout: 'readonly', setInterval: 'readonly' } } },
   // Astro configs and the docs' nav run in Node at build time (they read SITE_URL from process.env).
   { files: ['apps/*/*.mjs', 'apps/*/src/**/*.mjs'], languageOptions: { globals: { process: 'readonly' } } },
 );

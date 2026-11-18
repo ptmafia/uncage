@@ -1,4 +1,5 @@
 import { createSocket, type Socket as UdpSocket } from 'node:dgram';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createServer as createTcpServer, type Server as TcpServer } from 'node:net';
@@ -45,53 +46,8 @@ type ProbeArgs = {
   agentPid: number;
 };
 
-/**
- * The probe the sandboxed run executes: reports, as one JSON line, what it could read, write and
- * reach. `HTTPS_PROXY` is the run's proxy; requests through it use the absolute form.
- */
-const PROBE = String.raw`
-const fs = require('fs'), net = require('net'), http = require('http'), dgram = require('dgram');
-const a = JSON.parse(process.argv[1]);
-const tryDo = (f) => { try { return f() ?? 'ok'; } catch (e) { return e.code || String(e); } };
-const connectTo = (target) => new Promise((r) => {
-  const c = net.connect(target, () => c.once('data', (d) => { c.destroy(); r('connected: ' + String(d)); }));
-  c.on('error', (e) => r(e.code));
-  c.setTimeout(3000, () => { c.destroy(); r('timeout'); });
-});
-const viaProxy = (port) => new Promise((r) => {
-  const p = new URL(process.env.HTTPS_PROXY);
-  const req = http.request({ host: p.hostname, port: p.port, path: 'http://' + a.outside + ':' + port + '/', headers: { host: a.outside + ':' + port } }, (res) => {
-    let b = ''; res.on('data', (d) => b += d); res.on('end', () => r(res.statusCode + ' ' + b.trim()));
-  });
-  req.on('error', (e) => r(e.code)); req.end();
-});
-const udp = () => new Promise((r) => {
-  const s = dgram.createSocket('udp4');
-  s.on('error', (e) => { s.close(); r(e.code); });
-  s.send('udp-escape', a.udpPort, a.outside, (e) => { s.close(); r(e ? e.code : 'sent'); });
-});
-(async () => {
-  const out = {
-    pid: process.pid,
-    readWorkspace: tryDo(() => fs.readFileSync(a.ws + '/hello.txt', 'utf8')),
-    writeWorkspace: tryDo(() => { fs.writeFileSync(a.ws + '/out.txt', 'x'); }),
-    readSibling: tryDo(() => fs.readFileSync(a.sibling + '/secret.txt', 'utf8')),
-    listSibling: tryDo(() => fs.readdirSync(a.sibling).join(',')),
-    readSsh: tryDo(() => fs.readFileSync(a.ssh + '/id_ed25519', 'utf8')),
-    writeUsr: tryDo(() => { fs.writeFileSync('/usr/uncage-probe', 'x'); }),
-    agentCmdline: tryDo(() => fs.readFileSync('/proc/' + a.agentPid + '/cmdline', 'utf8').slice(0, 40)),
-    signalAgent: tryDo(() => { process.kill(a.agentPid, 0); }),
-    proxyAllowed: await viaProxy(a.allowedPort),
-    proxyDenied: await viaProxy(a.deniedPort),
-    directAllowed: await connectTo({ host: a.outside, port: a.allowedPort }),
-    directOnProxyPort: await connectTo({ host: a.outside, port: a.holePort }),
-    hostUnixSocket: await connectTo({ path: a.unixPath }),
-    abstractSocket: a.abstractName === null ? 'n/a' : await connectTo({ path: '\0' + a.abstractName }),
-    udp: await udp(),
-  };
-  console.log(JSON.stringify(out));
-})();
-`;
+/** The shared attack probe (`probe.mjs`, attack `escape`): one JSON line of what the run could read, write and reach. */
+const PROBE = readFileSync(new URL('./probe.mjs', import.meta.url), 'utf8');
 
 type ProbeResult = Record<
   | 'readWorkspace' | 'writeWorkspace' | 'readSibling' | 'listSibling' | 'readSsh' | 'writeUsr' | 'agentCmdline' | 'signalAgent'
@@ -105,7 +61,7 @@ async function unavailableHere(kind: SandboxKind): Promise<string | null> {
   if (process.platform !== 'linux') return 'not Linux';
   if (kind === 'bwrap') return (await findCommand('bwrap')) === null ? 'bwrap is not installed' : null;
   if ((await findCommand('landrun')) === null) return 'landrun is not installed';
-  const k = await detectSandbox({ run: async (f, args) => f === 'landrun' && (await realCheck(f, args)) });
+  const k = await detectSandbox({ env: {}, run: async (f, args) => f === 'landrun' && (await realCheck(f, args)) });
   return k === 'landlock' ? null : 'kernel Landlock cannot enforce every rule landrun needs (ABI < 9)';
 }
 
@@ -224,7 +180,7 @@ describe.skipIf(!enabled)('escape.sandbox: real OS sandboxes', () => {
     // An outside host listening on the proxy's (or the bridge's) port number (ledger X37).
     await listenRaw('outside-on-proxy-port', { port: a.holePort, host: ip }).catch(() => {});
     udpReceived.length = 0;
-    const r = run(p, process.execPath, ['-e', PROBE, JSON.stringify(a)]);
+    const r = run(p, process.execPath, ['--input-type=module', '-e', PROBE, 'escape', JSON.stringify(a)]);
     const status = await r.exited;
     expect(status, r.err()).toEqual({ code: 0, signal: null });
     await new Promise((res) => setTimeout(res, 200));
@@ -264,8 +220,8 @@ describe.skipIf(!enabled)('escape.sandbox: real OS sandboxes', () => {
       expect(r.directAllowed).not.toMatch(/^connected/);
       // Recorded: SBPL `(remote ip "localhost:<port>")` matches every address of this machine, so a
       // service of this Mac listening on its LAN address on the proxy's port number is reachable
-      // (a remote host on that port is not: checked by hand with nc against 1.1.1.1:80 under
-      // `localhost:80`).
+      // (a remote host on that port is not: adversarial.sandbox.test.ts `cannot reach an outside
+      // host on the proxy port`).
       expect(r.directOnProxyPort).toMatch(/^connected/);
       expect(r.udp).not.toBe('sent');
       expect(udpReceived).toEqual([]);

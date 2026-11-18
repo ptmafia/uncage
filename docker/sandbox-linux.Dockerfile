@@ -1,6 +1,7 @@
-# Linux sandbox test image (Task 10; Task 11 extends it): Node 22, bubblewrap and landrun.
-# Built and run by scripts/sandbox-linux.sh, which copies the repository in (the host checkout's
-# node_modules is never written) and runs the gated real-sandbox tests (UNCAGE_SANDBOX_TESTS=1).
+# Linux sandbox test image: Node 22, bubblewrap, landrun and python3 (Landlock ABI query, from the base image).
+# Built and run by scripts/sandbox-linux.sh [bwrap|landlock|weak|all], which copies the repository in
+# (the host checkout's node_modules is never written) and runs the gated real-sandbox tests
+# (UNCAGE_SANDBOX_TESTS=1, UNCAGE_SANDBOX_KIND=<kind>).
 # landrun's release binaries need glibc 2.38 (bookworm has 2.36): build it static from the tag.
 FROM golang:1.24-bookworm AS landrun
 ARG LANDRUN_VERSION=v0.1.17
