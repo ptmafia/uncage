@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import type { SandboxPlan } from './plan.js';
+import { planSandbox, type SandboxPlan } from './plan.js';
 import { SEATBELT_MACH_SERVICES, sbplString, seatbeltProfile, seatbeltWrap } from './seatbelt.js';
 
 const plan = (over: Partial<SandboxPlan> = {}): SandboxPlan => ({
@@ -53,6 +54,12 @@ describe('seatbeltProfile', () => {
     expect(r.findIndex((l) => l.startsWith('(allow file-read*') && l.includes('"/usr"'))).toBeLessThan(deny);
   });
 
+  it('devices: a few literals, never /dev wholesale or another terminal', () => {
+    const p = rules(seatbeltProfile(plan())).join('\n');
+    expect(p).not.toMatch(/subpath "\/dev"\)|regex #"\^\/dev\/tty"|ttys|pty/);
+    for (const dev of ['/dev/null', '/dev/zero', '/dev/tty', '/dev/random', '/dev/urandom']) expect(p).toContain(`(literal "${dev}")`);
+  });
+
   it('paths with quotes and backslashes are escaped', () => {
     expect(sbplString('/a/"b"\\c')).toBe('"/a/\\"b\\"\\\\c"');
     const p = seatbeltProfile(plan({ readOnly: ['/x/q"uote', '/x/back\\slash'] }));
@@ -85,7 +92,10 @@ describe('seatbeltProfile', () => {
       (allow file-read* (subpath "/Users/u/Uncage/a.test"))
       ; Read-write: the workspace, the run's scratch dir and the runtime's state.
       (allow file-read* file-write* (subpath "/Users/u/Uncage/a.test") (subpath "/Users/u/.uncage/sites/a.test/runs/r1") (subpath "/Users/u/.uncage/runtime-state/a.test/claude"))
-      (allow file-write* (literal "/dev/null") (regex #"^/dev/tty"))
+      ; Devices: these only. \`/dev/tty\` is the run's own controlling terminal (runs start on pipes and
+      ; have none); another terminal's tty (\`/dev/ttys*\`, \`/dev/pty*\`) is never openable.
+      (allow file-read* file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (subpath "/dev/fd"))
+      (allow file-read* (literal "/dev/random") (literal "/dev/urandom"))
       ; Network: only the egress proxy and the run's loopback servers.
       (allow network-outbound (remote ip "localhost:40000") (remote ip "localhost:41000"))
       "
@@ -115,6 +125,54 @@ describe.skipIf(!sandboxTests)('seatbelt.sandbox (real sandbox-exec)', () => {
       expect(stdout).toBe('ok\n');
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('another terminal and Homebrew service data are out of reach; /dev/null works', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'uncage-sbh-')));
+    try {
+      const ws = join(home, 'Uncage', 'a.test');
+      const scratch = join(home, '.uncage', 'sites', 'a.test', 'runs', 'r1');
+      const { mkdir } = await import('node:fs/promises');
+      await mkdir(ws, { recursive: true });
+      await mkdir(scratch, { recursive: true });
+      const p = planSandbox({
+        home,
+        siteKey: 'a.test',
+        workspace: ws,
+        scratchDir: scratch,
+        stateDir: null,
+        meta: { id: 'x', displayName: 'X', stateEnv: null, credentialEnv: [], requiredEnv: [], modelHosts: [] },
+        isolation: 'isolated',
+        permission: 'write',
+        executableDirs: [],
+        pathDirs: ['/usr/bin', '/bin'],
+        platform: 'darwin',
+        proxyPort: null,
+      });
+      const file = `${scratch}.sb`;
+      await writeFile(file, seatbeltProfile(p));
+      const sh = async (script: string) => {
+        const spec = seatbeltWrap(file)({ file: '/bin/sh', args: ['-c', script] });
+        return promisify(execFile)(spec.file, spec.args, { cwd: ws }).then(
+          (r) => ({ ok: true, out: r.stdout }),
+          () => ({ ok: false, out: '' }),
+        );
+      };
+      expect(await sh('echo x > /dev/null && head -c 4 /dev/urandom | wc -c')).toEqual({ ok: true, out: expect.stringMatching(/4/) });
+      const ttys = (await readdir('/dev')).filter((n) => /^ttys\d+$/.test(n));
+      expect(ttys.length).toBeGreaterThan(0);
+      for (const t of ttys.slice(0, 3)) {
+        expect(await sh(`exec 3</dev/${t}`)).toMatchObject({ ok: false });
+        expect(await sh(`exec 3>/dev/${t}`)).toMatchObject({ ok: false });
+      }
+      for (const v of ['/opt/homebrew/var', '/usr/local/var']) {
+        if (existsSync(v)) expect(await sh(`ls ${v}`)).toMatchObject({ ok: false });
+      }
+      // The toolchain around it stays readable.
+      if (existsSync('/opt/homebrew/etc')) expect(await sh('ls /opt/homebrew/etc')).toMatchObject({ ok: true });
+    } finally {
+      await rm(home, { recursive: true, force: true });
     }
   });
 });

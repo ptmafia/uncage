@@ -199,6 +199,14 @@ describe('sandboxedRunEnvironment', () => {
     expect(withKey.unavailable('site1', meta())).toBeNull();
   });
 
+  it('a sandbox kind this build cannot wrap makes every runtime unavailable, never a weaker run', async () => {
+    const p = fakeProxy();
+    const env = sandboxedRunEnvironment({ home: await home(), env: { X_KEY: 'k' }, grants: granted(manifest()), sandbox: 'bwrap', startProxy: p.startProxy });
+    expect(env.unavailable('site1', meta())).toEqual({ reason: expect.stringMatching(/bwrap/) });
+    await expect(env.prepare(args(meta()))).rejects.toThrow(RunUnavailableError);
+    expect(p.started).toEqual([]);
+  });
+
   it('a broker login is injected only into its runtime and refresh re-reads it', async () => {
     let calls = 0;
     let ok = true;

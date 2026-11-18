@@ -16,10 +16,22 @@ describe('detectSandbox', () => {
     expect(await detectSandbox({ platform: 'linux', env: {}, run: runs([]), landlockAbi: () => 4 })).toBe('weak');
   });
 
-  it('windows is weak; force and UNCAGE_SANDBOX_KIND override', async () => {
+  it('windows is weak; force overrides', async () => {
     expect(await detectSandbox({ platform: 'win32', env: {} })).toBe('weak');
-    expect(await detectSandbox({ platform: 'darwin', env: { UNCAGE_SANDBOX_KIND: 'weak' }, exists: () => true })).toBe('weak');
-    expect(await detectSandbox({ platform: 'darwin', env: { UNCAGE_SANDBOX_KIND: 'bogus' }, exists: () => true })).toBe('seatbelt');
     expect(await detectSandbox({ platform: 'win32', env: { UNCAGE_SANDBOX_KIND: 'weak' }, force: 'bwrap' })).toBe('bwrap');
+    expect(await detectSandbox({ platform: 'darwin', force: 'weak', exists: () => true })).toBe('weak');
+  });
+
+  it('UNCAGE_SANDBOX_KIND never weakens or switches off the detected sandbox', async () => {
+    const darwin = (kind: string) => detectSandbox({ platform: 'darwin', env: { UNCAGE_SANDBOX_KIND: kind }, exists: () => true });
+    expect(await darwin('weak')).toBe('seatbelt');
+    expect(await darwin('landlock')).toBe('seatbelt');
+    expect(await darwin('bogus')).toBe('seatbelt');
+    const linux = (kind: string) => detectSandbox({ platform: 'linux', env: { UNCAGE_SANDBOX_KIND: kind }, run: runs(['bwrap', 'landrun']), landlockAbi: () => 4 });
+    expect(await linux('landlock')).toBe('bwrap');
+    expect(await linux('weak')).toBe('bwrap');
+    // Picking an equally strong or stronger kind is allowed (a test run).
+    expect(await detectSandbox({ platform: 'win32', env: { UNCAGE_SANDBOX_KIND: 'bwrap' } })).toBe('bwrap');
+    expect(await detectSandbox({ platform: 'linux', env: { UNCAGE_SANDBOX_KIND: 'seatbelt' }, run: runs(['bwrap']) })).toBe('seatbelt');
   });
 });

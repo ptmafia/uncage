@@ -55,7 +55,8 @@ const port = (p: number): number => {
  * signal their own sandbox; Mach lookups only for `SEATBELT_MACH_SERVICES`; file metadata
  * everywhere (path traversal); reads of `readOnly`; then the `denyUnder` trees denied; then, since
  * the last matching rule wins (ledger X35), `readOnly` paths inside a denied tree and the
- * `readWrite` dirs allowed again; writes to `/dev/null` and terminals; outbound connections only to
+ * `readWrite` dirs allowed again; a few device files (`/dev/null`, `/dev/zero`, `/dev/random`,
+ * `/dev/urandom`, the own `/dev/tty`, `/dev/fd`), never another terminal; outbound connections only to
  * `localhost:<proxyPort>`, the proxy's Unix socket and `allowLoopbackPorts`; nothing inbound.
  */
 export function seatbeltProfile(p: SandboxPlan): string {
@@ -89,7 +90,12 @@ export function seatbeltProfile(p: SandboxPlan): string {
   if (p.readWrite.length > 0) {
     lines.push('; Read-write: the workspace, the run\'s scratch dir and the runtime\'s state.', `(allow file-read* file-write* ${subpaths(p.readWrite)})`);
   }
-  lines.push('(allow file-write* (literal "/dev/null") (regex #"^/dev/tty"))');
+  lines.push(
+    '; Devices: these only. `/dev/tty` is the run\'s own controlling terminal (runs start on pipes and',
+    '; have none); another terminal\'s tty (`/dev/ttys*`, `/dev/pty*`) is never openable.',
+    '(allow file-read* file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (subpath "/dev/fd"))',
+    '(allow file-read* (literal "/dev/random") (literal "/dev/urandom"))',
+  );
   if (remotes.length > 0) lines.push('; Network: only the egress proxy and the run\'s loopback servers.', `(allow network-outbound ${remotes.join(' ')})`);
   return `${lines.join('\n')}\n`;
 }

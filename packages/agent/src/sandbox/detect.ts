@@ -32,12 +32,15 @@ export type DetectOptions = {
   platform?: NodeJS.Platform;
   /** Forces the result (tests, `uncage doctor --sandbox <kind>`). */
   force?: SandboxKind;
-  /** Default `process.env` (`UNCAGE_SANDBOX_KIND` overrides the detection). */
+  /** Default `process.env` (`UNCAGE_SANDBOX_KIND` may pick a kind not weaker than the detected one). */
   env?: Record<string, string | undefined>;
   exists?: (path: string) => boolean;
   run?: CommandCheck;
   landlockAbi?: () => number;
 };
+
+/** How much each kind confines (Landlock limits the network by port only, ledger X37). */
+const STRENGTH: Record<SandboxKind, number> = { seatbelt: 3, bwrap: 3, landlock: 2, weak: 1 };
 
 /**
  * The strongest OS sandbox this computer offers (spec §6.4):
@@ -46,12 +49,22 @@ export type DetectOptions = {
  *   `landlock` when `landrun --version` runs and the kernel's Landlock ABI is ≥ 4 (network rules,
  *   ledger X37), else `weak`;
  * - anything else (win32): `weak` (working directory and egress proxy only, labelled).
- * `force`, then a valid `UNCAGE_SANDBOX_KIND`, override the detection.
+ * `force` (a caller's explicit choice: tests, `uncage doctor --sandbox <kind>`) overrides the
+ * detection. `UNCAGE_SANDBOX_KIND` (for test runs) is honoured only when it is not weaker than the
+ * detected kind: a variable in the agent's environment can pick another sandbox, never switch it
+ * off or weaken it.
  */
 export async function detectSandbox(o: DetectOptions = {}): Promise<SandboxKind> {
   if (o.force) return o.force;
+  const detected = await detectHost(o);
   const fromEnv = (o.env ?? process.env).UNCAGE_SANDBOX_KIND;
-  if (fromEnv !== undefined && (KINDS as readonly string[]).includes(fromEnv)) return fromEnv as SandboxKind;
+  if (fromEnv !== undefined && (KINDS as readonly string[]).includes(fromEnv) && STRENGTH[fromEnv as SandboxKind] >= STRENGTH[detected]) {
+    return fromEnv as SandboxKind;
+  }
+  return detected;
+}
+
+async function detectHost(o: DetectOptions): Promise<SandboxKind> {
   const platform = o.platform ?? process.platform;
   const exists = o.exists ?? existsSync;
   const run = o.run ?? defaultCheck;

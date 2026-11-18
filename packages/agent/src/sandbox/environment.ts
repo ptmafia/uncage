@@ -55,6 +55,10 @@ export type SandboxedRunEnvironment = RunEnvironment & {
  */
 const TMP_VARS = ['TMPDIR', 'TMP', 'TEMP', 'CLAUDE_CODE_TMPDIR'] as const;
 
+/** The sandbox kinds this build can confine runs with (bwrap and Landlock arrive with Task 10). */
+const WRAPPED: ReadonlySet<SandboxKind> = new Set(['seatbelt', 'weak']);
+const notWrapped = (k: SandboxKind): string => `this agent cannot run anything under the ${k} sandbox yet`;
+
 /** An audit-safe host: at most 253 characters of `[a-z0-9.:[\]*_-]`, anything else as `_`. */
 export function auditHost(host: string): string {
   return host.toLowerCase().slice(0, 253).replace(/[^a-z0-9.:[\]*_-]/g, '_') || '_';
@@ -140,6 +144,7 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
 
     unavailable(_site, meta) {
       if (!confined()) return null;
+      if (kind !== undefined && !WRAPPED.has(kind)) return { reason: notWrapped(kind) };
       const broker = brokerOf(meta);
       return gate(meta, broker && logins.get(broker));
     },
@@ -159,6 +164,7 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
       const manifest = await loadManifest(a.site);
       const meta = a.runtime;
       const real = k !== 'weak';
+      if (!WRAPPED.has(k)) throw new RunUnavailableError(`runtime "${meta.id}": ${notWrapped(k)}`);
 
       let credentials: Record<string, string> = {};
       if (real) {
@@ -223,7 +229,7 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
           await writeFile(profileFile, seatbeltProfile(plan), { mode: 0o600 });
           wrap = seatbeltWrap(profileFile);
         } else if (real) {
-          throw new Error(`the ${k} sandbox is not available in this build`);
+          throw new RunUnavailableError(`runtime "${meta.id}": ${notWrapped(k)}`);
         }
 
         const runEnv: Record<string, string> = { ...base.env, NODE_USE_ENV_PROXY: '1' };

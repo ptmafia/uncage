@@ -107,6 +107,22 @@ describe('planSandbox', () => {
     expect(planSandbox(args({ meta: m, isolation: 'shared', stateDir: null })).readOnly).toContain(`${HOME}/.claude/.credentials.json`);
   });
 
+  it('no /dev wholesale, and Homebrew service data is denied inside the read-only toolchains', () => {
+    const p = planSandbox(args());
+    expect(p.readOnly).not.toContain('/dev');
+    expect(p.readOnly).toEqual(expect.arrayContaining(['/opt/homebrew', '/usr/local']));
+    expect(p.denyUnder).toEqual(expect.arrayContaining(['/opt/homebrew/var', '/usr/local/var']));
+    expect(p.denyUnder).not.toContain('/opt/homebrew/etc');
+    // A PATH dir inside a denied system tree is dropped like one in the home.
+    expect(planSandbox(args({ pathDirs: ['/opt/homebrew/var/bin'] })).readOnly).not.toContain('/opt/homebrew/var/bin');
+  });
+
+  it('a workspace that is or contains the home or a denied tree is refused', () => {
+    for (const workspace of [HOME, '/home', `${HOME}/Uncage`, `${HOME}/.uncage`, '/opt/homebrew']) {
+      expect(() => planSandbox(args({ workspace }))).toThrow(/contains the home or a denied tree/);
+    }
+  });
+
   it('read permission makes the workspace read-only', () => {
     const p = planSandbox(args({ permission: 'read' }));
     expect(p.readWrite).not.toContain(`${HOME}/Uncage/a.test`);

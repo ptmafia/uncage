@@ -64,7 +64,8 @@ export type PlanArgs = {
 /**
  * Read-only system dirs per platform (kept only when present). darwin: the OS, Homebrew and
  * `/usr/local` toolchains, Xcode and the Command Line Tools (`/usr/bin/git` and other shims exec
- * into them, ledger F6). linux: the usual FHS roots.
+ * into them, ledger F6); no `/dev` (the Seatbelt profile allows the few device files a run needs,
+ * never another terminal's tty). linux: the usual FHS roots.
  */
 const SYSTEM_READ_ONLY: Partial<Record<NodeJS.Platform, readonly string[]>> = {
   darwin: [
@@ -76,7 +77,6 @@ const SYSTEM_READ_ONLY: Partial<Record<NodeJS.Platform, readonly string[]>> = {
     '/Library/Preferences',
     '/private/etc',
     '/private/var/db/timezone',
-    '/dev',
     '/opt/homebrew',
     '/usr/local',
     '/Applications/Xcode.app',
@@ -110,6 +110,17 @@ export function within(parent: string, p: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
+/**
+ * System trees denied inside the read-only system dirs: Homebrew's `var` (`brew services` data such
+ * as PostgreSQL, MySQL and Redis databases, and logs) is the user's data, not toolchain. Homebrew's
+ * `etc` stays readable: it holds the CA bundles (`ca-certificates`, `openssl@3/cert.pem`) and tool
+ * configs Homebrew's curl, git and openssl need; a service config there that embeds a password is
+ * a recorded residual risk.
+ */
+const SYSTEM_DENY_UNDER: Partial<Record<NodeJS.Platform, readonly string[]>> = {
+  darwin: ['/opt/homebrew/var', '/usr/local/var'],
+};
+
 const uniq = (xs: string[]): string[] => [...new Set(xs)];
 
 /**
@@ -123,8 +134,9 @@ const uniq = (xs: string[]): string[] => [...new Set(xs)];
  *   workspace or state, the agent's own state, keys and personal files are never readable;
  * - denied: `~/.uncage`, `~/Uncage` (the own workspace is allowed again after it), `~/.ssh`,
  *   `~/Documents`, `~/Desktop`, `~/Downloads`, cloud credential dirs, `~/.gnupg`, and on macOS
- *   `~/Library/Keychains` (ledger C1).
- * Every path is resolved to its real path (a missing one is kept as given).
+ *   `~/Library/Keychains` (ledger C1) and Homebrew's `var` trees (`SYSTEM_DENY_UNDER`).
+ * Every path is resolved to its real path (a missing one is kept as given). Throws when the
+ * workspace is, or contains, the home or a denied tree (a malformed site key such as `..`).
  */
 export function planSandbox(a: PlanArgs): SandboxPlan {
   const fs = a.fs ?? nodePlanFs;
@@ -133,14 +145,19 @@ export function planSandbox(a: PlanArgs): SandboxPlan {
   const expand = (p: string): string => (p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p);
 
   const denyUnder = uniq(
-    [...DENY_UNDER_HOME, ...(a.platform === 'darwin' ? ['Library/Keychains'] : [])].flatMap((d) => {
-      const literal = join(home, d);
+    [
+      ...[...DENY_UNDER_HOME, ...(a.platform === 'darwin' ? ['Library/Keychains'] : [])].map((d) => join(home, d)),
+      ...(SYSTEM_DENY_UNDER[a.platform] ?? []),
+    ].flatMap((literal) => {
       const target = fs.realpath(literal);
       return target !== null && target !== literal ? [literal, target] : [literal];
     }),
   );
 
   const workspace = real(a.workspace);
+  if (within(workspace, home) || denyUnder.some((d) => within(workspace, d))) {
+    throw new Error(`the workspace ${JSON.stringify(workspace)} contains the home or a denied tree`);
+  }
   const readWrite = uniq([
     ...(a.permission === 'read' ? [] : [workspace]),
     real(a.scratchDir),
@@ -171,7 +188,7 @@ export function planSandbox(a: PlanArgs): SandboxPlan {
     home,
     readWrite,
     readOnly,
-    denyUnder: denyUnder.filter((d) => !within(workspace, d)),
+    denyUnder,
     proxyPort: a.proxyPort,
     proxySocket: a.proxySocket ?? null,
     allowLoopbackPorts: uniq((a.loopbackPorts ?? []).map(String)).map(Number),
