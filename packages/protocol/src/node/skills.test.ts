@@ -60,6 +60,16 @@ describe('materializeSkills (Node)', () => {
     expect(readdirSync(outside)).toEqual([]);
   });
 
+  it('accepts a `..a` segment and refuses a file that is also a folder, before writing anything', async () => {
+    const root = tmp();
+    const [w] = await materializeSkills(root, [skill({ files: [{ path: '..a/x.md', content: 'x' }] })]);
+    expect(readFileSync(join(w!.dir, '..a', 'x.md'), 'utf8')).toBe('x');
+    const fresh = join(tmp(), 'skills');
+    const files = [{ path: 'a', content: '' }, { path: 'a/b', content: '' }];
+    await expect(materializeSkills(fresh, [skill({ name: 'first', files: [] }), skill({ files })])).rejects.toThrow(/also a folder/);
+    expect(existsSync(fresh)).toBe(false);
+  });
+
   it('returns [] without skills and replaces a skill folder on each run', async () => {
     const root = tmp();
     expect(await materializeSkills(root, [])).toEqual([]);

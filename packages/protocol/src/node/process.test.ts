@@ -1,9 +1,12 @@
 import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SpawnSpec } from '../runtime.js';
 import { killTree, spawnRun } from './index.js';
+import { killTreeWith, type KillOps } from './process.js';
 
 const tmp = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'uncage-proc-')));
 const alive = (pid: number): boolean => {
@@ -75,5 +78,72 @@ describe.skipIf(process.platform === 'win32')('killTree (POSIX)', () => {
     const child = spawnRun({ file: '/bin/sh', args: ['-c', 'exit 0'] }, { cwd: tmp(), env: {}, wrap: null });
     await exit(child);
     await expect(killTree(child, 1000)).resolves.toBeUndefined();
+  });
+});
+
+/** A child stand-in: `exit()` marks it gone and emits `exit`. */
+function fakeChild(pid = 4242): ChildProcess & { exit(): void } {
+  const c = new EventEmitter() as ChildProcess & { exit(): void };
+  Object.assign(c, { pid, exitCode: null, signalCode: null, kill: vi.fn(() => true) });
+  c.exit = () => {
+    Object.assign(c, { exitCode: 0 });
+    c.emit('exit', 0, null);
+  };
+  return c;
+}
+
+describe('killTree never signals a gone PID', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('win32: an already-exited child gets no taskkill', async () => {
+    const taskkill = vi.fn();
+    const child = fakeChild();
+    child.exit();
+    await killTreeWith(child, 1000, { platform: 'win32', killGroup: vi.fn(), taskkill });
+    expect(taskkill).not.toHaveBeenCalled();
+  });
+
+  it('win32: one taskkill; the grace timer issues none after the exit', async () => {
+    vi.useFakeTimers();
+    const child = fakeChild();
+    const taskkill = vi.fn(() => child.exit());
+    await killTreeWith(child, 1000, { platform: 'win32', killGroup: vi.fn(), taskkill });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(taskkill).toHaveBeenCalledTimes(1);
+  });
+
+  it('win32: a child still alive at the grace period gets a second taskkill', async () => {
+    vi.useFakeTimers();
+    const child = fakeChild();
+    const taskkill = vi.fn();
+    const done = killTreeWith(child, 1000, { platform: 'win32', killGroup: vi.fn(), taskkill });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(taskkill).toHaveBeenCalledTimes(2);
+    child.exit();
+    await done;
+  });
+
+  it('posix: an already-exited child gets no signal', async () => {
+    const killGroup = vi.fn();
+    const child = fakeChild();
+    child.exit();
+    await killTreeWith(child, 1000, { platform: 'darwin', killGroup, taskkill: vi.fn() });
+    expect(killGroup).not.toHaveBeenCalled();
+  });
+
+  it('posix: no SIGKILL after the exit once the group is empty; stragglers still get one', async () => {
+    vi.useFakeTimers();
+    for (const straggler of [false, true]) {
+      const child = fakeChild();
+      const sent: Array<NodeJS.Signals | 0> = [];
+      const killGroup: KillOps['killGroup'] = (_pgid, sig) => {
+        if (sig === 0 && !straggler) throw new Error('ESRCH');
+        sent.push(sig);
+        if (sig === 'SIGTERM') child.exit();
+      };
+      await killTreeWith(child, 1000, { platform: 'darwin', killGroup, taskkill: vi.fn() });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(sent.filter((s) => s === 'SIGKILL')).toHaveLength(straggler ? 1 : 0);
+    }
   });
 });

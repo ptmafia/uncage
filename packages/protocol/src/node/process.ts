@@ -19,44 +19,83 @@ export function spawnRun(spec: SpawnSpec, o: { cwd: string; env: Record<string, 
   });
 }
 
+/** The OS calls `killTree` makes; replaced in tests to exercise the Windows path anywhere. */
+export interface KillOps {
+  platform: NodeJS.Platform;
+  /** POSIX `process.kill(-pgid, signal)`; signal 0 probes whether the group still has members. Throws when it has none. */
+  killGroup(pgid: number, signal: NodeJS.Signals | 0): void;
+  /** Windows `taskkill /PID <pid> /T /F`. */
+  taskkill(pid: number): void;
+}
+
+const defaultOps: KillOps = {
+  platform: process.platform,
+  killGroup: (pgid, signal) => process.kill(-pgid, signal),
+  taskkill: (pid) => {
+    spawn(systemTool('taskkill'), ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
+  },
+};
+
 const exited = (child: ChildProcess): boolean => child.exitCode !== null || child.signalCode !== null;
 
-function signalTree(child: ChildProcess, signal: 'SIGTERM' | 'SIGKILL'): void {
+/**
+ * `killTree` with injectable OS calls. Never signals a PID whose process is gone (a reused PID
+ * would be an unrelated process): nothing is sent for a child that already exited, and the grace
+ * timer is cleared on exit, except on POSIX while the leader's group still has members (a live
+ * group keeps its id from being reused), so stragglers that ignore SIGTERM still get SIGKILL.
+ */
+export function killTreeWith(child: ChildProcess, graceMs: number, ops: KillOps): Promise<void> {
   const pid = child.pid;
-  if (pid === undefined) return;
-  if (process.platform === 'win32') {
-    try {
-      // taskkill /T /F ends the whole tree at once; a failure (already gone) is fine.
-      spawn(systemTool('taskkill'), ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
-    } catch {
-      /* already gone */
+  if (pid === undefined || exited(child)) return Promise.resolve();
+  const win = ops.platform === 'win32';
+  const signal = (sig: 'SIGTERM' | 'SIGKILL'): void => {
+    if (win) {
+      // taskkill /T /F ends the whole tree at once.
+      ops.taskkill(pid);
+      return;
     }
-    if (signal === 'SIGKILL' && !exited(child)) child.kill('SIGKILL');
-    return;
-  }
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    // No group (spawned without `detached`) or already gone: signal the child itself.
-    if (!exited(child)) child.kill(signal);
-  }
+    try {
+      ops.killGroup(pid, sig);
+    } catch {
+      // No group (spawned without `detached`): signal the child itself.
+      if (!exited(child)) child.kill(sig);
+    }
+  };
+  const groupAlive = (): boolean => {
+    try {
+      ops.killGroup(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  return new Promise<void>((resolve) => {
+    let leaderGone = false;
+    const timer = setTimeout(() => {
+      if (!leaderGone) signal('SIGKILL');
+      else if (!win && groupAlive()) {
+        try {
+          ops.killGroup(pid, 'SIGKILL');
+        } catch {
+          /* emptied meanwhile */
+        }
+      }
+    }, graceMs);
+    timer.unref();
+    child.once('exit', () => {
+      leaderGone = true;
+      if (win || !groupAlive()) clearTimeout(timer);
+      resolve();
+    });
+    signal('SIGTERM');
+  });
 }
 
 /**
- * Ends `child` and everything in its process group: SIGTERM (Windows: `taskkill /T /F`), then
- * SIGKILL to the group after `graceMs`. Resolves when the child has exited.
+ * Ends `child` and everything in its process group: SIGTERM to the group (Windows:
+ * `taskkill /T /F`), then SIGKILL after `graceMs`. Resolves when the child has exited; a child
+ * that already exited is left alone.
  */
 export function killTree(child: ChildProcess, graceMs: number): Promise<void> {
-  if (child.pid === undefined) return Promise.resolve();
-  if (exited(child)) {
-    // The leader is gone; end anything left in its group.
-    signalTree(child, 'SIGKILL');
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(() => signalTree(child, 'SIGKILL'), graceMs);
-    timer.unref();
-    child.once('exit', () => resolve());
-    signalTree(child, 'SIGTERM');
-  });
+  return killTreeWith(child, graceMs, defaultOps);
 }

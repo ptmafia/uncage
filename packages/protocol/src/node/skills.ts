@@ -1,10 +1,11 @@
 import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isSafeRelativePath, neutralizeSkillMarkdown, SKILL_NAME_PATTERN, type SkillSpec } from '../runtime.js';
 
 const inside = (root: string, p: string): boolean => {
   const r = relative(root, p);
-  return r !== '' && !r.startsWith('..') && !isAbsolute(r);
+  // `..a` is a name below root; only `..` itself or a `../` prefix leaves it.
+  return r !== '' && r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r);
 };
 
 const isMarkdownPath = (p: string): boolean => /\.(md|markdown|mdx)$/i.test(p);
@@ -34,6 +35,10 @@ export async function materializeSkills(root: string, skills: SkillSpec[]): Prom
       if (key === 'skill.md') throw new Error('skill file path collides with SKILL.md');
       if (seen.has(key)) throw new Error(`duplicate skill file path: ${f.path}`);
       seen.add(key);
+    }
+    // A file cannot also be a folder of another file (`a` and `a/b`).
+    for (const key of seen) {
+      for (const other of seen) if (other.startsWith(`${key}/`)) throw new Error(`skill file path is also a folder: ${key}`);
     }
   }
   if (new Set(skills.map((s) => s.name)).size !== skills.length) throw new Error('duplicate skill name');
