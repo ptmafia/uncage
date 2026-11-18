@@ -2,9 +2,6 @@ import { z } from 'zod';
 import { RUN_PERMISSIONS, type RunPermission } from './permission.js';
 import { SKILL_NAME_PATTERN } from './runtime.js';
 
-/** A site tool name: letters, digits and `_ . : -`, 1–128 characters (site tools have no other pattern). */
-export const TOOL_NAME_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
-
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4 = /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const IPV6_BRACKETED = /^\[[0-9a-f:.]{2,45}\]$/;
@@ -48,7 +45,7 @@ export const CapabilityManifestSchema = z.looseObject({
   files: z.literal('workspace'),
   network: z.looseObject({ allow: z.array(NetworkRuleSchema).max(256) }),
   shell: z.enum(['none', 'workspace']),
-  tools: z.array(z.string().regex(TOOL_NAME_PATTERN)).max(256),
+  tools: z.array(z.string().min(1).max(128)).max(256),
   skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).max(256),
   runtimes: z.array(z.string().min(1).max(128)).max(64).optional(),
   maxPermission: z.enum(RUN_PERMISSIONS),

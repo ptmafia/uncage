@@ -103,10 +103,16 @@ describe('CapabilityManifestSchema', () => {
     expect(CapabilityManifestSchema.safeParse(full).success).toBe(true);
   });
 
+  it('accepts any non-empty tool name up to 128 chars (ledger X23)', () => {
+    const tools = ['search/docs', 'cart add', 'a'.repeat(128)];
+    expect(CapabilityManifestSchema.safeParse({ ...DEFAULT_MANIFEST, tools }).success).toBe(true);
+  });
+
   it.each([
     ['uppercase host', { network: { allow: ['Example.com'] } }],
     ['more than 256 rules', { network: { allow: Array.from({ length: 257 }, (_, i) => `h${i}.example.com`) } }],
-    ['bad tool name', { tools: ['has space'] }],
+    ['empty tool name', { tools: [''] }],
+    ['129-char tool name', { tools: ['a'.repeat(129)] }],
     ['bad skill name', { skills: ['Bad_Skill'] }],
     ['unknown permission', { maxPermission: 'root' }],
     ['unknown files mode', { files: 'home' }],
