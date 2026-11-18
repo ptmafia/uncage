@@ -35,7 +35,7 @@ agent.status(); // per site: state, transport, lastError, outbox stats, activeRu
 
 `sites[].hubUrl` is the hub's base URL including its base path. `token` is the machine token (a
 string or an async function, read again on every `hello` and HTTP request). Two sites may not share
-a host (`createAgent` throws). Other options: `home` (default `os.homedir()`), `name`, `os`,
+a site key, i.e. the same host and port (`createAgent` throws). Other options: `home` (default `os.homedir()`), `name`, `os`,
 `agentVersion` (sent in `hello`), `outbox` bounds, `logger`, `fetch`, and `link` (reconnect
 `backoff`, default 250 ms to 30 s, and `flushDelayMs`, default 20 ms).
 
@@ -46,14 +46,21 @@ lowercased, characters outside `[a-z0-9.-]` replaced by `_`):
 
 | File | Content |
 | --- | --- |
-| `state.json` | the command cursor, the 4096 most recent command ids, active run ids, and a `sessionId` to `{ runtime, nativeRef?, settings? }` map |
-| `outbox.jsonl` | reports not yet confirmed by the hub |
+| `state.json` | the command cursor, the 4096 most recent command ids, active run ids, a `sessionId` to `{ runtime, nativeRef?, settings? }` map, and the replay floor (see below) |
+| `outbox.jsonl` | reports not yet confirmed by the hub (rewritten to its header alone once everything is confirmed) |
 | `audit.jsonl` | one line per command or runtime action (and `audit.jsonl.1`, the previous generation) |
 
-Files are created `0600` (directories `0700`) on POSIX; rewrites are atomic. **No session data is
+Files are created `0600` (directories `0700`) on POSIX; rewrites are atomic and fsynced. **No session data is
 stored**: no messages, no event history, no prompts. The hub owns sessions, runs and logs; the agent
 only remembers enough to resume (a native runtime session reference, where its cursors stand).
 A corrupt `state.json` is renamed `state.json.corrupt-<timestamp>` and the agent starts empty.
+
+**Replay floor.** An agent that starts without its state (deleted or corrupt `state.json`) while the
+hub already has its reports, or that finds the hub's command log behind its own cursor (the hub lost
+its log), reads the command log again from the start. Commands up to the hub's newest seq at that
+`hello` may have run before, so a `startRun` among them is never launched: it is audited as a deny
+and answered `commandResult { ok: false, error: { code: 'invalid_request' } }`, and the hub fails the
+run if it is still queued. Other commands (`createSession`, settings, ...) are applied again.
 
 If the agent restarts while runs were active, each one is reported `run.incomplete` with reason
 `agent_restarted`; on `agent.stop()` active runs end `run.incomplete` with `agent_stopped`.
@@ -81,12 +88,21 @@ frame types, command ops, event types and fields.
 Reports (events, tool calls) are written to `outbox.jsonl` before they are sent, numbered with a
 contiguous `seq` the hub confirms with a cursor. After a crash or a lost connection the agent resends
 from the hub's cursor; the hub applies each report once. Batches stay within 1000 reports and 4 MiB.
+A report once sent keeps its `seq` (the hub may still be applying it after a timeout); only a hub
+cursor below the agent's own (the hub lost data) renumbers the outbox.
 
-The outbox is bounded: 64 MiB and 24 hours by default (`outbox: { maxBytes, maxAgeMs }`). Over a
-bound the agent drops the oldest **incremental** events (`message.delta`, `tool.updated`) that were
-never sent, keeps everything else, and ends the affected run as `run.incomplete` with reason
-`outbox_overflow`, `droppedReports` (how many) and `outcome` (the terminal event the run would have had, e.g. `run.completed`). A run that lost incremental events
-therefore never looks complete.
+The outbox bound (64 MiB and 24 hours by default, `outbox: { maxBytes, maxAgeMs }`) applies to
+droppable events: over it the agent drops the oldest **incremental** events (`message.delta`,
+`tool.updated`) that were never sent, and ends the affected run as `run.incomplete` with reason
+`outbox_overflow`, `droppedReports` (how many) and `outcome` (the terminal event the run would have
+had, e.g. `run.completed`). Non-droppable reports are always kept, even over the bound. A run that
+lost incremental events therefore never looks complete.
+
+A single report too big for a batch (over 4 MiB minus 64 KiB as JSON) is truncated when it is
+queued: an event keeps its small payload fields (ids, names; long strings become `''`) plus
+`truncated: true` and `originalBytes`, and its run ends `run.incomplete` as above; a command result's
+`data` becomes `{ truncated: true, originalBytes }`. A site tool call with such an input is refused
+(`invalid_request`, "tool input too large") before it is reported.
 
 ## Audit log
 
@@ -109,7 +125,10 @@ replaces it with the neutral `Runtime` contract in `@uncage/protocol`.
 ## Grants
 
 Every command and runtime action calls `GrantGuard.check(site, action)` inside the agent; a denial is
-audited and answered with the matching error. `unrestrictedGrantGuard()` allows everything and is a
+audited and answered with the matching error (a denied `updateSettings` answers `commandResult
+{ ok: false }`). `cancelRun` is audited but never blocked: stopping work is the fail-safe direction.
+A site tool call the run was not offered is audited as a deny (`tool.<name>`, code
+`tool_not_offered`) without asking the guard. `unrestrictedGrantGuard()` allows everything and is a
 phase-2 placeholder for tests and development: **it must not be the default of a shipped CLI**.
 Phase 4 provides the real, grant-backed guard.
 

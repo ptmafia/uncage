@@ -9,12 +9,12 @@ The agent only makes outbound requests. It authenticates with its machine token 
 
 ## HTTP endpoints
 
-Paths are relative to the hub's base path (default `/api/uncage`).
+Paths are relative to the hub's base path (default `/uncage`).
 
 | Request | Body / query | 200 answer |
 | --- | --- | --- |
-| `POST /agent/hello` | `{ protocol, agentVersion, name, os, runtimes }` (the hub keeps at most 256 characters of `agentVersion`, `name`, `os`; body at most 64 KiB) | `{ protocol, reportCursor, commandCursorHint }` |
-| `GET /agent/commands?after=N` | `after`: non-negative integer in plain digits | `{ commands: Command[] }`, `seq > N`, ascending. Long-poll: waits until a command exists, the hub's long-poll time passes (then `[]`), or the request is aborted |
+| `POST /agent/hello` | `{ protocol, agentVersion, name, os, runtimes }` (the hub keeps at most 256 characters of `agentVersion`, `name`, `os`; over HTTP the body is at most 64 KiB, over WebSocket the frame limit applies) | `{ protocol, reportCursor, commandCursorHint }` |
+| `GET /agent/commands?after=N` | `after`: non-negative integer in plain digits | `{ commands: Command[] }`, `seq > N`, ascending, at most 100 per answer (ask again with the new cursor). Long-poll: waits until a command exists, the hub's long-poll time passes (then `[]`), or the request is aborted |
 | `POST /agent/reports` | `{ from, reports }` | `{ cursor, skipped }` |
 
 `hello` negotiates the protocol version. If agent and hub share none: `409 incompatible_protocol` with `details: { hub, agent }`.
@@ -28,12 +28,12 @@ Agent to hub (every one has a required correlation `id`):
 | `t` | Body | Reply |
 | --- | --- | --- |
 | `hello` | the hello body | `welcome` (the hello answer) |
-| `pull` | `{ after }` | `commands` (`{ commands }`), once available |
+| `pull` | `{ after }` | `commands` (`{ commands }`, at most 100), once available |
 | `reports` | `{ from, reports }` | `ack` (`{ cursor, skipped }`) |
 
 Hub to agent: `welcome`, `commands`, `ack` (each echoes the request `id`) and `error`: `{ v, t: "error", id?, status, error }` where `status` is the HTTP status the same request would have got and `error` is `{ code, message, details? }`. `id` is absent when the request id was unknown.
 
-The first frame must be `hello`; a frame sent first that is not a valid hello, or a failed hello, closes the socket with 1008. Frames sent right behind a hello wait for its outcome. Requests may be in flight concurrently (a `pull` waits while `reports` are posted). Unknown frame types are logged and ignored; unknown fields and unknown command ops, event types and fields are tolerated everywhere (readers never disconnect or reject a batch for them).
+The first request must be `hello`: before a successful hello, a frame that is not valid JSON, a known frame type that fails its schema, or a known frame other than `hello` is answered `error` and closes the socket with 1008, and so does a failed hello. A frame of an unknown type is logged and ignored (no reply, no close), before or after hello. Frames sent right behind a hello wait for its outcome. Requests may be in flight concurrently (a `pull` waits while `reports` are posted), up to 16 per connection: a frame over that is answered `error` with status 429 and code `rate_limited`, and the connection stays open. Unknown fields and unknown command ops, event types and fields are tolerated everywhere (readers never disconnect or reject a batch for them).
 
 ### Close codes
 
@@ -41,7 +41,7 @@ The first frame must be `hello`; a frame sent first that is not a valid hello, o
 | --- | --- |
 | 1000 | normal close |
 | 1001 | going away (the hub or the Node adapter is shutting down; reconnect) |
-| 1008 | policy: the first frame was not a valid hello, or hello failed |
+| 1008 | policy: a request before hello was not a valid hello, or hello failed |
 | 1009 | frame too big |
 | 4401 | the machine token was revoked while connected; do not reconnect |
 
@@ -51,7 +51,7 @@ The Node adapter pings every 30 s and drops a socket after two missed pongs. The
 
 ## Cursors
 
-**Command cursor (hub to agent).** The hub keeps a machine command log with a `seq` per command. The agent keeps the highest `seq` it has processed (`commandCursor`, persisted) and pulls `after` it. `hello` returns `commandCursorHint`, the last `seq` in the log. Commands carry open `op` strings (`revoke` ends the link); the agent skips ids it has seen (it keeps the last 4096) so redelivery is harmless.
+**Command cursor (hub to agent).** The hub keeps a machine command log with a `seq` per command. The agent keeps the highest `seq` it has processed (`commandCursor`, persisted) and pulls `after` it. `hello` returns `commandCursorHint`, the last `seq` in the log. Commands carry open `op` strings (`revoke` ends the link); the agent skips ids it has seen (it keeps the last 4096) so redelivery is harmless. An agent that lost its state while the hub has its reports, or that finds `commandCursorHint` below its own cursor (the hub lost its log), reads the log again but never launches a `startRun` at or below that hello's `commandCursorHint`: it answers `commandResult { ok: false, error: { code: "invalid_request" } }` and the hub fails the run if it is still queued.
 
 **Report cursor (agent to hub).** Each report the agent sends carries a `seq >= 1`, assigned by the agent from a contiguous sequence. The hub stores the highest applied `seq` per machine (`reportCursor`, returned by `hello`).
 
@@ -83,5 +83,8 @@ The body of every error is `{ code, message, details? }`. The agent classifies a
 | Reports per POST or `reports` frame (`MAX_REPORTS`) | 1000 (more: `413 invalid_request`) |
 | Reports body (`MAX_REPORTS_BODY_BYTES`) | 4 MiB |
 | WebSocket frame (`MAX_AGENT_FRAME_BYTES`) | the reports body limit plus 64 KiB (larger: close 1009) |
-| Hello body (HTTP) | 64 KiB |
-| Agent outbox | 64 MiB and 24 h by default; over a bound, never-sent `message.delta` and `tool.updated` events are dropped and the run ends `run.incomplete` with reason `outbox_overflow` |
+| Hello body | 64 KiB over HTTP; over WebSocket the frame limit applies |
+| Commands per answer | 100 |
+| Requests in flight per WebSocket | 16 (more: `error` 429 `rate_limited`) |
+| Single report | a report over the reports body limit minus 64 KiB is truncated by the agent (`truncated: true`, `originalBytes`; the run ends `run.incomplete`) |
+| Agent outbox | 64 MiB and 24 h by default for droppable events; over a bound, never-sent `message.delta` and `tool.updated` events are dropped and the run ends `run.incomplete` with reason `outbox_overflow`; other reports are always kept |
