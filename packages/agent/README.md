@@ -70,7 +70,14 @@ command out `stale: true` (the run already started, ended, or was cancelled). Th
 it; no `commandResult` is sent.
 
 If the agent restarts while runs were active, each one is reported `run.incomplete` with reason
-`agent_restarted`; on `agent.stop()` active runs end `run.incomplete` with `agent_stopped`.
+`agent_restarted`; on `agent.stop()` active runs end `run.incomplete` with `agent_stopped`, and
+`stop()` resolves only after each run's runtime has ended (at most 5 s per run) and its scratch dir
+is removed.
+
+Command ids from the hub (`sessionId`, `runId`, `approvalId`, `toolCallId`) must be letters,
+digits, `_` and `-` (1–128 characters, `ID_PATTERN` in `@uncage/protocol`); any other id answers
+`commandResult { ok: false, error: { code: 'invalid_request' } }`. No hub-chosen id ever names a
+file or directory.
 
 ## Transports
 
@@ -142,11 +149,12 @@ allowlist, proxy, launch wrapper, whether an outer sandbox is present, and `clea
 builds it from the grant, the OS sandbox and the proxy. The default, `defaultRunEnvironment({ home,
 env?, extraEnv?, shell? })`:
 
-- workspace `<home>/Uncage/<siteKey>` and scratch dir `<home>/.uncage/sites/<siteKey>/runs/<runId>`
-  (both `0700`; the scratch dir is removed after the run's terminal event);
+- workspace `<home>/Uncage/<siteKey>` and scratch dir `<home>/.uncage/sites/<siteKey>/runs/<uuid>`
+  (a fresh random UUID, never the hub's `runId`; both `0700`; the scratch dir is removed after the
+  run's terminal event, once the runtime has ended);
 - **isolated** native state in `<home>/.uncage/runtime-state/<siteKey>/<runtimeId>` (`0700`) when the
   runtime can relocate its state (`meta.stateEnv`) and one of its `meta.credentialEnv` variables is
-  set; otherwise **shared** (the user's own runtime state). Each runtime's isolation is in
+  set to a non-empty value; otherwise **shared** (the user's own runtime state). Each runtime's isolation is in
   `hello.runtimes` (`RuntimeInfo.isolation`);
 - the child env is the agent's env cut to `BASE_ENV_ALLOW` (OS basics, locale, proxy and CA
   variables), the runtime's `requiredEnv` and `credentialEnv`, and `extraEnv`;
@@ -158,7 +166,9 @@ From the prepared exec the host derives `RunExec.innerSandbox` (the runtime's ow
 is set, routes the env through it (both cases of `HTTPS_PROXY` / `HTTP_PROXY`, `NO_PROXY` keeping
 loopback reachable). A site whose shell is `none` sees a runtime that cannot enforce it
 (`enforcement.shellNone: false`) as unavailable, and its sessions and runs are refused
-`runtime_unavailable`.
+`runtime_unavailable`. The shell `prepare` returns is checked again: a run prepared with shell
+`none` on such a runtime fails `runtime_unavailable` before the runtime starts. `prepare` also gets
+the site's `origin` (when known) and the run's skill names (`skills`).
 
 ### Site tools over MCP
 
@@ -178,22 +188,26 @@ The host maps runtime events to hub events: `message.started` (with `role: 'assi
 and a `native_session_lost` failure clears it. Invalid or unknown events are dropped, `extensions`
 over 16 KiB are dropped with one `system.warning`, and a runtime that ends without `run.ended` or
 throws fails `runtime_error`. On cancel the runtime's signal aborts; a runtime that ignores it is cut
-off after the cancel grace and reported `run.cancelled`.
+off after the cancel grace and reported `run.cancelled`. After `run.ended` the host keeps reading
+(and dropping) the runtime's events for at most 10 s, then asks it to return. A run's cleanup waits
+for its runtime to end, at most 5 s.
 
 ## Grants
 
-Every command and runtime action calls `GrantGuard.check(site, action)` inside the agent; a denial is
+Every command and runtime action calls `GrantGuard.check(site, action, { origin })` inside the agent
+(`origin`: the site's origin, from its hub URL); a denial is
 audited and answered with the matching error (a denied `updateSettings` answers `commandResult
 { ok: false }`). `cancelRun` is applied first and audited after, never blocked: stopping work is the
 fail-safe direction, and a slow guard does not delay it.
 A site tool call the run was not offered is audited as a deny (`tool.<name>`, code
 `tool_not_offered`) without asking the guard.
 
-A runtime's approval request is checked as `runtime.<kind>` first: a denial answers the runtime
+A runtime's approval request is checked as `runtime.<kind>` first (the action carries the request's
+`command`, `path`, `host` and `url` as `target`; the audit entry never does): a denial answers the runtime
 `deny` and nothing reaches the site. In the `grant` tier an allowed request is answered `allow` at
 once (audited `approval.auto`); otherwise the site gets `approval.requested` and decides. A site tool
-marked `requiresConfirmation` asks the same way before its call; a refusal answers the runtime
-`tool_declined` and the call never reaches the site.
+marked `requiresConfirmation` asks the same way before its call (so in the `grant` tier it is
+auto-allowed too); a refusal answers the runtime `tool_declined` and the call never reaches the site.
 
 `unrestrictedGrantGuard()` allows everything and is a phase-2 placeholder for tests and development:
 **it must not be the default of a shipped CLI**.

@@ -43,7 +43,7 @@ interface Runtime {
 | `innerSandbox` | whether the runtime's own sandbox is on |
 | `wrap` | when set, wraps every backend launch (the OS sandbox, phase 4) |
 
-Every adapter starts **one backend process per run** and ends it with the run: on cancel it interrupts the backend and kills its process tree after 3 s; after the terminal event it kills a backend still running 10 s later.
+Every adapter starts **one backend process per run** and ends it with the run: on cancel it interrupts the backend, kills it after 3 s if it is still running, and ends the run only once the backend has exited; after the terminal event it kills a backend still running 10 s later. On macOS and Linux the backend runs in its own process group, and once it has exited (by itself or killed) whatever it left running in that group, such as a backgrounded shell command or a dev server, gets SIGTERM, then SIGKILL 3 s later. On Windows the kill is `taskkill /T /F`, which ends the backend's whole tree only while the backend is still running: a process the backend left behind after exiting by itself is not reached. The agent's host waits for each run's runtime to end (at most 5 s) before it cleans up the run's scratch dir, and `Agent.stop()` resolves only after that.
 
 ## Events
 
@@ -65,7 +65,7 @@ Adapters yield only this fixed set. Native data that maps to no field goes in an
 
 `run.ended` comes exactly once, last. `kind` is one of `read`, `edit`, `shell`, `network`, `site`, `mcp`, `other` (readers treat an unknown kind as `other`). An unknown or invalid event is dropped; a runtime that ends without `run.ended` or throws fails `runtime_error`; a cancelled run is reported `run.cancelled` whatever the runtime answers.
 
-Error codes adapters use: `runtime_unavailable` (not found), `auth_required` (not logged in, within 30 s, never hanging), `native_session_lost` (the resumed session is gone; the agent clears the native ref and the next run starts fresh), `runtime_disconnected` (the backend exited mid-run), `invalid_request` (an attachment, site tool or skill it cannot take), `policy_denied` (ACP: the agent would run looser than the tier), `runtime_error`.
+Error codes adapters use: `runtime_unavailable` (not found), `auth_required` (not logged in, within 30 s, never hanging), `native_session_lost` (the resumed session is gone, as the backend says: not found; the agent clears the native ref and the next run starts fresh. A resume that times out or fails otherwise is `runtime_error` and keeps the ref), `runtime_disconnected` (the backend exited mid-run), `invalid_request` (an attachment, site tool or skill it cannot take), `policy_denied` (ACP: the agent would run looser than the tier), `runtime_error`.
 
 ## Capabilities
 
@@ -116,10 +116,10 @@ Asking is enforced with tool-wide `permissions.ask` rules. Runs load nothing fro
 | Tier | `native` (`sandbox/approvalPolicy`) | Inner sandbox on | Inner sandbox off | `exact` |
 | --- | --- | --- | --- | --- |
 | `read` | `read-only/on-request` | `readOnly`, no network | `externalSandbox` | no |
-| `write` | `workspace-write/on-request` | `workspaceWrite` on the workspace; network only when the site allows hosts | `externalSandbox` | yes |
-| `grant` | `workspace-write/never` | as `write` | as `write` | yes |
+| `write` | `workspace-write/on-request` | `workspaceWrite` on the workspace; network only when the site allows hosts | `externalSandbox` | no |
+| `grant` | `workspace-write/never` | as `write` | as `write` | no |
 
-Under `on-request` Codex asks only for escalations out of its sandbox. Under `grant` (`never`) it never asks, so **actions inside Codex's sandbox are not checked one by one by the grant guard**: the sandbox, and in phase 4 the OS sandbox and the proxy, bound them. Every approval goes to the client (`approvalsReviewer: 'user'`), and Codex's web search is disabled.
+No Codex tier is exact: with a shared `CODEX_HOME` (the default, see below) Codex applies the user's own config, so the user's MCP servers and exec-policy rules may act without asking Uncage (`capabilities().extensions.permissionsNote` says so). Under `on-request` Codex asks only for escalations out of its sandbox. Under `read`, a command escalation (a request to run a command outside the read-only sandbox) is declined without asking, and so are file changes and write-access requests; only network approvals are asked. Under `grant` (`never`) it never asks, so **actions inside Codex's sandbox are not checked one by one by the grant guard**: the sandbox, and in phase 4 the OS sandbox and the proxy, bound them. Every approval goes to the client (`approvalsReviewer: 'user'`), and Codex's web search is disabled.
 
 ### ACP agents (`acp-*`)
 
@@ -133,7 +133,7 @@ Everything else is asked. Only the `claude` preset pins the agent's own permissi
 
 ## Per-site state and isolation
 
-A run's native state is **isolated** (a per-site state dir, `<home>/.uncage/runtime-state/<siteKey>/<runtimeId>`, passed through `meta.stateEnv`) when the runtime can relocate its state and one of its `credentialEnv` variables is set in the agent's environment; otherwise it is **shared** (the user's own state: sessions and settings visible across sites). The mode of each runtime is in `hello.runtimes` (`isolation`).
+A run's native state is **isolated** (a per-site state dir, `<home>/.uncage/runtime-state/<siteKey>/<runtimeId>`, passed through `meta.stateEnv`) when the runtime can relocate its state and one of its `credentialEnv` variables is set to a non-empty value in the agent's environment; otherwise it is **shared** (the user's own state: sessions and settings visible across sites). The mode of each runtime is in `hello.runtimes` (`isolation`).
 
 | Runtime | `stateEnv` | `credentialEnv` | Notes |
 | --- | --- | --- | --- |
@@ -158,7 +158,8 @@ The phase-3 agent runs with `defaultRunEnvironment` (no OS sandbox, no proxy, sh
 
 - a `RunEnvironment` (`siteShell`, `isolation`, `prepare`) whose `PreparedExec` sets `wrap` (the OS sandbox launch), `outerSandbox`, `network` and `proxy` from the grant;
 - a `GrantGuard` that decides each `GrantAction`, including `runtimeAction` (every runtime approval request, by kind) and site tool calls;
-- the facts each adapter already declares: `RuntimeMeta.stateEnv` and `credentialEnv` (per-site state and the credentials an isolated run may read) and `modelHosts` (what the proxy lets through), and `RuntimeCapabilities.enforcement` (whether a runtime's own sandbox, shell refusal and proxy support can be relied on).
+- the facts each adapter already declares: `RuntimeMeta.stateEnv` and `credentialEnv` (per-site state and the credentials an isolated run may read) and `modelHosts` (what the proxy lets through), and `RuntimeCapabilities.enforcement` (whether a runtime's own sandbox, shell refusal and proxy support can be relied on);
+- optional fields the contract already carries for it: `RuntimeMeta.credentialPaths`, `installPaths` and `sharedStatePaths` (what the sandbox profile must allow), `ApprovalRequest.host` / `url` (a network target), the `runtimeAction`'s `target` (`command`, `path`, `host`, `url`, never written to the audit log), the site's `origin` passed to the guard and to `prepare`, and the run's skill names in `PrepareArgs.skills`. A `prepare` that returns shell `none` for a runtime that cannot enforce it fails the run `runtime_unavailable`.
 
 ## Live status
 

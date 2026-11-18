@@ -56,10 +56,13 @@ with ACP's auth-required error ends `auth_required`, naming the agent's auth met
 - **One agent process per run**, with cwd `exec.workspace`, `exec.wrap` applied and exactly
   `exec.env` plus `options.env` and the preset's state env var (when `exec.stateDir` is set). Uncage
   declares no `fs/*` or `terminal/*` client capabilities: the agent uses its own tools. On POSIX the
-  agent runs in its own process group; what it leaves running there is reaped when it exits.
+  agent runs in its own process group; once it has exited (by itself or killed), what it left running
+  there gets SIGTERM, then SIGKILL 3 s later. On Windows `taskkill /T /F` ends the tree only while
+  the agent still runs.
 - **Cancel**: an abort answers pending permission requests `cancelled`, sends `session/cancel` and
-  closes stdin; the process group is killed after 3 s (`KILL_GRACE_MS`). After the turn the agent
-  is killed if it is still running 10 s later (`LINGER_KILL_MS`).
+  closes stdin; the process group is killed after 3 s (`KILL_GRACE_MS`), and the run's events end
+  only once the agent has exited. After the turn the agent is killed if it is still running 10 s
+  later (`LINGER_KILL_MS`).
 - **Approvals**: Uncage selects only `allow_once` / `reject_once` options, never an "always" one (the
   agent may store those outside the session). A request without an `allow_once` option is answered
   `cancelled` with a `warning` `acp_no_allow_once`.
@@ -76,7 +79,9 @@ with ACP's auth-required error ends `auth_required`, naming the agent's auth met
   with a checklist; usage goes to `run.ended` extensions and `_meta` to `extensions`; `max_tokens` /
   `refusal` stop reasons warn, then complete.
 - **Resume** through `session/resume` or `session/load` (`unsupported.resume` otherwise). A resume
-  error fails `native_session_lost`.
+  the agent answers with "not found" (`-32002`, or a not-found message) fails `native_session_lost`
+  and the agent forgets the ref; a resume that times out or fails otherwise fails `runtime_error`
+  and keeps it.
 - `redactAcpTraffic(message)` is a helper for logging ACP traffic: it masks MCP bearer tokens,
   auth status payloads and e-mail addresses.
 

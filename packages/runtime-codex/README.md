@@ -39,8 +39,13 @@ would retry a 401 for about 20 s).
   `UNCAGE_SITE_MCP_TOKEN` (when site tools are offered). Requests: `initialize`, `thread/start` (or
   `thread/resume`), `turn/start`.
 - **Cancel**: an abort sends `turn/interrupt` and closes stdin; the process tree is killed after 3 s
-  (`KILL_GRACE_MS`). After the turn ends Codex exits on stdin EOF, or is killed 10 s later
-  (`LINGER_KILL_MS`).
+  (`KILL_GRACE_MS`), and the run's events end only once Codex has exited. After the turn ends Codex
+  exits on stdin EOF, or is killed 10 s later (`LINGER_KILL_MS`). On macOS and Linux Codex runs in
+  its own process group; once it has exited, whatever it left running there (a backgrounded command,
+  a unified-exec session) gets SIGTERM, then SIGKILL 3 s later. On Windows `taskkill /T /F` ends the
+  tree only while Codex still runs.
+- **Windows `.cmd` installs** start through `cmd.exe /d /s /c "<line>"` with `app-server` (and the
+  probe's arguments) inside the quoted line, passed verbatim.
 - **Every approval goes to the client** (`approvalsReviewer: 'user'` on `thread/start`,
   `thread/resume` and `turn/start`): Codex's reviewer subagent never decides one.
 - **Codex web search is disabled** (`web_search: 'disabled'`) on every tier: it runs on the model
@@ -64,7 +69,8 @@ Approvals Codex asks for:
 
 | Codex request | Uncage |
 | --- | --- |
-| command execution | asks kind `shell` with the command |
+| command execution | asks kind `shell` with the command; under `read` declined without asking (it would run outside the read-only sandbox) |
+| command execution with a network context | asks kind `network` with `host` (also under `read`) |
 | file change | asks kind `edit` with the path; under `read` declined without asking |
 | MCP elicitation of a `uncage_site` tool call | accepted (the host already guards the call) |
 | other elicitations and requests Uncage does not handle (`requestUserInput`, dynamic tools, auth refresh, …) | declined or answered method-not-found, with a `warning` `unsupported_request`, never asked |
@@ -74,12 +80,16 @@ Approvals Codex asks for:
 | Tier | `sandbox` / `approvalPolicy` | `sandboxPolicy`, inner sandbox on | `sandboxPolicy`, inner sandbox off | `exact` |
 | --- | --- | --- | --- | --- |
 | `read` | `read-only` / `on-request` | `readOnly`, no network | `externalSandbox`, network restricted | no |
-| `write` | `workspace-write` / `on-request` | `workspaceWrite` on the workspace, network only when the site allows hosts | `externalSandbox` (network enabled only when the site allows hosts) | yes |
-| `grant` | `workspace-write` / `never` | as `write` | as `write` | yes |
+| `write` | `workspace-write` / `on-request` | `workspaceWrite` on the workspace, network only when the site allows hosts | `externalSandbox` (network enabled only when the site allows hosts) | no |
+| `grant` | `workspace-write` / `never` | as `write` | as `write` | no |
 
-`read` is not exact: with the inner sandbox off (an outer OS sandbox present) `externalSandbox` lets
-Codex write without asking, and read-only then rests on the outer sandbox (phase 4). Capabilities
-do not know the run's sandbox, so they report the least exact case. `danger-full-access` /
+No tier is exact. With a shared `CODEX_HOME` (the default; below) Codex applies the user's own
+config: the user's MCP servers can run tools without an elicitation, and an exec-policy `allow` rule
+can run a matching command outside the sandbox, neither asking Uncage. `capabilities().extensions`
+`.permissionsNote` says so. `read` is also not exact because with the inner sandbox off (an outer
+OS sandbox present) `externalSandbox` lets Codex write without asking, and read-only then rests on
+the outer sandbox (phase 4). Capabilities do not know the run's sandbox or isolation, so they report
+the least exact case. `danger-full-access` /
 `dangerFullAccess` are never sent.
 
 Under `on-request` Codex runs commands inside its sandbox without asking and asks only for

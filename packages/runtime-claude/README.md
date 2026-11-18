@@ -35,8 +35,11 @@ for per-site isolation)". A run that is not logged in ends `auth_required`.
   `exec.stateDir` is set), `CLAUDE_AGENT_SDK_CLIENT_APP` and the SDK's own protocol variables
   (`SDK_ENV_ADDITIONS`). Nothing else from the SDK's or the agent's environment reaches it.
 - **Cancel**: an abort interrupts Claude Code, then kills its process tree after 3 s
-  (`KILL_GRACE_MS`). After the terminal event Claude Code may finish writing its session; it is
-  killed if it is still running 10 s later (`LINGER_KILL_MS`).
+  (`KILL_GRACE_MS`); the run's events end only once Claude Code has exited. After the terminal
+  event Claude Code may finish writing its session; it is killed if it is still running 10 s later
+  (`LINGER_KILL_MS`). On macOS and Linux Claude Code runs in its own process group; once it has exited (by itself or
+  killed), whatever it left running there (a backgrounded shell command, a dev server) gets SIGTERM,
+  then SIGKILL 3 s later. On Windows `taskkill /T /F` ends the tree only while Claude Code still runs.
 - **Nothing is loaded from the workspace or the user's settings**: `settingSources: []` (no hooks,
   `CLAUDE.md`, MCP servers or permission rules from `.claude/`), the user's claude.ai MCP connectors
   are off (`disableClaudeAiConnectors`), and Claude Code's bundled skills are not offered
