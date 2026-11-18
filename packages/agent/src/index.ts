@@ -57,6 +57,11 @@ export {
   type DialogDeps,
   type ExecFn,
 } from './trust/confirm-dialog.js';
+export { discoverSite, type DiscoveredSite } from './pairing/discovery.js';
+export { PairError, type ConnectOptions, type ConnectResult, type PairErrorCode } from './pairing/connect.js';
+export { LOOPBACK_TIMEOUT_MS, connectLoopback } from './pairing/loopback.js';
+export { connectTicket } from './pairing/ticket.js';
+export { listSites, removeSite, sitesFile, type SiteEntry } from './pairing/sites.js';
 export { confirmGrant, pickConfirmMode, type ConfirmDeps, type ConfirmMode, type ConfirmOutcome } from './trust/confirm.js';
 export { importRuntime, type RuntimeSource } from './runtime/load.js';
 export { RuntimeRegistry } from './runtime/registry.js';
