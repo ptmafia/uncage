@@ -302,6 +302,21 @@ export function createFakeAcpAgent(o: FakeAcpOptions): AgentApp {
         await say(r.text);
         break;
       }
+      case 'plan-exit': {
+        // claude-agent-acp in plan mode (seen live, Task 9): the plan goes into an ExitPlanMode
+        // (`switch_mode`) permission request; when it is rejected the agent ends the turn cancelled.
+        const plan = '# Plan\n1. Create a.txt containing hi.';
+        const toolCall = { toolCallId: 'call_plan', title: 'Ready to code?', kind: 'switch_mode' as const, rawInput: { plan } };
+        await send({ sessionUpdate: 'tool_call', status: 'pending', ...toolCall });
+        const answer = await ask(toolCall);
+        if (answer === 'allow') {
+          await say('Leaving plan mode.');
+          break;
+        }
+        await send({ sessionUpdate: 'tool_call_update', toolCallId: toolCall.toolCallId, status: 'failed', content: [{ type: 'content', content: text('The user rejected the plan') }] });
+        stop = 'cancelled';
+        break;
+      }
       case 'unknown-native':
         await send({ sessionUpdate: 'agent_thought_chunk', content: text('Thinking natively.') });
         await send({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'fake', description: 'A native command' }] });

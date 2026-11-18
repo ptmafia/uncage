@@ -186,6 +186,20 @@ describe('acp runtime', () => {
     expect(second.filter((e) => e.type === 'message.completed').map((e) => (e as { text: string }).text)).toEqual(['remembered banana']);
   });
 
+  it('read tier: a declined plan-mode exit ends completed with the plan as the answer (seen live with claude-agent-acp)', async () => {
+    const c = contractContext({ approve: 'allow' });
+    const events = await collect(runtime().run(traced('plan-exit', { permission: 'read' }, { UNCAGE_FAKE_ACP_MODES: 'default,plan,acceptEdits' }), c));
+    expect(c.approvals).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'tool.failed', toolId: 'call_plan', declined: true }));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'warning', code: 'acp_plan_exit_declined' }));
+    const texts = events.flatMap((e) => (e.type === 'message.completed' ? [e.text] : []));
+    expect(texts.at(-1)).toBe('# Plan\n1. Create a.txt containing hi.');
+    expect(last(events)).toMatchObject({ type: 'run.ended', outcome: 'completed' });
+    // Outside the read tier a cancelled turn is still the agent giving up.
+    const w = await collect(runtime().run(traced('plan-exit', { permission: 'write' }, { UNCAGE_FAKE_ACP_MODES: 'default,plan,acceptEdits' }), contractContext({ approve: 'deny' })));
+    expect(last(w)).toMatchObject({ type: 'run.ended', outcome: 'failed', error: { code: 'runtime_error' } });
+  });
+
   it('the claude preset pins Claude Code\'s own rules through session _meta; only then are its tiers exact', async () => {
     const r = acpRuntimeFromPreset('claude', { command: fakeAcpCommand() });
     expect(await collect(r.run(traced('simple', { permission: 'read' }), contractContext()))).toContainEqual({ type: 'run.ended', outcome: 'completed' });

@@ -28,7 +28,7 @@ import type {
 import { killTree, resolveCommand } from '@uncage/protocol/node';
 import { CANCELLED, NO_ALLOW_ONCE_WARNING, permissionDecision, toPermissionResponse } from './approvals.js';
 import { siteMcpServer } from './bridge.js';
-import { createAcpMapper, runFailed } from './map.js';
+import { createAcpMapper, runFailed, withExtensions } from './map.js';
 import { ACP_PRESETS, acpPreset, CUSTOM_META, type AcpPreset } from './presets.js';
 import { AcpExitError, AcpProtocolError, initializeAgent, startAcpAgent, type AcpAgentProcess } from './process.js';
 import { toPromptBlocks, unsupportedAttachment } from './prompt.js';
@@ -597,6 +597,8 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
       );
 
       let warnedNoAllowOnce = false;
+      /** A read run declined the agent's request to leave plan mode (its plan, if it sent one). */
+      let declinedPlanExit: { plan: string | undefined } | undefined;
       for (;;) {
         const item = await queue.next();
         if (ctx.signal.aborted) return;
@@ -615,6 +617,11 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
               }
             } else if ('auto' in d) {
               if (d.auto === 'reject') map.markDeclined(id);
+              if (d.auto === 'reject' && input.permission === 'read' && (item.req.toolCall.kind ?? map.tool(id)?.kind) === 'switch_mode') {
+                const raw = item.req.toolCall.rawInput !== undefined ? item.req.toolCall.rawInput : map.tool(id)?.input;
+                const plan = (raw as { plan?: unknown } | null | undefined)?.plan;
+                declinedPlanExit = { plan: typeof plan === 'string' && plan.trim() !== '' ? plan : undefined };
+              }
               item.respond(toPermissionResponse(d.auto, item.req.options));
             } else {
               const respond = item.respond;
@@ -647,6 +654,22 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
           case 'stop': {
             const stopReason = item.response.stopReason;
             const events = map.finish(stopReason);
+            if (stopReason === 'cancelled' && declinedPlanExit) {
+              // Plan mode's answer is the plan: claude-agent-acp ends the turn once leaving plan mode is
+              // declined (seen live, Task 9). The read run completes with the plan as its last message.
+              for (const e of events) yield e;
+              const plan = declinedPlanExit.plan;
+              if (plan !== undefined) {
+                const messageId = randomUUID();
+                yield { type: 'message.started', messageId };
+                yield { type: 'message.delta', messageId, text: plan };
+                yield { type: 'message.completed', messageId, text: plan };
+              }
+              yield { type: 'warning', code: 'acp_plan_exit_declined', message: `${o.displayName} asked to leave plan mode; a read run stays in it` };
+              const [first, ...rest] = withExtensions({ type: 'run.ended', outcome: 'completed' }, map.usage && { usage: map.usage });
+              if (rest.length > 0) yield first!;
+              return yield end(rest.at(-1) ?? first!);
+            }
             if (stopReason === 'cancelled') {
               // Not cancelled by Uncage (that path returned above): the agent gave up on its own.
               for (const e of events) yield e;
