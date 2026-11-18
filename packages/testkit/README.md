@@ -19,9 +19,12 @@ Contract suites and test doubles for the Uncage 1.0 delivery kernel (private, wo
   `UNCAGE_FAKE_RECORD`). `src/runtime.contract.test.ts` runs it against `fakeRuntime`.
 - `fakeCodexCommand()` / `fakeAcpCommand()`: the scripted `codex` (app-server protocol of
   codex-cli 0.170.0, types in `src/fake-codex/protocol.ts`) and ACP v1 agent, as `node` + the built
-  script. They play the same scenario words (`simple`, `approval`, `site-tool`, `slow`, `crash`,
-  `shell`, `unknown-native`, `remember <w>` / `recall`, `not-logged-in`); their `UNCAGE_FAKE_*` env
-  knobs are listed at the top of each `server.ts`.
+  script. They play the same scenario words (`simple`, `background`, `approval`, `site-tool`,
+  `slow`, `crash`, `shell`, `unknown-native`, `remember <w>` / `recall`, `not-logged-in`); their
+  `UNCAGE_FAKE_*` env knobs are listed at the top of each `server.ts`. In `background` and `slow`
+  the backend starts a child it leaves running in its process group (`childPids` in its
+  observation); the contract requires that child, like the backend, to be gone after the run
+  (POSIX).
 
 - `runtimeLiveSuite(name, make, opts)` / `liveAgentE2e(name, specifier, opts)`: the live suite each runtime
   package runs against its real backend (`src/*.live.test.ts`, `pnpm --filter <runtime> live`).

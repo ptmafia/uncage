@@ -35,7 +35,12 @@ Node helpers the runtime adapters share (`dist/node.js`; the root never imports 
   set, exactly `env` (never merged with `process.env`), no shell, and on POSIX in its own process
   group;
 - `killTree(child, graceMs)`: SIGTERM to the process group (Windows: `taskkill /T /F`), SIGKILL after
-  `graceMs`;
+  `graceMs`; `killTreeAfter(child, ms)`: `killTree` after `ms` unless the child exits first, and once
+  it exited, `reapGroup(child)`: SIGTERM to what it left in its POSIX process group, SIGKILL 3 s
+  later (Windows: nothing; `taskkill /T` reaches the tree only while the leader runs);
+  `waitExit(child, ms)`; the shared timings `KILL_GRACE_MS` (3 s) and `LINGER_KILL_MS` (10 s);
+- a `cmd.exe /d /s /c "<line>"` spec (`isCmdLine`) is spawned with `windowsVerbatimArguments`, and
+  `withArgs(spec, args)` appends arguments inside that quoted line;
 - `materializeSkills(root, skills)`: writes site skills under a caller-chosen root (a run's scratch
   dir), neutralized, symlink-safe, all validated before anything is written;
 - shell-free command resolution: `findCommand`, `resolveCommand` (Windows npm shims run as
