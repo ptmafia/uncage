@@ -17,3 +17,13 @@ export function agentDir(home: string): string {
 export function siteDir(home: string, key: string): string {
   return join(agentDir(home), 'sites', key);
 }
+
+/** A site's workspace (the cwd of its runs): `<home>/Uncage/<key>`. */
+export function workspaceDir(home: string, key: string): string {
+  return join(home, 'Uncage', key);
+}
+
+/** A runtime's per-site native state (isolated runs): `<home>/.uncage/runtime-state/<key>/<runtimeId>`. */
+export function runtimeStateDir(home: string, key: string, runtimeId: string): string {
+  return join(agentDir(home), 'runtime-state', key, runtimeId);
+}

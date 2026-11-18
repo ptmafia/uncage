@@ -2,7 +2,16 @@
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MAX_EXTENSIONS_BYTES, type RuntimeEvent, type ToolDescriptor } from '@uncage/protocol';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {
+  MAX_EXTENSIONS_BYTES,
+  type RunInput,
+  type RuntimeCapabilities,
+  type RuntimeEvent,
+  type SiteMcpEndpoint,
+  type ToolDescriptor,
+} from '@uncage/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuditLog, readAudit } from '../audit.js';
 import { unrestrictedGrantGuard, type GrantGuard } from '../grants.js';
@@ -11,10 +20,13 @@ import type { OutgoingReport } from '../outbox.js';
 import { SiteState } from '../state.js';
 import type { RunEnvironment } from './environment.js';
 import { MAX_TOOL_INPUT_BYTES, RuntimeHost, innerSandboxFor, type StartRunArgs } from './host.js';
+import { processCommand } from '../commands.js';
+import { silentLogger } from '../logger.js';
 import { RuntimeRegistry } from './registry.js';
 import { TEST_CAPABILITIES, scriptedRuntime, stubEnvironment, type Script } from './test-support.js';
 
-const scripted = (id: string, script: Script) => scriptedRuntime(id, script);
+const scripted = (id: string, script: Script, caps?: RuntimeCapabilities) =>
+  scriptedRuntime(id, script, caps ? { capabilities: async () => caps } : {});
 type Scripted = ReturnType<typeof scripted>;
 
 /** A promise the test resolves by hand. */
@@ -912,5 +924,165 @@ describe('RuntimeHost', () => {
     expect(innerSandboxFor(caps('standalone-only'), false)).toBe(true);
     expect(innerSandboxFor(caps('standalone-only'), true)).toBe(false);
     expect(innerSandboxFor(caps('none'), false)).toBe(false);
+  });
+
+  it('shell none hides a runtime that cannot enforce it and refuses its sessions', async () => {
+    const weak = scripted('weak', async function* () {}, { ...TEST_CAPABILITIES, enforcement: { ...TEST_CAPABILITIES.enforcement, shellNone: false } });
+    const strong = scripted('strong', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const stub = await stubEnvironment();
+    const environment: RunEnvironment = { ...stub, siteShell: () => 'none', isolation: (m) => (m.id === 'strong' ? 'isolated' : 'shared') };
+    const h = await setup([weak, strong], { environment });
+    const message = 'runtime "weak" cannot enforce shell: none';
+    expect(h.host.describeRuntimes()).toEqual([
+      expect.objectContaining({ id: 'weak', available: false, reason: message, isolation: 'shared' }),
+      expect.objectContaining({ id: 'strong', available: true, isolation: 'isolated' }),
+    ]);
+    expect(h.host.runtimeError('weak')).toEqual({ code: 'runtime_unavailable', message });
+    expect(h.host.runtimeError('strong')).toBeNull();
+    const base = { commandId: 'c', sessionId: 's', runId: 'r', prompt: 'p', permission: 'read' as const, tools: [], settings: {}, skills: [] };
+    expect(h.host.startRun({ ...base, runtime: 'weak' })).toEqual({ ok: false, error: { code: 'runtime_unavailable', message } });
+    expect(h.host.startRun({ ...base, runtime: 'strong' }).ok).toBe(true);
+
+    const reports: unknown[] = [];
+    const sink = { enqueue: async (r: unknown) => reports.push(r) };
+    const deps = { host: h.host, state: h.state, sink, guard: unrestrictedGrantGuard(), audit: undefined as never, logger: silentLogger };
+    const at = new Date().toISOString();
+    await processCommand({ seq: 1, id: 'cs1', op: 'createSession', args: { sessionId: 's9', runtime: 'weak' }, at }, deps);
+    expect(reports).toEqual([expect.objectContaining({ kind: 'commandResult', ok: false, error: { code: 'runtime_unavailable', message } })]);
+    expect(h.state.session('s9')).toBeUndefined();
+    // Workspace shell: the same runtime is available.
+    const h2 = await setup([weak]);
+    expect(h2.host.describeRuntimes()).toEqual([expect.objectContaining({ id: 'weak', available: true, isolation: 'shared' })]);
+  });
+
+  it('a prepared proxy reaches the run env with NO_PROXY for loopback', async () => {
+    const rt = scripted('fake', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const stub = await stubEnvironment();
+    const environment: RunEnvironment = {
+      ...stub,
+      prepare: async (a) => ({ ...(await stub.prepare(a)), env: { PATH: '/bin' }, proxy: { url: 'http://127.0.0.1:9' } }),
+    };
+    const h = await setup([rt], { environment });
+    await h.start();
+    await h.ended();
+    expect(rt.inputs[0]?.exec.env).toEqual({
+      PATH: '/bin',
+      HTTPS_PROXY: 'http://127.0.0.1:9',
+      HTTP_PROXY: 'http://127.0.0.1:9',
+      NO_PROXY: '127.0.0.1,localhost',
+    });
+  });
+
+  describe('site MCP', () => {
+    const MCP_CAPS: RuntimeCapabilities = { ...TEST_CAPABILITIES, siteTools: 'mcp-http' };
+
+    async function mcpClient(ep: SiteMcpEndpoint) {
+      const client = new Client({ name: 'backend', version: '1' });
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(ep.url), { requestInit: { headers: { authorization: `Bearer ${ep.token}` } } }),
+      );
+      return client;
+    }
+
+    it('the run gets siteTools.mcp only for mcp-http runtimes with offered tools', async () => {
+      const done: Script = async function* () {
+        yield { type: 'run.ended', outcome: 'completed' };
+      };
+      const mcp = scripted('mcp', done, MCP_CAPS);
+      const inproc = scripted('inproc', done);
+      const h = await setup([mcp, inproc]);
+      await h.start({ runId: 'r1', runtime: 'mcp', tools: [tool('t')] });
+      await h.ended('r1');
+      await h.start({ runId: 'r2', sessionId: 's2', runtime: 'mcp', tools: [] });
+      await h.ended('r2');
+      await h.start({ runId: 'r3', sessionId: 's3', runtime: 'inproc', tools: [tool('t')] });
+      await h.ended('r3');
+      const ep = mcp.inputs[0]?.siteTools.mcp;
+      expect(ep).toEqual({ name: 'site', url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/), token: expect.any(String) });
+      expect(mcp.inputs[1]?.siteTools.mcp).toBeNull();
+      expect(inproc.inputs[0]?.siteTools.mcp).toBeNull();
+      // Closed with the run.
+      await expect(fetch(ep!.url, { method: 'POST' })).rejects.toThrow();
+    });
+
+    it('site MCP: a call goes through callSiteTool (guard, confirmation, audit)', async () => {
+      const results: unknown[] = [];
+      const rt = scripted(
+        'mcp',
+        async function* (input: RunInput) {
+          const client = await mcpClient(input.siteTools.mcp!);
+          results.push((await client.listTools()).tools.map((t) => t.name));
+          results.push(await client.callTool({ name: 'buy', arguments: { sku: 1 } }));
+          results.push(await client.callTool({ name: 'secret', arguments: {} }));
+          results.push(await client.callTool({ name: 'unoffered', arguments: {} }));
+          await client.close();
+          yield { type: 'run.ended', outcome: 'completed' };
+        },
+        MCP_CAPS,
+      );
+      const guard: GrantGuard = {
+        check: async (_site, action) =>
+          action.kind === 'siteTool' && action.name === 'secret'
+            ? { allow: false, grantRef: null, code: 'grant_denied', message: 'no secrets' }
+            : { allow: true, grantRef: 'g1' },
+      };
+      const h = await setup([rt], { guard });
+      await h.start({ tools: [tool('buy', { description: 'Buy', requiresConfirmation: true }), tool('secret')] });
+      await h.host.decide({ approvalId: (await h.approval()).id, decision: 'allow' });
+      const call = await vi.waitFor(() => {
+        const c = h.reports.find((r) => r.kind === 'toolCall');
+        expect(c).toBeDefined();
+        return c as Extract<OutgoingReport, { kind: 'toolCall' }>;
+      });
+      expect(call).toMatchObject({ name: 'buy', input: { sku: 1 }, runId: 'r1' });
+      h.host.toolResult({ toolCallId: call.toolCallId, ok: true, result: { order: 7 } });
+      await h.ended();
+      expect(results).toEqual([
+        ['buy', 'secret'],
+        { content: [{ type: 'text', text: '{"order":7}' }] },
+        { content: [{ type: 'text', text: 'grant_denied: no secrets' }], isError: true },
+        { content: [{ type: 'text', text: 'tool_not_offered: tool "unoffered" was not offered to this run' }], isError: true },
+      ]);
+      expect(h.types().at(-1)).toBe('run.completed');
+      const audits = (await h.auditEntries()).map((e) => [e.action, e.decision]);
+      expect(audits).toEqual(
+        expect.arrayContaining([
+          ['tool.buy', 'allow'],
+          ['runtime.site', 'allow'],
+          ['approval.decide', 'allow'],
+          ['tool.secret', 'deny'],
+          ['tool.unoffered', 'deny'],
+        ]),
+      );
+    });
+
+    it('cancel during an MCP site tool call answers an error and closes the server', async () => {
+      let answer: unknown;
+      let endpoint: SiteMcpEndpoint | undefined;
+      const rt = scripted(
+        'mcp',
+        async function* (input: RunInput, ctx) {
+          endpoint = input.siteTools.mcp!;
+          const client = await mcpClient(endpoint);
+          answer = await client.callTool({ name: 'slow', arguments: {} });
+          await client.close().catch(() => {});
+          if (ctx.signal.aborted) return;
+          yield { type: 'run.ended', outcome: 'completed' };
+        },
+        MCP_CAPS,
+      );
+      const h = await setup([rt], { cancelGraceMs: 10_000 });
+      await h.start({ tools: [tool('slow')] });
+      await vi.waitFor(() => expect(h.reports.some((r) => r.kind === 'toolCall')).toBe(true));
+      h.host.cancelRun('r1');
+      await h.ended();
+      await vi.waitFor(() => expect(answer).toEqual({ content: [{ type: 'text', text: 'run_ended: the run has ended' }], isError: true }));
+      expect(h.terminal()).toEqual(['run.cancelled']);
+      await expect(fetch(endpoint!.url, { method: 'POST' })).rejects.toThrow();
+    });
   });
 });

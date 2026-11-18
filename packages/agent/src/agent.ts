@@ -4,6 +4,7 @@ import pkg from '../package.json' with { type: 'json' };
 import type { GrantGuard } from './grants.js';
 import { silentLogger, type AgentLogger } from './logger.js';
 import { siteKey } from './paths.js';
+import { defaultRunEnvironment, type RunEnvironment } from './runtime/environment.js';
 import type { RuntimeSource } from './runtime/load.js';
 import { RuntimeRegistry } from './runtime/registry.js';
 import { SiteLink, type SiteLinkOptions, type SiteOptions, type SiteStatus } from './site-link.js';
@@ -18,6 +19,11 @@ export type AgentOptions = {
   sites: SiteOptions[];
   runtimes: RuntimeSource[];
   grants: GrantGuard;
+  /**
+   * Where runs execute (workspace, scratch and state dirs, child environment, shell, sandbox).
+   * Default `defaultRunEnvironment({ home })`; phase 4 builds one from the grant and the sandbox.
+   */
+  environment?: RunEnvironment;
   /** Default `os.hostname()`. */
   name?: string;
   /** Default `${process.platform} ${os.release()}`. */
@@ -58,6 +64,7 @@ export function createAgent(opts: AgentOptions): Agent {
   const logger = opts.logger ?? silentLogger;
   const home = opts.home ?? homedir();
   const registry = new RuntimeRegistry(opts.runtimes, logger);
+  const environment = opts.environment ?? defaultRunEnvironment({ home });
   const hello = {
     agentVersion: opts.agentVersion ?? AGENT_VERSION,
     name: opts.name ?? hostname(),
@@ -69,6 +76,7 @@ export function createAgent(opts: AgentOptions): Agent {
         site,
         home,
         registry,
+        environment,
         guard: opts.grants,
         hello,
         logger,

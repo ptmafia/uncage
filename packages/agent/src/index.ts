@@ -1,5 +1,5 @@
 export { silentLogger, type AgentLogger } from './logger.js';
-export { agentDir, siteDir, siteKey } from './paths.js';
+export { agentDir, runtimeStateDir, siteDir, siteKey, workspaceDir } from './paths.js';
 export { SiteState, type SessionRef } from './state.js';
 export { AuditLog, readAudit, type AuditEntry } from './audit.js';
 export {
@@ -30,7 +30,14 @@ export {
 } from './grants.js';
 export { importRuntime, type RuntimeSource } from './runtime/load.js';
 export { RuntimeRegistry } from './runtime/registry.js';
-export type { RunEnvironment, PreparedExec, PrepareArgs } from './runtime/environment.js';
+export {
+  BASE_ENV_ALLOW,
+  defaultRunEnvironment,
+  type RunEnvironment,
+  type PreparedExec,
+  type PrepareArgs,
+} from './runtime/environment.js';
+export { startSiteMcpServer } from './runtime/site-mcp.js';
 export {
   RuntimeHost,
   type ReportSink,

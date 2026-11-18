@@ -397,7 +397,8 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
     expect(s.a.runtimes()).toEqual(expected);
     if (transport === 'http') {
       await vi.waitFor(() => expect(helloBodies.length).toBeGreaterThan(0), WAIT);
-      expect(helloBodies[0]!.runtimes).toEqual(expected);
+      // The hello also says whether each loaded runtime's state is per site (no credential env here: shared).
+      expect(helloBodies[0]!.runtimes).toEqual([expected[0], { ...expected[1], isolation: 'shared' }]);
     }
 
     const broken = await s.createSession('broken');

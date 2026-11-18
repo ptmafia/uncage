@@ -15,6 +15,7 @@ import {
   type RuntimeCapabilities,
   type RuntimeEvent,
   type RuntimeInfo,
+  type SiteMcpEndpoint,
   type SiteToolOutcome,
   type SkillSpec,
   type ToolDescriptor,
@@ -26,6 +27,7 @@ import type { OutgoingReport } from '../outbox.js';
 import type { SiteState } from '../state.js';
 import type { PreparedExec, RunEnvironment } from './environment.js';
 import type { RuntimeRegistry } from './registry.js';
+import { startSiteMcpServer } from './site-mcp.js';
 
 /** Where the host puts its reports (the site's `Outbox`). */
 export type ReportSink = { enqueue(r: OutgoingReport): Promise<number> };
@@ -76,6 +78,8 @@ type ActiveRun = {
   toolCalls: Set<string>;
   /** The run's environment, once prepared (cleaned up after the terminal event). */
   prepared?: PreparedExec;
+  /** The run's site MCP server (`mcp-http` runtimes with offered tools), closed at the terminal event. */
+  mcp?: { close(): Promise<void> };
   /** Next `chunkIndex` per message id. */
   chunks: Map<string, number>;
   /** An `extensions_dropped` warning was reported for this run. */
@@ -175,9 +179,29 @@ export class RuntimeHost {
     this.now = o.now ?? (() => new Date());
   }
 
-  /** The runtimes as this site sees them (what `hello.runtimes` carries). */
+  /**
+   * The runtimes as this site sees them (what `hello.runtimes` carries): each loaded runtime with its
+   * state `isolation`, and unavailable (shown, never degraded, §6.4) when the site's shell is `none`
+   * and the runtime cannot enforce it.
+   */
   describeRuntimes(): RuntimeInfo[] {
-    return this.registry.describe();
+    return this.registry.describe().map((info) => {
+      const entry = this.registry.get(info.id);
+      if (!entry) return info;
+      const out: RuntimeInfo = { ...info, isolation: this.environment.isolation(entry.runtime.meta) };
+      const gated = this.shellGate(info.id, entry.caps);
+      if (gated) {
+        out.available = false;
+        out.reason = gated.message;
+      }
+      return out;
+    });
+  }
+
+  /** `runtime_unavailable` when this site's shell is `none` and the runtime cannot enforce it. */
+  private shellGate(id: string, caps: RuntimeCapabilities): ErrorBody | null {
+    if (this.environment.siteShell(this.site) !== 'none' || caps.enforcement.shellNone) return null;
+    return { code: 'runtime_unavailable', message: `runtime "${id}" cannot enforce shell: none` };
   }
 
   /**
@@ -270,6 +294,8 @@ export class RuntimeHost {
   startRun(a: StartRunArgs): { ok: true; launch: () => void } | { ok: false; error: ErrorBody } {
     const entry = this.registry.get(a.runtime);
     if (!entry) return { ok: false, error: this.runtimeError(a.runtime) ?? unavailableRuntime(a.runtime, 'unavailable') };
+    const gated = this.shellGate(a.runtime, entry.caps);
+    if (gated) return { ok: false, error: gated };
     if (this.runs.has(a.runId)) {
       return { ok: false, error: { code: 'invalid_request', message: `run ${a.runId} is already active` } };
     }
@@ -291,7 +317,8 @@ export class RuntimeHost {
 
   /** Why runtime `id` cannot run (`runtime_unavailable`), or null when it is loaded and available. */
   runtimeError(id: string): ErrorBody | null {
-    if (this.registry.get(id)) return null;
+    const entry = this.registry.get(id);
+    if (entry) return this.shellGate(id, entry.caps);
     const info = this.registry.describe().find((r) => r.id === id);
     return unavailableRuntime(id, info ? (info.reason ?? 'unavailable') : 'not installed on this machine');
   }
@@ -462,12 +489,39 @@ export class RuntimeHost {
       return;
     }
 
+    let mcp: SiteMcpEndpoint | null = null;
+    if (caps.siteTools === 'mcp-http' && a.tools.length > 0) {
+      try {
+        const server = await startSiteMcpServer({
+          tools: a.tools,
+          call: (name, toolInput) => this.callSiteTool(run, name, toolInput),
+          signal: run.ac.signal,
+          logger: this.logger,
+        });
+        run.mcp = server;
+        mcp = { name: server.name, url: server.url, token: server.token };
+      } catch (e) {
+        this.logger.error('could not start the site MCP server', { runId: run.runId, error: errMessage(e) });
+        await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: 'could not start the site tool server' }));
+        return;
+      }
+      if (run.ended) return;
+      if (run.cancelled) {
+        await this.finish(run, CANCELLED(run.runId));
+        return;
+      }
+    }
+
     const nativeRef = this.state.session(run.sessionId)?.nativeRef;
+    // The loopback site MCP server must stay reachable past the proxy.
+    const env = prepared.proxy
+      ? { ...prepared.env, HTTPS_PROXY: prepared.proxy.url, HTTP_PROXY: prepared.proxy.url, NO_PROXY: '127.0.0.1,localhost' }
+      : prepared.env;
     const exec: RunExec = {
       workspace: prepared.workspace,
       scratchDir: prepared.scratchDir,
       stateDir: prepared.stateDir,
-      env: prepared.env,
+      env,
       shell: prepared.shell,
       network: prepared.network,
       proxy: prepared.proxy,
@@ -479,7 +533,7 @@ export class RuntimeHost {
       runId: run.runId,
       prompt: a.prompt,
       attachments: [],
-      siteTools: { tools: a.tools, mcp: null },
+      siteTools: { tools: a.tools, mcp },
       skills: a.skills,
       permission: run.permission,
       settings: a.settings,
@@ -752,6 +806,11 @@ export class RuntimeHost {
     run.cut.abort();
     run.done = (async () => {
       await this.report(run, terminal.type, terminal.payload);
+      if (run.mcp) {
+        await run.mcp.close().catch((e: unknown) => {
+          this.logger.error('could not close the site MCP server', { runId: run.runId, error: errMessage(e) });
+        });
+      }
       if (run.prepared) await this.cleanup(run.runId, run.prepared);
       try {
         await this.state.removeRun(run.runId);

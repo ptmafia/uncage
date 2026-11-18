@@ -6,7 +6,7 @@ import type { GrantGuard } from './grants.js';
 import type { AgentLogger } from './logger.js';
 import { Outbox, type OutgoingReport } from './outbox.js';
 import { siteDir, siteKey } from './paths.js';
-import { basicRunEnvironment, type RunEnvironment } from './runtime/environment.js';
+import { defaultRunEnvironment, type RunEnvironment } from './runtime/environment.js';
 import { RuntimeHost, type ReportSink } from './runtime/host.js';
 import type { RuntimeRegistry } from './runtime/registry.js';
 import { SiteState } from './state.js';
@@ -37,7 +37,7 @@ export type SiteLinkOptions = {
   home: string;
   /** Shared by every site; must be loaded before `start()`. */
   registry: RuntimeRegistry;
-  /** Where runs execute. Default `basicRunEnvironment({ home })`. */
+  /** Where runs execute. Default `defaultRunEnvironment({ home })`. */
   environment?: RunEnvironment;
   guard: GrantGuard;
   hello: Omit<AgentHelloRequest, 'runtimes' | 'protocol'>;
@@ -180,7 +180,7 @@ export class SiteLink {
       site: this.key,
       siteKey: this.key,
       registry: this.o.registry,
-      environment: this.o.environment ?? basicRunEnvironment({ home: this.o.home }),
+      environment: this.o.environment ?? defaultRunEnvironment({ home: this.o.home }),
       guard: this.o.guard,
       audit: this.audit,
       state: this.state,
@@ -188,6 +188,10 @@ export class SiteLink {
       logger,
     });
     this.deps = { host: this.host, state: this.state, sink, guard: this.o.guard, audit: this.audit, logger };
+    for (const r of this.host.describeRuntimes()) {
+      // `shared`: the runtime uses the user's own native state, visible across sites (§6.4, C9).
+      if (r.isolation) logger.info('runtime: state isolation', { site: this.key, runtime: r.id, isolation: r.isolation, available: r.available });
+    }
 
     for (const { runId, sessionId } of this.state.activeRuns()) {
       logger.warn('run left over by a previous agent process; reporting it incomplete', { site: this.key, runId });
