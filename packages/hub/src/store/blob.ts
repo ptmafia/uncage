@@ -1,7 +1,14 @@
 import type { SqlPool } from './types.js';
 import type { Tables } from './sql.js';
 
-/** Content-addressed byte storage, keyed by lowercase hex SHA-256. All methods are idempotent. */
+/**
+ * Content-addressed byte storage, keyed by lowercase hex SHA-256. All methods are idempotent.
+ *
+ * Never call `HubStore.blobs` from inside `store.tx(...)`: the default store runs on the pool, and on a
+ * single-connection pool (PGlite, or a size-1 pg pool) that waits for the transaction's own connection
+ * and hangs. Put the bytes first, then record them in a tx; or, inside a tx, use `HubTx.blobs`, which
+ * runs on the transaction's connection and commits or rolls back with it.
+ */
 export type BlobStore = {
   put(bytes: Uint8Array): Promise<{ sha256: string; bytes: number }>;
   get(sha256: string): Promise<Uint8Array | null>;
@@ -39,7 +46,8 @@ export function sqlBlobStore(pool: Pick<SqlPool, 'query'>, t: Tables, now: () =>
       const v = rows[0]?.bytes;
       if (v === undefined || v === null) return null;
       // pg returns a Buffer, PGlite a Uint8Array: hand out a plain Uint8Array either way.
-      return v instanceof Uint8Array ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : new Uint8Array(v as ArrayBuffer);
+      // A copy: a pg Buffer may be a view into a shared pool slab.
+      return v instanceof Uint8Array ? Uint8Array.from(v) : new Uint8Array(v as ArrayBuffer);
     },
     async has(sha256) {
       if (!HEX.test(sha256)) return false;

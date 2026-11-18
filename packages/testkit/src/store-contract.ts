@@ -1,4 +1,5 @@
 import type { ApprovalRecord, FileRecord, HubStore, HubTx, MachineRecord, RunRecord, SessionRecord, ToolCallRecord } from '@uncage/hub';
+import { sha256Hex } from '@uncage/hub';
 import type { HubEvent, RuntimeView } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -694,6 +695,28 @@ export function hubStoreContract(make: StoreFactory): void {
       const all = Uint8Array.from({ length: 256 }, (_, i) => i);
       const { sha256 } = await store.blobs.put(all);
       expect(Array.from((await store.blobs.get(sha256))!)).toEqual(Array.from(all));
+    });
+    it('tx.blobs works inside a transaction (no deadlock), commits and rolls back with it', async () => {
+      await seed();
+      await store.tx((t) => t.insertFile(fileFixture({ chunks: 1 })));
+      const chunk = bytes('chunk');
+      // Bytes and the chunk row in one tx: the shape of an agent chunk upload.
+      const { sha256 } = await store.tx(async (t) => {
+        const put = await t.blobs.put(chunk);
+        await t.putFileChunk('f1', 0, put.sha256);
+        expect(await t.blobs.has(put.sha256)).toBe(true);
+        return put;
+      });
+      expect(await store.blobs.has(sha256)).toBe(true);
+      const rolled = bytes('rolled back');
+      await expect(
+        store.tx(async (t) => {
+          await t.blobs.put(rolled);
+          throw new Error('abort');
+        }),
+      ).rejects.toThrow('abort');
+      const rolledSha = await sha256Hex(rolled);
+      expect(await store.blobs.has(rolledSha)).toBe(false);
     });
     it('blob get of unknown sha is null', async () => {
       expect(await store.blobs.get('0'.repeat(64))).toBeNull();

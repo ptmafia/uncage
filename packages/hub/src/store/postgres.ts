@@ -197,6 +197,7 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
     (await c.query<Row>(text, params)).rows.map(map);
 
   return {
+    blobs: sqlBlobStore(c, t),
     async savepoint(fn) {
       const name = `uncage_sp_${++savepoints}`;
       await c.query(`SAVEPOINT ${name}`);

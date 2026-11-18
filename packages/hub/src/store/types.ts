@@ -242,6 +242,12 @@ export interface HubTx {
    */
   listRunnableToolCalls(machineId: string, now: string, limit?: number): Promise<ToolCallRecord[]>;
 
+  /**
+   * The default blob table on this transaction's connection (committed or rolled back with it). Use this,
+   * never `HubStore.blobs`, inside `store.tx`. An S3 `blobs` override has no tx handle: write it before the tx.
+   */
+  readonly blobs: BlobStore;
+
   /** Inserts the file unless its id or its (session, idempotency key) exists (then nothing changes). */
   insertFile(f: FileRecord): Promise<'inserted' | 'exists'>;
   getFile(id: string): Promise<FileRecord | null>;
@@ -258,7 +264,7 @@ export interface HubTx {
 export interface HubStore {
   /** True when several hub nodes can share this store (Postgres); false for a single-node store (PGlite). */
   readonly shared: boolean;
-  /** Where file bytes live. Default: a Postgres `bytea` table in this database; `createHub({ blobs })` overrides. */
+  /** Where file bytes live. Never call it inside `store.tx` (hangs on one-connection pools): use `HubTx.blobs`. Default: a Postgres `bytea` table in this database; `createHub({ blobs })` overrides. */
   readonly blobs: BlobStore;
   tx<T>(fn: (t: HubTx) => Promise<T>): Promise<T>;
   close(): Promise<void>;

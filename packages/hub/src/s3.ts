@@ -85,7 +85,10 @@ export type S3BlobStoreOptions = {
   secretAccessKey: string;
   /** Key prefix; objects are stored at `<prefix><sha256>`. Default none. */
   prefix?: string;
-  /** Default: global `fetch`. */
+  /**
+   * Note: `has` needs `s3:ListBucket` on the bucket; without it S3 answers a missing key with 403 and `has` throws.
+   * Default: global `fetch`.
+   */
   fetch?: typeof fetch;
 };
 
@@ -93,9 +96,9 @@ export function createS3BlobStore(o: S3BlobStoreOptions): BlobStore {
   const doFetch = o.fetch ?? ((input, init) => fetch(input, init));
   const base = o.endpoint.replace(/\/+$/, '');
   const urlFor = (sha: string): string => `${base}/${uriEncode(o.bucket)}/${(o.prefix ?? '').split('/').map(uriEncode).join('/')}${sha}`;
-  const call = async (method: string, sha: string, body?: Uint8Array): Promise<Response> => {
+  const call = async (method: string, sha: string, body?: Uint8Array, bodySha?: string): Promise<Response> => {
     const url = urlFor(sha);
-    const payload = await sha256Hex(body ?? new Uint8Array(0));
+    const payload = bodySha ?? (await sha256Hex(body ?? new Uint8Array(0)));
     const headers = await signV4({
       method,
       url,
@@ -117,7 +120,7 @@ export function createS3BlobStore(o: S3BlobStoreOptions): BlobStore {
   return {
     async put(bytes) {
       const sha256 = await sha256Hex(bytes);
-      const res = await call('PUT', sha256, bytes);
+      const res = await call('PUT', sha256, bytes, sha256);
       if (!res.ok) await fail('put', res);
       await res.body?.cancel().catch(() => undefined);
       return { sha256, bytes: bytes.byteLength };
