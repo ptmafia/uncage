@@ -239,6 +239,9 @@ describe('SiteLink', () => {
     const sessionId = await readySession(th);
     const runId = await startRun(th, sessionId);
     await expect.poll(runState(th, runId), poll).toBe('running');
+    // `running` is the run.started report, sent before the environment is prepared: wait until the
+    // runtime really has the run, else the crash lands before it and there is nothing to not re-run.
+    await expect.poll(() => rt.calls, poll).toBe(1);
     await l1.abandon();
 
     // The cursor goes back (as after a hub log reset): the startRun is delivered again.
@@ -251,7 +254,8 @@ describe('SiteLink', () => {
     const incomplete = (await th.events(sessionId)).filter((e) => e.type === 'run.incomplete');
     expect(incomplete).toHaveLength(1);
     expect(incomplete[0]!.payload).toMatchObject({ runId, reason: 'agent_restarted', droppedReports: 0 });
-    await new Promise((r) => setTimeout(r, 300));
+    // The redelivered startRun has been handled (skipped as already processed): the cursor is past it again.
+    await expect.poll(async () => (await SiteState.open(siteDir(home, siteKey(HUB_URL)))).commandCursor, poll).toBe(2);
     expect(rt.calls).toBe(1);
     expect(l2.status().activeRuns).toBe(0);
   });
@@ -392,8 +396,9 @@ describe('SiteLink', () => {
     await expect.poll(() => l.status().state, poll).toBe('online');
     await th.store.tx((t) => t.appendCommand('m1', { id: 'revoke:1', op: 'revoke', args: {}, at: new Date().toISOString() }));
     await expect.poll(() => l.status().state, poll).toBe('revoked');
-    const audit = await readAudit(join(siteDir(home, siteKey(HUB_URL)), 'audit.jsonl'));
-    expect(audit.map((e) => e.action)).toEqual(['command.revoke', 'site.revoked']);
+    // The state turns `revoked` first; `site.revoked` is audited once the runs are stopped.
+    const audit = join(siteDir(home, siteKey(HUB_URL)), 'audit.jsonl');
+    await expect.poll(async () => (await readAudit(audit)).map((e) => e.action), poll).toEqual(['command.revoke', 'site.revoked']);
   });
 
   it('incompatible stops the link', async () => {
