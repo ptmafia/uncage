@@ -28,11 +28,20 @@ const port = (p: number): string => {
  * `sh` passes every variable of its environment to landrun by name (`--env NAME`, which copies the
  * value from landrun's own environment): landrun passes none by default, and the run's environment
  * is only final when the runtime adapter spawns (it adds its own variables). Values never reach
- * argv. A name is any `export -p` line's identifier; a multi-line value that mimics such a line can
- * only add the name of an unset variable.
+ * argv. Names come from `export -p`, parsed by `sh` itself (no program from the run's `PATH`); only
+ * plain identifiers are passed. A multi-line value that mimics an `export X=` line can only add
+ * the name of an unset variable.
  */
-export const LANDRUN_ENV_SCRIPT =
-  'L=$1; shift; f=; for n in $(export -p | sed -n "s/^export \\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p"); do f="$f --env $n"; done; exec "$L" $f "$@"';
+export const LANDRUN_ENV_SCRIPT = [
+  'L=$1; shift; f=',
+  'while IFS= read -r line; do',
+  '  case $line in "export "*) n=${line#export }; n=${n%%=*};',
+  "    case $n in ''|[0-9]*|*[!A-Za-z0-9_]*) ;; *) f=\"$f --env $n\";; esac;; esac",
+  'done <<UNCAGE_ENV',
+  '$(export -p)',
+  'UNCAGE_ENV',
+  'exec "$L" $f "$@"',
+].join('\n');
 
 /**
  * The `landrun` arguments of a plan, ending with `--` (the command follows):
@@ -42,15 +51,16 @@ export const LANDRUN_ENV_SCRIPT =
  *   inside an allowed tree; `planSandbox` guarantees no read-only entry contains the home or a
  *   denied tree.
  * - `--connect-tcp <proxyPort>[,<loopback ports>]`: TCP connections to those port numbers only.
- *   Landlock limits by port, not host (ledger X37): any host on those ports is reachable, which the
- *   confirmation says. UDP is not restricted by Landlock before ABI 10.
- * - `--best-effort`: landrun asks for its newest Landlock ABI otherwise and refuses older kernels;
- *   `detectSandbox` picks `landlock` only at ABI ≥ 4 (TCP rules), so the file and TCP rules apply.
+ *   Landlock limits by port, not host (ledger X37): any host on those ports is reachable. landrun
+ *   0.1.17 sets no UDP rule (Landlock has none before ABI 10): UDP to any host is open. The
+ *   confirmation says both.
+ * - Never `--best-effort`: it would silently drop rules the kernel cannot enforce (pathname Unix
+ *   sockets below ABI 9: the D-Bus session bus, docker.sock). landrun refuses to start instead, and
+ *   `detectSandbox` picks `landlock` only where it starts (`LANDLOCK_PROBE`).
  */
 export function landrunArgs(p: SandboxPlan): string[] {
   const ports = p.proxyPort !== null ? [p.proxyPort, ...p.allowLoopbackPorts].map(port) : [];
   return [
-    '--best-effort',
     ...[...p.readOnly, ...LANDLOCK_DEVICES.readOnly].map(absolute).flatMap((x) => ['--rox', x]),
     ...p.readWrite.map(absolute).flatMap((x) => ['--rwx', x]),
     ...LANDLOCK_DEVICES.readWrite.flatMap((x) => ['--rw', x]),

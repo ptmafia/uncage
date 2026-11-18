@@ -70,7 +70,8 @@ const EN: Copy = {
       lookalike: `Warning: ${i.registrableDomain} looks like ${i.lookalikeOf ?? 'a site'}, which you already connected. It may be an imitation.`,
     })[w],
   weak: "Isolation on this computer is weaker: the site's AI can read files outside its folder.",
-  landlock: "Network isolation on this computer is by port only: the site's AI can reach any server on the port of its web proxy.",
+  landlock:
+    "Network isolation on this computer is partial: the site's AI can send UDP to any server, and reach any server on its web proxy's TCP port.",
   shared: (rt) => `${rt} keeps one conversation history shared with your other sites on this computer.`,
 };
 

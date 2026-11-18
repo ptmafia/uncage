@@ -30,8 +30,9 @@ describe('landrunArgs', () => {
     expect(values(args, '--connect-tcp')).toEqual(['40000,41000']);
     expect(args.join(' ')).not.toMatch(/--bind-tcp|--unrestricted|--add-exec|--ldd|--unix/);
     expect(args.some((a) => a.includes('='))).toBe(false);
-    // Landlock rules need ABI 4 (TCP) but landrun asks for its newest ABI unless told otherwise.
-    expect(args).toContain('--best-effort');
+    // Never --best-effort: it silently drops rules the kernel cannot enforce (pathname Unix sockets
+    // below ABI 9, review C1); landrun then refuses to start instead.
+    expect(args).not.toContain('--best-effort');
     expect(args.at(-1)).toBe('--');
     // The home and the denied trees are never listed (Landlock cannot deny inside an allowed tree).
     for (const p of [...values(args, '--rox'), ...values(args, '--rwx')]) {
@@ -54,13 +55,15 @@ describe('landrunArgs', () => {
 
   it.skipIf(process.platform === 'win32')('the wrap passes every variable to landrun by name, never by value', async () => {
     // `echo` stands in for landrun: it prints the arguments it was given.
-    const { stdout } = await promisify(execFile)('/bin/sh', ['-c', LANDRUN_ENV_SCRIPT, 'uncage-landrun', 'echo', '--rox', '/usr', '--', 'cmd'], {
-      env: { PATH: '/usr/bin:/bin', SECRET_TOKEN: 'v1', MULTI: 'a\nexport FAKE=x' },
+    const { stdout } = await promisify(execFile)('/bin/sh', ['-c', LANDRUN_ENV_SCRIPT, 'uncage-landrun', '/bin/echo', '--rox', '/usr', '--', 'cmd'], {
+      // No PATH: the script needs no external program (review M7).
+      env: { SECRET_TOKEN: 'v1', MULTI: 'a\nexport FAKE=x', 'ODD-NAME': 'v2' },
     });
     const words = stdout.trim().split(' ');
     const names = words.flatMap((w, i) => (w === '--env' ? [words[i + 1]] : []));
-    expect(names).toEqual(expect.arrayContaining(['PATH', 'SECRET_TOKEN', 'MULTI']));
-    expect(stdout).not.toContain('v1');
+    expect(names).toEqual(expect.arrayContaining(['SECRET_TOKEN', 'MULTI']));
+    expect(names).not.toContain('ODD-NAME');
+    expect(stdout).not.toMatch(/v1|v2/);
     expect(words.slice(-4)).toEqual(['--rox', '/usr', '--', 'cmd']);
   });
 });

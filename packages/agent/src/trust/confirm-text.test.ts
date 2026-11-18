@@ -62,9 +62,9 @@ describe('grantText', () => {
     ]);
   });
 
-  it('landlock adds the port-only network warning (ledger X37)', () => {
+  it('landlock adds the partial-network warning: UDP open, TCP by port only (ledger X37, review I1)', () => {
     expect(grantText(input({ sandbox: 'landlock' }), 'en').warnings).toEqual([
-      "Network isolation on this computer is by port only: the site's AI can reach any server on the port of its web proxy.",
+      "Network isolation on this computer is partial: the site's AI can send UDP to any server, and reach any server on its web proxy's TCP port.",
     ]);
     expect(grantText(input({ sandbox: 'bwrap' }), 'en').warnings).toEqual([]);
   });
