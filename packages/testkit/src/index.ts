@@ -39,3 +39,4 @@ export {
   STANDARD_ENV_ADDITIONS,
   type ContractTarget,
 } from './runtime-contract.js';
+export { descendants, LIVE, liveAgentE2e, runtimeLiveSuite, type LiveSuiteOptions, type SettingsInjection } from './runtime-live.js';

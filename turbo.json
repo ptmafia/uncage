@@ -7,6 +7,11 @@
     "typecheck": { "dependsOn": ["^build"] },
     "lint": {},
     "e2e:mock": { "dependsOn": ["^build"], "cache": false, "passThroughEnv": ["CI"] },
-    "e2e:live": { "dependsOn": ["^build"], "cache": false, "passThroughEnv": ["CI", "UNCAGE_LIVE"] }
+    "e2e:live": { "dependsOn": ["^build"], "cache": false, "passThroughEnv": ["CI", "UNCAGE_LIVE"] },
+    "live": {
+      "dependsOn": ["^build", "build"],
+      "cache": false,
+      "passThroughEnv": ["UNCAGE_LIVE", "UNCAGE_LIVE_GEMINI", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
+    }
   }
 }

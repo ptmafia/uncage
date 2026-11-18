@@ -17,6 +17,7 @@
     "uncage": "node packages/cli/dist/bin.js",
     "e2e:mock": "turbo run e2e:mock",
     "e2e:live": "turbo run e2e:live",
+    "live": "turbo run live --concurrency=1",
     "changeset": "changeset",
     "version-packages": "changeset version",
     "release": "pnpm build && changeset publish"

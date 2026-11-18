@@ -263,7 +263,7 @@ Notes:
 - Connected Mode: `pnpm build`, then from `e2e/`: `pnpm exec playwright test --project=connected-mock`, `UNCAGE_DOCKER_TESTS=1 pnpm exec playwright test --project=connected-multinode` (needs Docker and pulls nothing if the two images are present), `UNCAGE_LIVE=1 pnpm exec playwright test --project=connected-live` (a logged-in `claude`; about 2 minutes of model time). Ports 3210, 3220–3222 and 3230 must be free.
 - Claude Code over ACP: `pnpm build`, then `pnpm --filter @uncage/runtime-acp smoke` (a few tokens; it records the ACP traffic to `acp-traffic.jsonl` in its tmp dir with mode 0600, redacted as it is written: MCP bearer tokens, the agent's `_auth/status_update` account details and e-mail addresses are removed; the log is deleted when the script ends unless you pass `--keep-traffic`) and, from `e2e/`, `UNCAGE_LIVE=1 pnpm exec playwright test --project=connected-acp-live` (about 2 minutes of model time; port 3250 must be free). Both use the pinned `@agentclientprotocol/claude-agent-acp` in `e2e/node_modules`. Never point them at another agent without its own review.
 - Deployment shapes (0.3): `pnpm build`, then from `e2e/`: `UNCAGE_LIVE=1 pnpm exec playwright test --project=connected-faas-live --project=connected-cloudflare-live` (Docker, a logged-in `claude`, about 2 minutes of model time; ports 3260 and 3270 must be free) and `UNCAGE_DOCKER_TESTS=1 pnpm exec playwright test --project=connected-faas-mock --project=connected-container` (the container spec builds `uncage-connected-demo:e2e` when it is missing; port 3280).
-- Codex: there is no live check yet. `pnpm --filter @uncage/runtime-codex test` runs the adapter against the fake app-server.
+- Codex: `pnpm --filter @uncage/runtime-codex test` runs the adapter against the scripted app-server. The 1.0 live suite is described in [1.0 runtimes (phase 3)](#10-runtimes-phase-3); its model turns need a Codex login.
 
 ## 1.0 kernel (phase 1)
 
@@ -320,3 +320,69 @@ The agent end-to-end suite (`packages/testkit/src/agent.e2e.test.ts`) runs over 
 The e2e and contract files passed 3 runs in a row.
 
 Not verified on this machine: the Windows CI job (`windows-latest`, agent tests) was added but has not run, because the branch has not been pushed.
+
+## 1.0 runtimes (phase 3)
+
+Live suites against the real backends on this machine, 2026-11-18. They run only with `UNCAGE_LIVE=1` and never in CI. The suite is `runtimeLiveSuite` / `liveAgentE2e` in `packages/testkit/src/runtime-live.ts`. Each package's `src/*.live.test.ts` runs it through `vitest.live.config.ts` (180 s per test, one file at a time).
+
+- Environment: macOS 26.6.2 (build 25G83, arm64), Node v24.15.0, pnpm 10.33.0.
+- Claude Code: the user's `claude` 2.1.318 on PATH, logged in with claude.ai (Team plan), through `@anthropic-ai/claude-agent-sdk` 0.3.327. Runs use `settings.model: 'haiku'` (Haiku 5.5).
+- Claude Code over ACP: preset `claude`, running the pinned devDependency `@agentclientprotocol/claude-agent-acp` 0.108.0 (ACP SDK `@agentclientprotocol/sdk` 2.7.0). It starts the Claude Code CLI 2.1.326 that its Agent SDK 0.3.326 ships, logged in through the same claude.ai account. `ANTHROPIC_MODEL=haiku` is passed as preset env. Its assistant turns ran on Haiku 5.5, except under the `read` tier, where plan mode ran on Sonnet 5.5 (per the session transcripts).
+- Codex: the pinned devDependency `@openai/codex` 0.170.0 (`codex-cli 0.170.0`). It is **not logged in** (`codex login status` → `Not logged in`). There is no `~/.codex/auth.json` and no Codex keychain item. The Codex bundled with the ChatGPT desktop app (`/Applications/ChatGPT.app/Contents/Resources/codex`, 0.153.1) is not logged in either.
+- Gemini CLI over ACP: preset `gemini` via `npx -y @google/gemini-cli@0.68.0 --acp`, opt-in with `UNCAGE_LIVE_GEMINI=1`. It is **not authenticated** (no `~/.gemini/oauth_creds.json`, no `GEMINI_API_KEY`).
+- Runs use the agent's `defaultRunEnvironment` under a temp home. The child env is this process's env cut to the base allowlist plus the runtime's own variables. Native state is the user's own (`shared`), because no credential env var is set. The inner sandbox is on where the runtime offers one (`standalone-only`, no outer sandbox), as the host derives it. Runs use `permission: 'write'` unless a row says otherwise. Approvals are answered `allow`. The site tool `echo_text` answers `ECHOED<text>-K7Q`, a token that is not in the prompt.
+
+Commands and durations:
+
+| Command | Result | Duration |
+| --- | --- | --- |
+| `pnpm build && UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-claude live` | 16 passed, 3 skipped. Two consecutive full runs after the last adapter fix; 6 full runs in all | 39–51 s; SDK-reported cost about US$0.01 per run (billed to the claude.ai plan) |
+| `UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-acp live` | 16 passed, 3 skipped. Two consecutive full runs after the preset fix; 3 in all | 54–59 s |
+| `UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-codex live` | 3 passed, 16 skipped (login missing). 3 runs | 3 s (43 s before the auth fix below) |
+| `UNCAGE_LIVE=1 UNCAGE_LIVE_GEMINI=1 pnpm --filter @uncage/runtime-acp live -t acp-gemini` | 2 passed, 17 skipped (auth required) | 8.5 s |
+
+`pnpm live` at the root runs all of them through turbo (`live` task, `--concurrency=1`).
+
+Matrix. "contract" is the scripted contract suite (`pnpm turbo run test`). Every other column is a live test. A `pass` means the test ran on this machine and passed.
+
+| Runtime | contract (scripted) | reply | approval | site tool | abort | resume | read tier | hooks | shell none | isolation | e2e |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Claude Code (`claude`) | pass | pass | pass (1 shell ask) | pass (`write` and `grant`) | pass | pass | pass | pass | pass | skipped (no `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`); fresh state dir → `auth_required` in 0.4 s: pass | pass |
+| Claude Code over ACP (`acp-claude`) | pass | pass | pass (asserts ≤ 1 shell ask, ruling X10; `ls` and `rm` each asked exactly once) | pass (`write` and `grant`) | pass | pass | pass | pass (observed: nothing loaded; declared `settingsInjectionSafe: false`) | skipped (`shellNone: false`) | skipped (no credential env); fresh state dir → `auth_required` in 0.4–1.9 s: pass | pass |
+| Codex (`codex`) | pass | skipped (login missing) | skipped (login missing) | skipped (login missing) | skipped (login missing); abort during startup: pass | skipped (login missing) | skipped (login missing) | skipped (login missing) | skipped (login missing) | skipped (no `CODEX_API_KEY` / `OPENAI_API_KEY`); fresh `CODEX_HOME` → `auth_required` in 1.2–1.6 s: pass | skipped (login missing) |
+| Gemini CLI over ACP (`acp-gemini`) | pass (as the generic ACP adapter) | skipped (`auth_required`) | skipped (auth) | skipped (auth) | skipped (auth); abort during startup: pass | skipped (auth) | skipped (auth) | skipped (auth) | skipped (`shellNone: false`) | skipped (no state env) | not run |
+
+Not logged in fails `auth_required` within 30 s: Codex passed in 1.3–1.5 s, Gemini in 2.3 s. For Claude Code and claude-agent-acp it is covered by the fresh-state-dir test.
+
+What each live test checks:
+
+- **abort**: cancels on the first streamed delta. The iterable must end within 5 s. Every process the run started (sampled every 100 ms with `ps`) must be gone within 15 s.
+- **abort during startup**: cancels as soon as the backend process exists, before any turn. It needs no login.
+- **hooks**: plants project settings in the workspace before the run. For Claude: `.claude/settings.json` with `SessionStart` and `PreToolUse` hooks that touch a marker outside the workspace, an `env` variable and a `Bash(*)` allow rule, plus `CLAUDE.md` and a `.claude/skills` skill. For Codex: `.codex/config.toml` with `notify` and `shell_environment_policy`, plus `AGENTS.md`. The run then echoes the env variable and lists its skills and `mcp__` tools. The marker must stay absent, and none of the planted strings (or `claude_ai`) may appear.
+- **I4 asks** (Claude Code, and claude-agent-acp): `ls`, `rm doomed.txt` and a `docs.python.org` WebFetch each asked exactly once under `write`. The fetch also asked once under `read`. Over ACP, the Monitor tool asked once. All passed: Claude Code 4/4, ACP 5/5. Claude Code has no Monitor tool in Uncage runs, because the tier's tool list excludes it.
+
+Adapter fixes made because of live findings, each with an offline test:
+
+- **Claude Code loaded the user's claude.ai MCP connectors** (24 `mcp__claude_ai_*` tools: Claude Docs, Notion, …) and its bundled skills (`update-config`, `code-review`, …), even with `settingSources: []`. runtime-claude now sends `settings.disableClaudeAiConnectors: true`, and `skills: []` when the site has no skills. The claude ACP preset's session `_meta` pins the same settings. Live, the hooks run then listed "no skills" and "no mcp tools" for both. (`runtime.test.ts` `nothing is loaded from the workspace`, `no skills: … an empty skills filter`; `runtime.contract.test.ts` `the claude preset pins …`.)
+- **Codex took about 20 s to report a missing login.** Codex 0.170.0 retries a 401 ten times, sending an `error` notification with `willRetry: true` each time, before `turn/completed` failed. The mapper now ends the run `auth_required` at the first auth-error notification, with the notification's `additionalDetails` as the message. Fixture: `packages/runtime-codex/src/fixtures/error-401.json`; test: `map.test.ts` `an auth error notification …`. The live result went from 22 s to 1.3 s.
+
+Observed, not changed:
+
+- **Per-site isolation for Claude Code.** The claude.ai keychain login is not visible under a fresh `CLAUDE_CONFIG_DIR`. Such a run ends `auth_required` ("Not logged in · Please run /login") within 0.4 s. Isolated mode needs `claude setup-token`, then `CLAUDE_CODE_OAUTH_TOKEN` in the agent's environment. The isolated-with-credential test was skipped because no token is set on this machine.
+- **claude-agent-acp reads `<cwd>/.claude/settings.json` itself** (its `SettingsManager`, 0.108.0), apart from the SDK's `settingSources`. With the pinned session `_meta`, the planted hooks, env, `CLAUDE.md` and skill did not take effect live. Still, `settingsInjectionSafe` stays `false` for ACP.
+- **The `read` tier over ACP (plan mode):** asked to create `a.txt`, Claude Code wrote its plan to `~/.claude/plans/<name>.md` without asking. That file is Claude Code's own state, not the workspace. It then called `ExitPlanMode`. The adapter declined it, and claude-agent-acp ended the turn, so the run ended `failed` / `runtime_error` ("cancelled the turn"). No `a.txt` was created.
+- **Codex with the shared `CODEX_HOME`** starts the user's own MCP servers from `~/.codex/config.toml` (6 `mcpServer/startupStatus/updated` notifications in the not-logged-in run).
+
+Open (release gate §12.4 stays open for Codex): every Codex model-turn test, and the Task 7 checks carried here, have not run live. Those checks are: a site tool under `write` (approve) and `grant` (`never`), elicitation vs `requestUserInput` and `_meta` placement, and whether a workspace `.codex/config.toml` is ignored. Codex stays **contract-verified (scripted app-server); live pending login**, and `settingsInjectionSafe` stays `false`. The one missing piece is a Codex login on this machine: `npx -y @openai/codex@0.170.0 login` (or `CODEX_API_KEY` in the environment). For Gemini: run `npx -y @google/gemini-cli@0.68.0` once and sign in with Google (or set `GEMINI_API_KEY`), then `UNCAGE_LIVE=1 UNCAGE_LIVE_GEMINI=1 pnpm --filter @uncage/runtime-acp live`.
+
+Repo checks after these changes: `pnpm build && pnpm typecheck && pnpm lint && pnpm turbo run test --continue --concurrency=4` passed.
+
+| Package | Test files | Tests |
+| --- | --- | --- |
+| `@uncage/protocol` | 12 passed | 66 passed |
+| `@uncage/hub` | 15 passed | 186 passed |
+| `@uncage/agent` | 12 passed | 150 passed |
+| `@uncage/testkit` | 8 passed, 1 skipped | 149 passed, 36 skipped (`UNCAGE_PG_URL`) |
+| `@uncage/runtime-claude` | 7 passed | 94 passed |
+| `@uncage/runtime-codex` | 5 passed | 64 passed, 1 skipped |
+| `@uncage/runtime-acp` | 8 passed | 60 passed, 2 skipped |
