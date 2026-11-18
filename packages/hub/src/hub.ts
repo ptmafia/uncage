@@ -1,6 +1,6 @@
 import { registerAgentRoutes } from './agent-api.js';
 import { createAgentChannel, type AgentChannel } from './agent-channel.js';
-import { createAgentCore } from './agent-core.js';
+import { createAgentCore, type AgentCore } from './agent-core.js';
 import { bearerToken } from './auth.js';
 import { registerBrowserRoutes } from './browser-api.js';
 import { memoryBus, pollBus, type Bus } from './bus/index.js';
@@ -56,7 +56,10 @@ export type Hub = {
   agentChannel(req: Request): Promise<AgentChannel | Response>;
   /** Resolves when all background work started so far (site tool calls) has settled. */
   idle(): Promise<void>;
-  /** Ends open long-polls, SSE streams and agent channels (`1001`), waits (up to 5 s) for background work, then stops the hub's own bus. */
+  /**
+   * Ends open long-polls, SSE streams and agent channels (`1001`), waits (up to 5 s in all) for agent
+   * operations in flight (hello, reports) and then for background work, then stops the hub's own bus.
+   */
   close(): Promise<void>;
 };
 
@@ -112,7 +115,22 @@ export function createHub(opts: HubOptions): Hub {
   });
 
   const router = createRouter(basePath);
-  const agentCore = createAgentCore({ store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, closeSignal: closing.signal });
+  // Agent operations in flight (HTTP or channel) and open channels: close() waits for them before it
+  // waits for the tool runner, so no ingest commits or tool handler starts after close() resolves.
+  const inflight = new Set<Promise<unknown>>();
+  const track = <T>(p: Promise<T>): Promise<T> => {
+    inflight.add(p);
+    const done = () => void inflight.delete(p);
+    p.then(done, done);
+    return p;
+  };
+  const core = createAgentCore({ store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, closeSignal: closing.signal });
+  const agentCore: AgentCore = {
+    authenticate: (token) => core.authenticate(token),
+    hello: (m, body) => track(core.hello(m, body)),
+    commands: (m, after, signal) => track(core.commands(m, after, signal)),
+    reports: (m, body) => track(core.reports(m, body)),
+  };
   registerAgentRoutes(router, agentCore);
   registerBrowserRoutes(router, {
     store,
@@ -158,13 +176,20 @@ export function createHub(opts: HubOptions): Hub {
       const machine = await agentCore.authenticate(token);
       if (!machine || !token) return errorResponse(401, { code: 'unauthorized', message: 'Missing or invalid machine token' });
       if (closing.signal.aborted) return retry();
-      return createAgentChannel({ core: agentCore, machineId: machine.id, token, closeSignal: closing.signal, logger });
+      const channel = createAgentChannel({ core: agentCore, machineId: machine.id, token, closeSignal: closing.signal, logger });
+      track(channel.closed);
+      return channel;
     },
     idle: () => toolRunner.idle(),
     async close() {
       closing.abort();
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([toolRunner.idle(), new Promise<void>((r) => (timer = setTimeout(r, CLOSE_IDLE_MS)))]);
+      const drained = (async () => {
+        // Ops that started before close() (a slow ingest) commit first, then the tool calls they started.
+        while (inflight.size > 0) await Promise.allSettled([...inflight]);
+        await toolRunner.idle();
+      })();
+      await Promise.race([drained, new Promise<void>((r) => (timer = setTimeout(r, CLOSE_IDLE_MS)))]);
       clearTimeout(timer);
       if (ownsBus) await bus.close();
     },

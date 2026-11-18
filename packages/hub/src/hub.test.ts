@@ -59,6 +59,17 @@ describe('createHub', () => {
     await store.close();
   });
 
+  it('405 joins every allowed method of a path with a comma', async () => {
+    const store = await pgliteHubStore({});
+    const hub = createHub({ ...base, store });
+    // GET /api/sessions lists, POST /api/sessions creates.
+    const res = (await hub.handle(new Request('https://site.test/uncage/api/sessions', { method: 'DELETE' })))!;
+    expect(res.status).toBe(405);
+    expect(res.headers.get('allow')).toMatch(/^(GET, POST|POST, GET)$/);
+    await hub.close();
+    await store.close();
+  });
+
   it('answers 400 for malformed percent-encoding in a parameter', async () => {
     const store = await pgliteHubStore({});
     const hub = createHub({ ...base, store });
@@ -122,6 +133,55 @@ describe('close', () => {
     expect(await b!.json()).toEqual({ events: [] });
     expect(await a!.json()).toEqual({ commands: [] });
     await store.close();
+  });
+});
+
+describe('close waits for agent operations in flight', () => {
+  it('hub.close() resolves only after a slow in-flight reports ingest commits', async () => {
+    const inner = await pgliteHubStore({});
+    await insertMachineWithToken(inner, 'tok-1', machine);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inIngest = new Promise<void>((r) => (entered = r));
+    // The ingest transaction stalls on its cursor move until the gate opens.
+    const store: HubStore = {
+      ...inner,
+      tx: (fn) =>
+        inner.tx((t) =>
+          fn(
+            new Proxy(t, {
+              get(target, key, recv) {
+                const v = Reflect.get(target, key, recv) as unknown;
+                if (key !== 'advanceReportCursor' || typeof v !== 'function') return typeof v === 'function' ? v.bind(target) : v;
+                return async (...args: unknown[]) => {
+                  entered();
+                  await gate;
+                  return (v as (...a: unknown[]) => unknown).apply(target, args);
+                };
+              },
+            }),
+          ),
+        ),
+    };
+    const hub = createHub({ ...base, store });
+    const post = hub.handle(
+      new Request('https://site.test/uncage/agent/reports', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok-1', 'content-type': 'application/json' },
+        body: JSON.stringify({ from: 0, reports: [{ seq: 1, kind: 'event', sessionId: 'nope', type: 'message.delta', at: machine.createdAt, payload: {} }] }),
+      }),
+    );
+    await inIngest;
+    let closed = false;
+    const closing = hub.close().then(() => (closed = true));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(closed).toBe(false);
+    release();
+    await closing;
+    expect(await inner.tx((t) => t.getReportCursor('m1'))).toBe(1);
+    expect((await post)?.status).toBe(200);
+    await inner.close();
   });
 });
 
