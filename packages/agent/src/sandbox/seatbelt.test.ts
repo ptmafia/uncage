@@ -54,6 +54,16 @@ describe('seatbeltProfile', () => {
     expect(r.findIndex((l) => l.startsWith('(allow file-read*') && l.includes('"/usr"'))).toBeLessThan(deny);
   });
 
+  it('the read-write roots themselves cannot be removed, renamed or recreated (review A1)', () => {
+    const r = rules(seatbeltProfile(plan()));
+    const allowRw = r.findIndex((l) => l.startsWith('(allow file-read* file-write*') && l.includes('/runs/r1'));
+    const pin = r.findIndex((l) => l.startsWith('(deny file-write-unlink file-write-create'));
+    expect(pin).toBeGreaterThan(allowRw);
+    expect(r[pin]).toBe(
+      '(deny file-write-unlink file-write-create (literal "/Users/u/Uncage/a.test") (literal "/Users/u/.uncage/sites/a.test/runs/r1") (literal "/Users/u/.uncage/runtime-state/a.test/claude"))',
+    );
+  });
+
   it('devices: a few literals, never /dev wholesale or another terminal', () => {
     const p = rules(seatbeltProfile(plan())).join('\n');
     expect(p).not.toMatch(/subpath "\/dev"\)|regex #"\^\/dev\/tty"|ttys|pty/);
@@ -92,6 +102,9 @@ describe('seatbeltProfile', () => {
       (allow file-read* (subpath "/Users/u/Uncage/a.test"))
       ; Read-write: the workspace, the run's scratch dir and the runtime's state.
       (allow file-read* file-write* (subpath "/Users/u/Uncage/a.test") (subpath "/Users/u/.uncage/sites/a.test/runs/r1") (subpath "/Users/u/.uncage/runtime-state/a.test/claude"))
+      ; Their roots stay put: a run may not remove, rename or recreate them (a root swapped for a
+      ; link would widen the next run's profile, review A1). Their contents stay writable.
+      (deny file-write-unlink file-write-create (literal "/Users/u/Uncage/a.test") (literal "/Users/u/.uncage/sites/a.test/runs/r1") (literal "/Users/u/.uncage/runtime-state/a.test/claude"))
       ; Devices: these only. \`/dev/tty\` is the run's own controlling terminal (runs start on pipes and
       ; have none); another terminal's tty (\`/dev/ttys*\`, \`/dev/pty*\`) is never openable.
       (allow file-read* file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (subpath "/dev/fd"))

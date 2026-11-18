@@ -123,6 +123,17 @@ describe('planSandbox', () => {
     }
   });
 
+  it('a run dir that resolves elsewhere (swapped for a link) is refused (review A1)', () => {
+    const elsewhere = (from: string, to: string) => () => planSandbox(args({ fs: fakeFs({ links: { [from]: to }, missing: ['/Applications/Xcode.app'] }) }));
+    // The state dir or scratch dir linked to the home, the workspace linked to ~/Library/LaunchAgents
+    // (outside every denied tree, so the workspace check alone let it through).
+    expect(elsewhere(`${HOME}/.uncage/runtime-state/a.test/claude`, HOME)).toThrow(/resolves to/);
+    expect(elsewhere(`${HOME}/.uncage/sites/a.test/runs/r1`, '/')).toThrow(/resolves to/);
+    expect(elsewhere(`${HOME}/Uncage/a.test`, `${HOME}/Library/LaunchAgents`)).toThrow(/resolves to/);
+    // A read-only run's workspace too (it would be readable).
+    expect(() => planSandbox(args({ permission: 'read', fs: fakeFs({ links: { [`${HOME}/Uncage/a.test`]: `${HOME}/.config` } }) }))).toThrow(/resolves to/);
+  });
+
   it('read permission makes the workspace read-only', () => {
     const p = planSandbox(args({ permission: 'read' }));
     expect(p.readWrite).not.toContain(`${HOME}/Uncage/a.test`);

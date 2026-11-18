@@ -3,9 +3,9 @@ import { join, relative, isAbsolute } from 'node:path';
 import { rm } from 'node:fs/promises';
 import type { RunExec, RunPermission, RuntimeCapabilities, RuntimeMeta } from '@uncage/protocol';
 import type { AuditInput } from '../audit.js';
-import { ensureDir } from '../fsutil.js';
 import type { SandboxKind } from '../trust/types.js';
 import { runtimeStateDir, siteDir, workspaceDir } from '../paths.js';
+import { ensureRunDirs, PathTamperedError } from './run-dirs.js';
 
 /** What the host tells the run environment about a run it is about to start. */
 export type PrepareArgs = {
@@ -148,7 +148,9 @@ export function pickEnv(
  * default, which adds the grant, the OS sandbox and the egress proxy), and a test fixture:
  * - workspace `<home>/Uncage/<siteKey>` and scratch dir `<home>/.uncage/sites/<siteKey>/runs/<uuid>`
  *   (both `0700`; `cleanup` removes the scratch dir). The scratch dir name is a fresh random UUID, never
- *   wire input such as the hub's `runId`;
+ *   wire input such as the hub's `runId`. Every run dir and its agent-owned ancestors below the home
+ *   must be a real directory of this user (no link): otherwise the run is refused and audited
+ *   `sandbox.path_tampered` (`ensureRunDirs`, review A1);
  * - `isolated` native state in `<home>/.uncage/runtime-state/<siteKey>/<runtimeId>` (`0700`) when the
  *   runtime can relocate its state (`meta.stateEnv`) and one of its `credentialEnv` vars is set
  *   to a non-empty value,
@@ -185,10 +187,17 @@ export function defaultRunEnvironment(o: {
       if (mode === 'isolated') {
         if (!SAFE_SEGMENT.test(meta.id)) throw new Error('runtime id is not a safe directory name');
         stateDir = runtimeStateDir(o.home, a.siteKey, meta.id);
-        await ensureDir(stateDir);
       }
-      await ensureDir(workspace);
-      await ensureDir(scratchDir);
+      // A previous run may have swapped one of these for a link (the next profile would then grant
+      // read-write on its target): refuse, and audit it (review A1).
+      try {
+        await ensureRunDirs(o.home, [workspace, scratchDir, ...(stateDir !== null ? [stateDir] : [])]);
+      } catch (e) {
+        if (e instanceof PathTamperedError) {
+          a.audit?.({ sessionId: a.sessionId, runId: a.runId, action: 'sandbox.path_tampered', grantRef: null, decision: 'deny', detail: { path: e.path, runtime: meta.id } });
+        }
+        throw e;
+      }
       return {
         workspace,
         scratchDir,

@@ -1,8 +1,9 @@
-import { mkdtemp, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { RuntimeMeta } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
+import type { AuditInput } from '../audit.js';
 import { defaultRunEnvironment, pickEnv, type PrepareArgs } from './environment.js';
 import { TEST_CAPABILITIES } from './test-support.js';
 
@@ -104,5 +105,59 @@ describe('defaultRunEnvironment', () => {
   it('an empty credential env var counts as unset (shared state)', () => {
     const env = defaultRunEnvironment({ home: '/nowhere', env: { X_KEY: '' } });
     expect(env.isolation(meta())).toBe('shared');
+  });
+
+  describe.skipIf(process.platform === 'win32')('run dirs swapped for a link (review A1)', () => {
+    /** A home with site `key1` prepared once (all run dirs exist), and a decoy dir a link points to. */
+    const setup = async () => {
+      const h = await home();
+      const env = defaultRunEnvironment({ home: h, env: { PATH: '/bin', X_KEY: 'k' } });
+      await (await env.prepare(args(meta()))).cleanup();
+      const decoy = join(h, 'decoy');
+      await mkdir(decoy, { mode: 0o755 });
+      await chmod(decoy, 0o755);
+      const audits: AuditInput[] = [];
+      const prepare = () => env.prepare({ ...args(meta(), 'r9'), audit: (e) => audits.push(e) });
+      return { h, decoy, audits, prepare };
+    };
+    const swap = async (dir: string, target: string) => {
+      await rm(dir, { recursive: true, force: true });
+      await symlink(target, dir);
+    };
+
+    it.each([
+      ['the workspace', (h: string) => join(h, 'Uncage', 'key1')],
+      ['the runtime state dir', (h: string) => join(h, '.uncage', 'runtime-state', 'key1', 'x')],
+      ['the workspace root ~/Uncage', (h: string) => join(h, 'Uncage')],
+      ["the site's runs dir", (h: string) => join(h, '.uncage', 'sites', 'key1', 'runs')],
+      ['the runtime-state root', (h: string) => join(h, '.uncage', 'runtime-state')],
+    ])('%s: the run is refused and audited, and nothing is created or chmodded through the link', async (_what, dirOf) => {
+      const { h, decoy, audits, prepare } = await setup();
+      await swap(dirOf(h), decoy);
+      await expect(prepare()).rejects.toThrow(/tampered/);
+      expect(audits).toEqual([
+        expect.objectContaining({ action: 'sandbox.path_tampered', decision: 'deny', runId: 'r9', detail: expect.objectContaining({ path: expect.any(String) }) }),
+      ]);
+      expect((await stat(decoy)).mode & 0o777).toBe(0o755);
+    });
+
+    it('a run dir owned by another user is refused', async () => {
+      const { audits, prepare } = await setup();
+      const realUid = process.getuid!;
+      process.getuid = () => realUid() + 1;
+      try {
+        await expect(prepare()).rejects.toThrow(/tampered/);
+      } finally {
+        process.getuid = realUid;
+      }
+      expect(audits.map((a) => a.action)).toEqual(['sandbox.path_tampered']);
+    });
+
+    it('a dangling link where a dir will be created is refused too', async () => {
+      const { h, prepare } = await setup();
+      await swap(join(h, '.uncage', 'runtime-state', 'key1', 'x'), join(h, 'nowhere'));
+      await expect(prepare()).rejects.toThrow(/tampered/);
+      expect(await exists(join(h, 'nowhere'))).toBe(false);
+    });
   });
 });

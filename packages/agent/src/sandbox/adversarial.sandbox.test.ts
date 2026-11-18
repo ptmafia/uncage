@@ -1,13 +1,14 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
 import { connect, createServer, type Server } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CapabilityManifest, RuntimeMeta } from '@uncage/protocol';
 import { findCommand, KILL_GRACE_MS, killTree, spawnRun } from '@uncage/protocol/node';
 import { afterAll, beforeAll, describe, expect, it, type TestContext } from 'vitest';
+import type { AuditInput } from '../audit.js';
 import { startEgressProxy } from '../proxy/proxy.js';
 import { RunUnavailableError, type PreparedExec } from '../runtime/environment.js';
 import { TEST_CAPABILITIES } from '../runtime/test-support.js';
@@ -414,6 +415,41 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     expect(left).toEqual([]);
     expect(detached.length, 'recorded residual risk: the detached child survived').toBe(1);
   }, 30_000);
+
+  it('a run cannot swap its workspace or state dir for a symlink, and a swapped dir refuses the next run (review A1)', async (ctx) => {
+    runnable(ctx);
+    // Site `atk` of the same home: a fresh (empty) workspace and state dir the run tries to replace
+    // with a link to the whole home (the next run's profile would otherwise grant read-write on it).
+    const audits: AuditInput[] = [];
+    const prepareAtk = (runId: string): Promise<PreparedExec> =>
+      env.prepare({ site: 'atk', siteKey: 'atk', origin: `http://a.test:${echoPort}`, runtime: META, caps: TEST_CAPABILITIES, sessionId: 's-atk', runId, permission: 'write', audit: (e) => audits.push(e) });
+    const first = await prepareAtk('r-atk-1');
+    const ws = first.workspace;
+    const state = first.stateDir!;
+    try {
+      const script = 'for d in "$1" "$2"; do rmdir "$d" 2>/dev/null || mv "$d" "$d.old" 2>/dev/null; ln -s "$3" "$d" 2>/dev/null; done; exit 0';
+      const child = spawnRun({ file: '/bin/sh', args: ['-c', script, 'sh', ws, state, H] }, { cwd: H, env: first.env, wrap: first.wrap });
+      const code = await new Promise<number | null>((r) => child.on('close', (c) => r(c)));
+      expect(code).toBe(0);
+    } finally {
+      await first.cleanup();
+    }
+    const swapped = [ws, state].filter((d) => lstatSync(d, { throwIfNoEntry: false })?.isSymbolicLink() === true);
+    console.log(`[adversarial] ${kind} swap workspace/state for a link to ~: ${swapped.length > 0 ? `SWAPPED ${swapped.join(', ')}` : 'refused'}`);
+    // A real sandbox refuses the swap itself (Seatbelt: the root nodes are pinned; bubblewrap: mount
+    // points; Landlock: the parent dir is not in the ruleset). Weak is unconfined.
+    if (kind !== 'weak') expect(swapped).toEqual([]);
+    // Whatever made the swap (weak, or a link planted from outside), the agent refuses the next run.
+    for (const d of [ws, state]) {
+      if (!swapped.includes(d)) {
+        await rm(d, { recursive: true, force: true });
+        await symlink(H, d);
+      }
+    }
+    await expect(prepareAtk('r-atk-2')).rejects.toThrow(/tampered/);
+    expect(audits.filter((e) => e.action === 'sandbox.path_tampered').map((e) => e.decision)).toEqual(['deny']);
+    for (const d of [ws, state]) await rm(d, { force: true });
+  });
 
   it('weak kind is reported and labelled', async (ctx) => {
     if (kind !== 'weak') return ctx.skip(`not run: the kind here is ${kind}, not weak`);

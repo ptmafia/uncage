@@ -136,7 +136,9 @@ const uniq = (xs: string[]): string[] => [...new Set(xs)];
  *   `~/Documents`, `~/Desktop`, `~/Downloads`, cloud credential dirs, `~/.gnupg`, and on macOS
  *   `~/Library/Keychains` (ledger C1) and Homebrew's `var` trees (`SYSTEM_DENY_UNDER`).
  * Every path is resolved to its real path (a missing one is kept as given). Throws when the
- * workspace is, or contains, the home or a denied tree (a malformed site key such as `..`). No
+ * workspace is, or contains, the home or a denied tree (a malformed site key such as `..`), and when
+ * the workspace, scratch or state dir resolves anywhere but its own place below the real home (a
+ * dir swapped for a link, review A1). No
  * read-only entry is the home, a parent of it or of a denied tree of it (a system dir containing
  * the home is dropped too): Landlock cannot deny inside an allowed tree, so `planSandbox` asserts it.
  */
@@ -159,14 +161,27 @@ export function planSandbox(a: PlanArgs): SandboxPlan {
    */
   const exposes = (p: string): boolean => within(p, home) || homeDenied.some((d) => within(p, d));
 
-  const workspace = real(a.workspace);
+  // The agent's own run dirs must be the real directories it made, at the expected place below the
+  // real home: a run may have swapped one for a link (review A1), which would make the profile allow
+  // read-write on its target. (`prepare` refuses that first; this is the planner's own assertion.)
+  const homeArg = resolve(a.home);
+  const expected = (p: string): string => {
+    const rel = relative(homeArg, resolve(p));
+    return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) ? join(home, rel) : resolve(p);
+  };
+  const runDir = (p: string): string => {
+    const r = fs.realpath(p);
+    if (r !== null && r !== expected(p)) throw new Error(`the run dir ${JSON.stringify(p)} resolves to ${JSON.stringify(r)}, not ${JSON.stringify(expected(p))}`);
+    return r ?? resolve(p);
+  };
+  const workspace = runDir(a.workspace);
   if (within(workspace, home) || denyUnder.some((d) => within(workspace, d))) {
     throw new Error(`the workspace ${JSON.stringify(workspace)} contains the home or a denied tree`);
   }
   const readWrite = uniq([
     ...(a.permission === 'read' ? [] : [workspace]),
-    real(a.scratchDir),
-    ...(a.stateDir !== null ? [real(a.stateDir)] : []),
+    runDir(a.scratchDir),
+    ...(a.stateDir !== null ? [runDir(a.stateDir)] : []),
     ...(a.isolation === 'shared' ? (a.meta.sharedStatePaths ?? []).map((p) => real(expand(p))) : []),
   ]);
 

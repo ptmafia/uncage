@@ -88,7 +88,13 @@ export function seatbeltProfile(p: SandboxPlan): string {
   }
   if (after.length > 0) lines.push('; Read-only paths inside a denied tree (the workspace of a read-only run).', `(allow file-read* ${subpaths(after)})`);
   if (p.readWrite.length > 0) {
-    lines.push('; Read-write: the workspace, the run\'s scratch dir and the runtime\'s state.', `(allow file-read* file-write* ${subpaths(p.readWrite)})`);
+    lines.push(
+      '; Read-write: the workspace, the run\'s scratch dir and the runtime\'s state.',
+      `(allow file-read* file-write* ${subpaths(p.readWrite)})`,
+      '; Their roots stay put: a run may not remove, rename or recreate them (a root swapped for a',
+      '; link would widen the next run\'s profile, review A1). Their contents stay writable.',
+      `(deny file-write-unlink file-write-create ${p.readWrite.map((x) => `(literal ${sbplString(x)})`).join(' ')})`,
+    );
   }
   lines.push(
     '; Devices: these only. `/dev/tty` is the run\'s own controlling terminal (runs start on pipes and',
