@@ -5,7 +5,7 @@ import { silentLogger, type AgentLogger } from './logger.js';
 import { siteKey } from './paths.js';
 import { RuntimeRegistry } from './runtime/registry.js';
 import type { RuntimeInfo, RuntimeSource } from './runtime/types.js';
-import { SiteLink, type SiteOptions, type SiteStatus } from './site-link.js';
+import { SiteLink, type SiteLinkOptions, type SiteOptions, type SiteStatus } from './site-link.js';
 
 /** This package's version, sent in `hello` by default. */
 export const AGENT_VERSION: string = pkg.version;
@@ -26,6 +26,11 @@ export type AgentOptions = {
   outbox?: { maxBytes?: number; maxAgeMs?: number };
   logger?: AgentLogger;
   fetch?: typeof fetch;
+  /**
+   * Connection tuning passed to every site link: reconnect `backoff` (default 250 ms to 30 s) and
+   * `flushDelayMs` (default 20 ms). Mainly for tests that need fast reconnection.
+   */
+  link?: Pick<SiteLinkOptions, 'backoff' | 'flushDelayMs'>;
 };
 
 export type Agent = {
@@ -68,6 +73,8 @@ export function createAgent(opts: AgentOptions): Agent {
         logger,
         ...(opts.outbox && { outbox: opts.outbox }),
         ...(opts.fetch && { fetch: opts.fetch }),
+        ...(opts.link?.backoff && { backoff: opts.link.backoff }),
+        ...(opts.link?.flushDelayMs !== undefined && { flushDelayMs: opts.link.flushDelayMs }),
       }),
   );
   let starting: Promise<void> | undefined;
