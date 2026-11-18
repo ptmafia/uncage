@@ -3,6 +3,7 @@ import { lookup } from 'node:dns/promises';
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { BlockList, connect, isIP, type AddressInfo, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
+import { parse as parseDomain } from 'tldts';
 import { hostAllowed, splitAuthority } from '../trust/hosts.js';
 
 /** One allow/deny decision, reported once per proxied request or tunnel. */
@@ -94,6 +95,18 @@ export function isBlockedAddress(ip: string): boolean {
   return true;
 }
 
+/**
+ * Whether a name is inherently local, so it may resolve to a loopback or private address: `localhost`,
+ * `*.localhost`, `*.home.arpa`, and any name without an ICANN public suffix (single-label, `.internal`,
+ * `.lan`, `.local`, `.corp`, `.test`). A name under a public registrable domain is controlled by
+ * whoever owns that domain's DNS, so it must resolve to public addresses.
+ */
+export function isLocalName(host: string): boolean {
+  const h = host.toLowerCase().replace(/\.$/, '');
+  if (h === 'localhost' || h.endsWith('.localhost') || h === 'home.arpa' || h.endsWith('.home.arpa')) return true;
+  return parseDomain(h, { allowPrivateDomains: false }).isIcann !== true;
+}
+
 const defaultResolve = async (host: string): Promise<string> => (await lookup(host, { verbatim: true })).address;
 
 const denyBody = (host: string): string => `uncage: ${host} is not in this site's network allowlist`;
@@ -121,9 +134,10 @@ function toTarget(host: string, port: number): Target {
  * (`GET http://host/…`, hop-by-hop headers stripped, `Host` rewritten to the URL authority). A target
  * is allowed by `hostAllowed(host, allow, port)`: portless rules allow 443 and 80, `host:port` rules
  * exactly their port, IP literals only when listed exactly (ledger X3). Names are resolved here, in the
- * agent; a name that resolves to a loopback, private or link-local address is refused unless that
- * name is listed exactly (not through `*.`) or the address itself is listed (DNS rebinding into the
- * user's LAN). Denied → `403`, malformed → `400`, resolve or connect failure → `502`.
+ * agent. A name that resolves to a loopback, private or link-local address is refused unless the
+ * name is inherently local (`isLocalName`) or the address itself is listed; an exact rule does not
+ * exempt a public name, since the site controls its DNS (DNS rebinding into the user's LAN).
+ * Denied → `403`, malformed or ambiguous framing → `400`, resolve or connect failure → `502`.
  *
  * It listens only on 127.0.0.1 or a Unix socket, never on another interface.
  */
@@ -133,11 +147,12 @@ export async function startEgressProxy(o: EgressProxyOptions): Promise<EgressPro
     throw new Error('the egress proxy listens only on 127.0.0.1 or a Unix socket');
   }
   const allow = [...o.allow];
-  const exactRules = allow.filter((r) => !r.startsWith('*.'));
   const resolve = o.resolve ?? defaultResolve;
   const idleMs = o.idleTimeoutMs ?? DEFAULT_IDLE_MS;
   const sockets = new Set<Duplex>();
+  let closed = false;
   const track = (s: Duplex): void => {
+    if (closed) return void s.destroy();
     sockets.add(s);
     s.once('close', () => sockets.delete(s));
   };
@@ -167,9 +182,9 @@ export async function startEgressProxy(o: EgressProxyOptions): Promise<EgressPro
       return { ok: false, status: 502, body: `uncage: could not resolve ${t.host}` };
     }
     if (!isIP(ip)) return { ok: false, status: 502, body: `uncage: could not resolve ${t.host}` };
-    if (isBlockedAddress(ip) && !hostAllowed(t.host, exactRules, t.port) && !hostAllowed(ip, allow, t.port)) {
+    if (isBlockedAddress(ip) && !isLocalName(t.bare) && !hostAllowed(ip, allow, t.port)) {
       report({ host: t.host, port: t.port, allowed: false, method });
-      return { ok: false, status: 403, body: `${denyBody(t.host)} (it resolves to the private address ${ip})` };
+      return { ok: false, status: 403, body: denyBody(t.host) };
     }
     report({ host: t.host, port: t.port, allowed: true, method });
     return { ok: true, ip };
@@ -192,7 +207,7 @@ export async function startEgressProxy(o: EgressProxyOptions): Promise<EgressPro
     }
     const t = toTarget(split.host, split.port);
     const r = await decide(t, 'CONNECT');
-    if (client.destroyed) return;
+    if (closed || client.destroyed) return void client.destroy();
     if (!r.ok) return rawReply(client, r.status, REASON[r.status]!, r.body);
     const upstream = connect({ host: r.ip, port: t.port });
     track(upstream);
@@ -229,7 +244,11 @@ export async function startEgressProxy(o: EgressProxyOptions): Promise<EgressPro
     const parsed = parseAbsolute(req.url ?? '');
     if (!parsed) return reply(res, 400, 'uncage: the proxy takes absolute-form http:// requests and CONNECT');
     const method = req.method ?? 'GET';
+    // Node refuses Content-Length together with Transfer-Encoding; refuse it here too, never guess.
+    const chunked = req.headers['transfer-encoding'] !== undefined;
+    if (chunked && req.headers['content-length'] !== undefined) return reply(res, 400, 'uncage: ambiguous request framing');
     const r = await decide(parsed.target, method);
+    if (closed || req.destroyed || res.destroyed || res.socket?.destroyed !== false) return void res.destroy();
     if (!r.ok) return reply(res, r.status, r.body);
     const headers: string[] = [];
     const connectionListed = new Set(
@@ -245,6 +264,10 @@ export async function startEgressProxy(o: EgressProxyOptions): Promise<EgressPro
       headers.push(name, req.rawHeaders[i + 1]!);
     }
     headers.push('Host', parsed.authority);
+    // Transfer-Encoding is hop-by-hop, but a chunked body must stay framed on the next hop whatever the
+    // method (Node does not chunk GET/HEAD/DELETE/OPTIONS bodies by default): otherwise the body's bytes
+    // would reach the upstream as a second, smuggled request.
+    if (chunked) headers.push('Transfer-Encoding', 'chunked');
     const up = httpRequest({ host: r.ip, port: parsed.target.port, method, path: parsed.path, headers, setHost: false, agent: false });
     up.setTimeout(idleMs, () => up.destroy());
     up.on('socket', (s) => track(s));
@@ -304,6 +327,7 @@ export async function startEgressProxy(o: EgressProxyOptions): Promise<EgressPro
     socketPath,
     close: () =>
       (closing ??= new Promise<void>((done) => {
+        closed = true;
         server.close(() => done());
         for (const s of sockets) s.destroy();
         server.closeAllConnections();

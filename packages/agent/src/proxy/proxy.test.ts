@@ -197,21 +197,133 @@ describe('egress proxy', () => {
     expect((await raw({ port: listed.p.port! }, 'CONNECT allowed.test:443 HTTP/1.1\r\n\r\n')).status).toBe(403);
   });
 
-  it('a wildcard name that resolves to a private or loopback address is refused (DNS rebinding)', async () => {
+  it('a public name that resolves to a private or loopback address is refused, exact rule or not (DNS rebinding)', async () => {
     const echo = await echoServer();
-    const resolve = resolveMap({ 'a.allowed.test': '127.0.0.1', 'b.allowed.test': '::ffff:10.0.0.7', 'site.test': '127.0.0.1' });
-    const { p, decisions } = await proxy({ allow: [`*.allowed.test:${echo.port}`, `site.test:${echo.port}`], resolve });
-    const r = await raw({ port: p.port! }, `CONNECT a.allowed.test:${echo.port} HTTP/1.1\r\n\r\n`);
-    expect(r.status).toBe(403);
-    expect(await r.rest()).toContain('a.allowed.test');
-    expect((await raw({ port: p.port! }, `CONNECT b.allowed.test:${echo.port} HTTP/1.1\r\n\r\n`)).status).toBe(403);
-    expect(decisions.slice(0, 2).map((d) => d.allowed)).toEqual([false, false]);
-    // An exactly listed name (the site's own local origin) may resolve to loopback.
-    expect((await raw({ port: p.port! }, `CONNECT site.test:${echo.port} HTTP/1.1\r\n\r\n`)).status).toBe(200);
+    let upstreamConnections = 0;
+    echo.server.on('connection', () => upstreamConnections++);
+    const P = echo.port;
+    const resolve = resolveMap({
+      'site-example.com': '192.168.1.1',
+      'api.site-example.com': '127.0.0.1',
+      'b.site-example.com': '::ffff:10.0.0.7',
+      'nas.site-example.com': '127.0.0.1',
+      'lan.site-example.com': '10.0.0.5',
+      localhost: '127.0.0.1',
+      'dev.localhost': '127.0.0.1',
+      'intranet.internal': '127.0.0.1',
+      nas: '127.0.0.1',
+    });
+    const { p, decisions } = await proxy({
+      allow: [
+        'site-example.com:443', // the auto-added site origin: an exact rule the site's DNS controls
+        `api.site-example.com:${P}`,
+        `*.site-example.com:${P}`,
+        `localhost:${P}`,
+        `dev.localhost:${P}`,
+        `intranet.internal:${P}`,
+        `nas:${P}`,
+        `127.0.0.1:${P}`,
+        `10.0.0.5:${P}`,
+      ],
+      resolve,
+    });
+    const status = async (target: string): Promise<{ status: number; body: () => Promise<string> }> => {
+      const r = await raw({ port: p.port! }, `CONNECT ${target} HTTP/1.1\r\n\r\n`);
+      return { status: r.status, body: r.rest };
+    };
+    // Exact rules under a public registrable domain: refused, with the brief's body and no upstream connection.
+    const origin = await status('site-example.com:443');
+    expect(origin.status).toBe(403);
+    expect(await origin.body()).toBe("uncage: site-example.com is not in this site's network allowlist");
+    expect((await status(`b.site-example.com:${P}`)).status).toBe(403);
+    expect(decisions.map((d) => d.allowed)).toEqual([false, false]);
+    expect(upstreamConnections).toBe(0);
+    // The resolved address itself is listed: allowed.
+    expect((await status(`api.site-example.com:${P}`)).status).toBe(200);
+    // Inherently local names: localhost, *.localhost, and names with no ICANN public suffix.
+    expect((await status(`localhost:${P}`)).status).toBe(200);
+    expect((await status(`dev.localhost:${P}`)).status).toBe(200);
+    expect((await status(`intranet.internal:${P}`)).status).toBe(200);
+    expect((await status(`nas:${P}`)).status).toBe(200);
 
-    // Listing the private address itself allows the wildcard name to reach it.
-    const viaIp = await proxy({ allow: [`*.allowed.test:${echo.port}`, `127.0.0.1:${echo.port}`], resolve });
-    expect((await raw({ port: viaIp.p.port! }, `CONNECT a.allowed.test:${echo.port} HTTP/1.1\r\n\r\n`)).status).toBe(200);
+    // A listed private IP (10.0.0.5) lets a public name resolving to it through (the decision; the
+    // address is unroutable here, so the connection itself is not awaited).
+    const s = connect(p.port!, '127.0.0.1');
+    s.on('error', () => {});
+    cleanups.push(() => void s.destroy());
+    s.write(`CONNECT lan.site-example.com:${P} HTTP/1.1\r\n\r\n`);
+    const deadline = Date.now() + 5000;
+    while (!decisions.some((d) => d.host === 'lan.site-example.com')) {
+      if (Date.now() > deadline) throw new Error('no decision');
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(decisions.find((d) => d.host === 'lan.site-example.com')?.allowed).toBe(true);
+  });
+
+  it('a chunked body on GET is forwarded with its framing (no request smuggling)', async () => {
+    const received: string[] = [];
+    const origin = createServer((s) => {
+      s.on('error', () => {});
+      s.on('data', (c: Buffer) => received.push(c.toString()));
+    });
+    await new Promise<void>((r) => origin.listen(0, '127.0.0.1', r));
+    cleanups.push(() => new Promise<void>((r) => origin.close(() => r())));
+    const port = (origin.address() as AddressInfo).port;
+    const { p } = await proxy({ allow: [`allowed.test:${port}`], resolve: resolveMap({ 'allowed.test': '127.0.0.1' }) });
+    const smuggled = 'GET /smuggled HTTP/1.1\r\nHost: evil.example\r\n\r\n';
+    const s = connect(p.port!, '127.0.0.1');
+    s.on('error', () => {});
+    cleanups.push(() => void s.destroy());
+    s.write(
+      `GET http://allowed.test:${port}/ HTTP/1.1\r\nHost: allowed.test\r\nTransfer-Encoding: chunked\r\n\r\n` +
+        `${smuggled.length.toString(16)}\r\n${smuggled}\r\n0\r\n\r\n`,
+    );
+    const deadline = Date.now() + 5000;
+    while (!received.join('').includes('\r\n0\r\n\r\n')) {
+      if (Date.now() > deadline) throw new Error(`upstream got ${JSON.stringify(received.join(''))}`);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const got = received.join('');
+    expect(got.toLowerCase()).toContain('transfer-encoding: chunked');
+    // The smuggled bytes arrive only inside a chunk, never as a bare request line after the head.
+    const head = got.slice(0, got.indexOf('\r\n\r\n') + 4);
+    expect(got.slice(head.length).startsWith(`${smuggled.length.toString(16)}\r\n`)).toBe(true);
+  });
+
+  it('a request with both Content-Length and Transfer-Encoding is refused', async () => {
+    const { p } = await proxy({ allow: ['allowed.test'], resolve: resolveMap({ 'allowed.test': '127.0.0.1' }) });
+    const r = await raw(
+      { port: p.port! },
+      'POST http://allowed.test/ HTTP/1.1\r\nHost: allowed.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n',
+    );
+    expect(r.status).toBe(400);
+  });
+
+  it('close() or a client disconnect during resolution opens no upstream connection', async () => {
+    const origin = await httpOrigin();
+    let upstreamConnections = 0;
+    origin.server.on('connection', () => upstreamConnections++);
+    const slow = async (): Promise<string> => {
+      await new Promise((r) => setTimeout(r, 200));
+      return '127.0.0.1';
+    };
+    // Client goes away while the name resolves.
+    const a = await proxy({ allow: [`allowed.test:${origin.port}`], resolve: slow });
+    const s = connect(a.p.port!, '127.0.0.1');
+    s.on('error', () => {});
+    s.write(`GET http://allowed.test:${origin.port}/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n`);
+    await new Promise((r) => setTimeout(r, 50));
+    s.destroy();
+    // close() while the name resolves.
+    const b = await startEgressProxy({ allow: [`allowed.test:${origin.port}`], resolve: slow });
+    const t = connect(b.port!, '127.0.0.1');
+    t.on('error', () => {});
+    cleanups.push(() => void t.destroy());
+    t.write(`GET http://allowed.test:${origin.port}/ HTTP/1.1\r\nHost: allowed.test\r\n\r\n`);
+    await new Promise((r) => setTimeout(r, 50));
+    await b.close();
+    await new Promise((r) => setTimeout(r, 400));
+    expect(upstreamConnections).toBe(0);
   });
 
   it('classifies loopback, private, link-local and mapped addresses', () => {
