@@ -1,0 +1,24 @@
+/**
+ * Node-only helpers (`@uncage/protocol/node`) for runtime adapters: shell-free command resolution
+ * (Windows npm shims included), skill materialization under a caller-chosen root, and starting /
+ * ending a run's backend process tree. The package root stays free of `node:` imports.
+ *
+ * @module node
+ */
+export { materializeSkills } from './skills.js';
+export { killTree, spawnRun } from './process.js';
+export {
+  cmdLine,
+  findCommand,
+  isCmdLine,
+  parseNpmCmdShim,
+  isSystemTool,
+  resolveCommand,
+  safeExecFile,
+  systemCmd,
+  systemTool,
+  type SystemToolName,
+  UnsafeCommandError,
+  type ResolvedCommand,
+  type ResolveOptions,
+} from './exe.js';

@@ -6,3 +6,4 @@ export * from './commands.js';
 export * from './reports.js';
 export * from './api.js';
 export * from './agent-frames.js';
+export * from './runtime.js';

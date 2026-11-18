@@ -18,10 +18,10 @@ const startRun = {
 };
 
 describe('CommandArgsSchemas.startRun', () => {
-  it('accepts args with tool descriptors and keeps them as sent', () => {
+  it('accepts args with tool descriptors and keeps them as sent (skills default to [])', () => {
     const r = CommandArgsSchemas.startRun.safeParse(startRun);
     expect(r.success).toBe(true);
-    expect(r.data).toEqual(startRun);
+    expect(r.data).toEqual({ ...startRun, skills: [] });
   });
 
   it('accepts an empty tool list and tolerates extra fields', () => {
@@ -47,7 +47,7 @@ describe('CommandArgsSchemas.startRun', () => {
 describe('CommandArgsSchemas.startRun runtime and settings', () => {
   it('accepts optional runtime and settings and rejects wrong types', () => {
     const ok = { ...startRun, runtime: 'fake', settings: { model: 'x' } };
-    expect(CommandArgsSchemas.startRun.safeParse(ok).data).toEqual(ok);
+    expect(CommandArgsSchemas.startRun.safeParse(ok).data).toEqual({ ...ok, skills: [] });
     expect(CommandArgsSchemas.startRun.safeParse(startRun).success).toBe(true);
     expect(CommandArgsSchemas.startRun.safeParse({ ...startRun, runtime: 1 }).success).toBe(false);
     expect(CommandArgsSchemas.startRun.safeParse({ ...startRun, settings: 'x' }).success).toBe(false);

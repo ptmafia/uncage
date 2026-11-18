@@ -1,0 +1,79 @@
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import type { SpawnSpec } from '../runtime.js';
+import { killTree, spawnRun } from './index.js';
+
+const tmp = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'uncage-proc-')));
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const exit = (c: ReturnType<typeof spawnRun>): Promise<number | null> => new Promise((r) => c.once('exit', (code) => r(code)));
+
+describe('spawnRun', () => {
+  it('spawnRun passes env verbatim and applies wrap', async () => {
+    const dir = tmp();
+    const recorder = join(dir, 'recorder.cjs');
+    const out = join(dir, 'out.json');
+    // The wrapper records that it ran, then runs the wrapped command.
+    writeFileSync(
+      recorder,
+      `const { spawnSync } = require('node:child_process');
+require('node:fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify({ wrapped: process.argv.slice(2), cwd: process.cwd() }));
+const r = spawnSync(process.argv[2], process.argv.slice(3), { stdio: 'inherit' });
+process.exit(r.status ?? 1);`,
+    );
+    const spec: SpawnSpec = { file: process.execPath, args: ['-e', 'process.stdout.write(JSON.stringify(process.env))'] };
+    const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', X: '1' };
+    const child = spawnRun(spec, { cwd: dir, env, wrap: (c) => ({ file: process.execPath, args: [recorder, c.file, ...c.args] }) });
+    let stdout = '';
+    child.stdout!.on('data', (d: Buffer) => (stdout += d.toString()));
+    expect(await exit(child)).toBe(0);
+    // macOS CoreFoundation adds __CF_USER_TEXT_ENCODING to every process it starts; nothing else may appear.
+    const seen = Object.fromEntries(Object.entries(JSON.parse(stdout) as Record<string, string>).filter(([k]) => k !== '__CF_USER_TEXT_ENCODING'));
+    expect(seen).toEqual(env);
+    expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ wrapped: [spec.file, ...spec.args], cwd: dir });
+  });
+
+  it('spawns the spec itself without a wrap', async () => {
+    const child = spawnRun({ file: process.execPath, args: ['-e', 'process.stdout.write(process.env.X ?? "-")'] }, { cwd: tmp(), env: { X: 'y' }, wrap: null });
+    let stdout = '';
+    child.stdout!.on('data', (d: Buffer) => (stdout += d.toString()));
+    expect(await exit(child)).toBe(0);
+    expect(stdout).toBe('y');
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('killTree (POSIX)', () => {
+  it('killTree ends a child and its grandchild', async () => {
+    const child = spawnRun({ file: '/bin/sh', args: ['-c', 'sleep 60 & echo $!; wait'] }, { cwd: tmp(), env: { PATH: '/usr/bin:/bin' }, wrap: null });
+    const grandchild = await new Promise<number>((resolve) => child.stdout!.once('data', (d: Buffer) => resolve(Number(d.toString().trim()))));
+    expect(alive(grandchild)).toBe(true);
+    const started = Date.now();
+    await killTree(child, 1000);
+    expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+    await vi.waitFor(() => expect(alive(grandchild)).toBe(false), { timeout: 4000 - (Date.now() - started), interval: 50 });
+  }, 10_000);
+
+  it('SIGKILLs the group after the grace period when SIGTERM is ignored', async () => {
+    const child = spawnRun({ file: '/bin/sh', args: ['-c', "trap '' TERM; sleep 60 & echo $!; while :; do wait; done"] }, { cwd: tmp(), env: { PATH: '/usr/bin:/bin' }, wrap: null });
+    const grandchild = await new Promise<number>((resolve) => child.stdout!.once('data', (d: Buffer) => resolve(Number(d.toString().trim()))));
+    const started = Date.now();
+    await killTree(child, 300);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+    expect(child.signalCode).toBe('SIGKILL');
+    await vi.waitFor(() => expect(alive(grandchild)).toBe(false), { timeout: 2000, interval: 50 });
+  }, 10_000);
+
+  it('resolves at once for a child that already exited', async () => {
+    const child = spawnRun({ file: '/bin/sh', args: ['-c', 'exit 0'] }, { cwd: tmp(), env: {}, wrap: null });
+    await exit(child);
+    await expect(killTree(child, 1000)).resolves.toBeUndefined();
+  });
+});

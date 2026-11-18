@@ -14,6 +14,12 @@ export const ERROR_CODES = [
   'runtime_unavailable',
   'rate_limited',
   'internal',
+  'runtime_error',
+  'runtime_disconnected',
+  'auth_required',
+  'native_session_lost',
+  'policy_denied',
+  'tool_declined',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

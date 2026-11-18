@@ -1,4 +1,6 @@
-import type { ErrorBody, RunPermission, ToolDescriptor } from '@uncage/protocol';
+import type { ErrorBody, RunPermission, SiteToolOutcome, ToolDescriptor } from '@uncage/protocol';
+
+export type { SiteToolOutcome };
 
 // Phase-2 internal runtime seam of the agent (UNSTABLE public surface). Phase 3 replaces these types with the neutral `Runtime`
 // contract in @uncage/protocol; nothing outside `src/runtime/` should define its own copy.
@@ -17,9 +19,6 @@ export type HostRunInput = {
   /** The runtime's own session reference from an earlier run in this session, if any. */
   nativeRef?: string;
 };
-
-/** Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). Outcome of a site tool call, as answered by the site. */
-export type SiteToolOutcome = { ok: true; result: unknown } | { ok: false; error: ErrorBody };
 
 /** Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). Host services available to a running runtime. Both waits reject with an `AbortError` once the run is cancelled or over. */
 export type HostRunContext = {

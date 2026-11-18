@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { RUN_PERMISSIONS } from './api.js';
 import { ErrorBodySchema, ToolDescriptorSchema } from './errors.js';
+import { SkillSpecSchema } from './runtime.js';
 
 export type CommandOp =
   | 'createSession'
@@ -29,6 +30,8 @@ export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
     /** The session's runtime and settings, so the agent needs no session lookup (the hub always sends both). */
     runtime: z.string().optional(),
     settings: z.record(z.string(), z.unknown()).optional(),
+    /** The site's skills for this run. */
+    skills: z.array(SkillSpecSchema).max(64).default([]),
   }),
   cancelRun: z.looseObject({ runId: z.string() }),
   decide: z.looseObject({ approvalId: z.string(), decision: z.enum(['allow', 'deny']) }),
