@@ -122,8 +122,46 @@ describe('loopback pairing', () => {
   it('pair info shows the origin, manifest and its hash', async () => {
     const r = await send('GET', `/api/pair?challenge=${CHALLENGE}&callback=${encodeURIComponent(CALLBACK)}&state=s`, { user: 'u1' });
     expect(r.status).toBe(200);
-    expect(r.json).toEqual({ origin: SITE, manifest: DEFAULT_MANIFEST, manifestHash: await manifestHash(DEFAULT_MANIFEST) });
+    expect(r.json).toEqual({ origin: SITE, manifest: DEFAULT_MANIFEST, manifestHash: await manifestHash(DEFAULT_MANIFEST), account: { id: 'u1' } });
     expect((await send('GET', `/api/pair?challenge=${CHALLENGE}&callback=${encodeURIComponent(CALLBACK)}&state=s`)).status).toBe(401);
+  });
+
+  it('pair info shows the signed-in account label', async () => {
+    await reset({ getUser: async (req) => (req.headers.get('x-user') ? { id: 'u1', label: 'ada@example.com\u202E\n' } : null) });
+    const r = await send('GET', `/api/pair?challenge=${CHALLENGE}&callback=${encodeURIComponent(CALLBACK)}&state=s`, { user: 'u1' });
+    expect(r.json.account).toEqual({ id: 'u1', label: 'ada@example.com' });
+  });
+
+  it('exchange rejects a malformed verifier', async () => {
+    const code = await approve();
+    for (const verifier of ['short', 'v'.repeat(42), 'v'.repeat(129), 'v'.repeat(42) + ' ', 'v'.repeat(42) + '+', 'v'.repeat(42) + '/']) {
+      const r = await exchange(code, verifier);
+      expect([r.status, r.json.code], verifier).toEqual([400, 'invalid_request']);
+    }
+    // A malformed verifier does not spend the code.
+    expect((await exchange(code)).status).toBe(200);
+    expect((await exchange(await approve('u1', challengeOf('a.b~c-' + 'x'.repeat(37))), 'a.b~c-' + 'x'.repeat(37))).status).toBe(200);
+  });
+
+  it('machine name with control and bidi chars is sanitized before onMachineConnected', async () => {
+    const seen: MachineConnectedEvent[] = [];
+    await reset({ onMachineConnected: async (e) => void seen.push(e) });
+    const { ticket } = await issueTicket();
+    const r = await send('POST', '/agent/pair/ticket', { body: { ticket, name: 'evil\u202Egnp.exe\r\n\u0007box' + 'x'.repeat(300), os: 'li\u2067nux\u0000' } });
+    expect(r.status).toBe(200);
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    const name = 'evilgnp.exebox' + 'x'.repeat(114);
+    expect(seen[0]!.machine).toMatchObject({ name, os: 'linux' });
+    expect(name).toHaveLength(128);
+    const [view] = await machines();
+    expect(view).toMatchObject({ name, os: 'linux' });
+    // hello sanitizes the same way.
+    const out = r.json as unknown as PairExchangeResponse;
+    await send('POST', '/agent/hello', {
+      token: out.token,
+      body: { protocol: PROTOCOL, agentVersion: '1.0.0', name: 'new\u200Fname\t', os: 'mac\u001bos', runtimes: [] },
+    });
+    expect((await machines())[0]).toMatchObject({ name: 'newname', os: 'macos' });
   });
 
   it('approve requires a signed-in user and same-origin POST', async () => {
@@ -360,14 +398,14 @@ describe('manifest delivery and grant state', () => {
     expect(await commandsOf(out.machineId)).toEqual([]);
   });
 
-  it('a reported grant hash that differs from the manifest enqueues grantUpdate once per hash', async () => {
+  it('a reported grant hash that differs from the manifest enqueues grantUpdate once per reported/served pair', async () => {
     await reset({ capabilities: manifest });
     const out = await paired();
     const hash = await manifestHash(manifest);
     await hello(out.token, { state: 'accepted', version: 2, hash: 'sha256:old' });
     await send('POST', '/agent/grant', { token: out.token, body: { state: 'accepted', version: 2, hash: 'sha256:old' } });
     await hello(out.token, { state: 'accepted', version: 2, hash: 'sha256:old' });
-    expect((await commandsOf(out.machineId)).map((c) => [c.id, c.op, c.args])).toEqual([[`grant:${hash}`, 'grantUpdate', { version: 3, hash }]]);
+    expect((await commandsOf(out.machineId)).map((c) => [c.id, c.op, c.args])).toEqual([[`grant:sha256:old:${hash}`, 'grantUpdate', { version: 3, hash }]]);
     // Matching hash: nothing more. A hello without grant (older agent): nothing.
     await hello(out.token, { state: 'accepted', version: 3, hash });
     await hello(out.token);
@@ -377,7 +415,32 @@ describe('manifest delivery and grant state', () => {
     await reset({ capabilities: v4 });
     await hello(out.token, { state: 'accepted', version: 3, hash });
     const cmds = await commandsOf(out.machineId);
-    expect(cmds.map((c) => c.id)).toEqual([`grant:${hash}`, `grant:${await manifestHash(v4)}`]);
+    expect(cmds.map((c) => c.id)).toEqual([`grant:sha256:old:${hash}`, `grant:${hash}:${await manifestHash(v4)}`]);
+  });
+
+  it('grantUpdate re-issued on an A→B→A→B flip', async () => {
+    const a = manifest;
+    const b = { ...manifest, version: 4 };
+    const [ha, hb] = [await manifestHash(a), await manifestHash(b)];
+    await reset({ capabilities: a });
+    const out = await paired();
+    const accepted = (version: number, hash: string) => ({ state: 'accepted', version, hash });
+    // Served A, agent holds nothing yet: update to A.
+    await hello(out.token, { state: 'none', version: null, hash: null });
+    await hello(out.token, accepted(3, ha));
+    // Rolling deploys: the served manifest flips B, A, B; the agent follows each time.
+    for (const [served, held] of [[b, accepted(3, ha)], [a, accepted(4, hb)], [b, accepted(3, ha)]] as const) {
+      await reset({ capabilities: served });
+      await hello(out.token, held);
+      // A repeated report of the same holding is not re-issued.
+      await send('POST', '/agent/grant', { token: out.token, body: held });
+      await hello(out.token, held);
+    }
+    const cmds = (await commandsOf(out.machineId)).filter((c) => c.op === 'grantUpdate');
+    expect(cmds.map((c) => (c.args as { hash: string }).hash)).toEqual([ha, hb, ha, hb]);
+    expect(new Set(cmds.map((c) => c.id)).size).toBe(4);
+    expect(cmds[0]!.id).toBe(`grant:none:${ha}`);
+    expect(cmds[1]!.id).toBe(`grant:${ha}:${hb}`);
   });
 
   it('grantUpdate wakes a waiting long-poll', async () => {

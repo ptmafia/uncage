@@ -15,11 +15,14 @@ import {
 } from '@uncage/protocol';
 import { z } from 'zod';
 import type { ServedManifest } from './agent-core.js';
-import { MAX_HELLO_FIELD_CHARS } from './agent-core.js';
 import { hashToken } from './auth.js';
 import { HubHttpError, errorResponse, jsonResponse as json, readJson } from './http/errors.js';
 import type { RouteContext, RouteHandler, Router } from './http/router.js';
 import type { HubStore, HubTx, MachineRecord } from './store/types.js';
+import { displayText } from './text.js';
+
+/** The signed-in user as the site's `getUser` returns it; `label` (e.g. an email) is shown on the pair page. */
+export type HubUser = { id: string; label?: string };
 
 /** What `HubOptions.onMachineConnected` receives after a machine paired (spec §6.5, headless step 3). */
 export type MachineConnectedEvent = {
@@ -47,7 +50,7 @@ export type PairingDeps = {
 };
 
 /** Wraps a browser route: same-site JSON POST (CSRF) and a signed-in user, else 4xx. */
-export type BrowserAuth = (fn: (ctx: RouteContext, userId: string) => Promise<Response>) => RouteHandler;
+export type BrowserAuth = (fn: (ctx: RouteContext, userId: string, user: HubUser) => Promise<Response>) => RouteHandler;
 
 /** Unauthenticated pairing exchanges allowed per client IP per window (only when the IP is known, ledger X25). */
 export const EXCHANGE_LIMIT = 10;
@@ -59,10 +62,11 @@ const PAIR_BODY_BYTES = 4 * 1024;
 const MAX_STATE_CHARS = 512;
 /** A PKCE S256 challenge: base64url (no padding) of a SHA-256 digest. */
 const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+/** A PKCE code verifier (RFC 7636 §4.1): 43-128 unreserved characters. */
+const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
 const TICKET_PREFIX = 'uct_';
 const TOKEN_PREFIX = 'umt_';
 
-const field = (s: string) => s.slice(0, MAX_HELLO_FIELD_CHARS);
 
 function base64url(bytes: Uint8Array): string {
   let bin = '';
@@ -133,18 +137,24 @@ export function registerPairingRoutes(router: Router, deps: PairingDeps, authed:
   const nowIso = () => deps.now().toISOString();
   const limiter = windowLimiter(EXCHANGE_LIMIT, EXCHANGE_WINDOW_MS);
 
-  const pairInfo = async (): Promise<PairInfoResponse> => {
+  const pairInfo = async (user: HubUser): Promise<PairInfoResponse> => {
     const served = await deps.served();
-    return { origin: deps.publicOrigin, manifest: served.manifest, manifestHash: served.hash };
+    const label = typeof user.label === 'string' ? displayText(user.label) : '';
+    return {
+      origin: deps.publicOrigin,
+      manifest: served.manifest,
+      manifestHash: served.hash,
+      account: { id: user.id, ...(label ? { label } : {}) },
+    };
   };
 
   router.add(
     'GET',
     '/api/pair',
-    authed(async ({ url }) => {
+    authed(async ({ url }, _userId, user) => {
       const q = (k: string) => url.searchParams.get(k) ?? '';
       checkPairRequest(q('challenge'), q('callback'), q('state'));
-      return json(200, await pairInfo());
+      return json(200, await pairInfo(user));
     }),
   );
 
@@ -206,8 +216,9 @@ export function registerPairingRoutes(router: Router, deps: PairingDeps, authed:
       id: secrets.id,
       userId: m.userId,
       tokenHash: secrets.tokenHash,
-      name: field(m.name),
-      os: field(m.os),
+      // Sanitized before storage and before the connection notice (A15).
+      name: displayText(m.name),
+      os: displayText(m.os),
       // Known after the agent's first hello.
       agentVersion: '',
       protocol: PROTOCOL.min,
@@ -250,6 +261,10 @@ export function registerPairingRoutes(router: Router, deps: PairingDeps, authed:
     '/agent/pair/exchange',
     limited(async ({ req }, ip) => {
       const body = parse(PairExchangeRequestSchema, await readJson(req, PAIR_BODY_BYTES));
+      // A malformed verifier is refused before the code is taken, so it does not spend it (A17).
+      if (!VERIFIER_RE.test(body.verifier)) {
+        throw new HubHttpError(400, { code: 'invalid_request', message: '`verifier` must be a PKCE code verifier (43-128 unreserved characters)' });
+      }
       const codeHash = await hashToken(body.code);
       const challenge = await pkceChallenge(body.verifier);
       const secrets = await newSecrets();

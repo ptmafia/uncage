@@ -79,11 +79,11 @@ describe('POST /agent/hello', () => {
 });
 
 describe('POST /agent/hello limits', () => {
-  it('keeps at most 256 characters of agentVersion, name and os', async () => {
+  it('keeps at most 256 characters of agentVersion and 128 of name and os', async () => {
     const r = await call('POST', '/agent/hello', { ...helloBody(), name: 'n'.repeat(1000), os: 'o'.repeat(257), agentVersion: 'v'.repeat(300) });
     expect(r.status).toBe(200);
     const m = await store.tx((t) => t.getMachine('m1'));
-    expect([m!.name.length, m!.os.length, m!.agentVersion.length]).toEqual([256, 256, 256]);
+    expect([m!.name.length, m!.os.length, m!.agentVersion.length]).toEqual([128, 128, 256]);
   });
 
   it('refuses a body over 64 KiB with 413', async () => {
