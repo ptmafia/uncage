@@ -1,0 +1,432 @@
+import { join } from 'node:path';
+import { PROTOCOL, type AgentHelloRequest } from '@uncage/protocol';
+import { AuditLog } from './audit.js';
+import { processCommand, type CommandDeps } from './commands.js';
+import type { GrantGuard } from './grants.js';
+import type { AgentLogger } from './logger.js';
+import { Outbox, type OutgoingReport } from './outbox.js';
+import { siteDir, siteKey } from './paths.js';
+import { RuntimeHost, type ReportSink } from './runtime/host.js';
+import type { RuntimeRegistry } from './runtime/registry.js';
+import { SiteState } from './state.js';
+import {
+  TransportError,
+  autoTransport,
+  defaultWsUrl,
+  httpTransport,
+  wsTransport,
+  type AgentTransport,
+  type TokenSource,
+} from './transport/index.js';
+
+/** One hub the agent connects to. */
+export type SiteOptions = {
+  /** The hub's base URL including its base path, e.g. `https://site.example/uncage`. */
+  hubUrl: string;
+  token: TokenSource;
+  /** Default `auto` (WebSocket when offered, else HTTP). */
+  transport?: 'auto' | 'ws' | 'http';
+  /** Default `defaultWsUrl(hubUrl)`. */
+  wsUrl?: string;
+};
+
+export type SiteLinkOptions = {
+  site: SiteOptions;
+  /** The agent's home directory; state lives under `<home>/.uncage/sites/<siteKey>`. */
+  home: string;
+  /** Shared by every site; must be loaded before `start()`. */
+  registry: RuntimeRegistry;
+  guard: GrantGuard;
+  hello: Omit<AgentHelloRequest, 'runtimes' | 'protocol'>;
+  outbox?: { maxBytes?: number; maxAgeMs?: number };
+  logger: AgentLogger;
+  fetch?: typeof fetch;
+  /** Reconnect backoff (exponential, full jitter). Default 250 ms to 30 s. */
+  backoff?: { minMs: number; maxMs: number };
+  /** How long the flush loop waits after the first new report, to batch. Default 20 ms. */
+  flushDelayMs?: number;
+};
+
+/** What a site link is doing. */
+export type SiteStatus = {
+  site: string;
+  hubUrl: string;
+  state: 'starting' | 'online' | 'offline' | 'revoked' | 'incompatible' | 'stopped';
+  transport?: 'http' | 'ws';
+  lastError?: string;
+  outbox: ReturnType<Outbox['stats']>;
+  activeRuns: number;
+};
+
+const STOP_FLUSH_MS = 2000;
+
+/** Thrown by the pull loop after a `revoke` command. */
+class Revoked extends Error {
+  constructor() {
+    super('the hub revoked this machine');
+  }
+}
+
+const shortError = (e: unknown): string => {
+  const m = e instanceof Error ? e.message : String(e);
+  return m.length > 200 ? `${m.slice(0, 197)}...` : m;
+};
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+type Session = { pull: AbortController; flush: AbortController };
+
+/**
+ * The agent's connection to one hub: owns the site's state, audit log, outbox and runtime host,
+ * and runs `hello` → (pull loop ‖ flush loop) until a transport error, then reconnects with backoff.
+ *
+ * `unauthorized` or a `revoke` command ends the link for good as `revoked`; `incompatible` as
+ * `incompatible`. The pull and flush loops share one transport; when one fails the other is
+ * aborted and awaited before the next `hello`, so `Outbox.adopt` never runs with a post pending.
+ */
+export class SiteLink {
+  private readonly o: SiteLinkOptions;
+  private readonly key: string;
+  private readonly dir: string;
+  private readonly backoff: { minMs: number; maxMs: number };
+  private readonly flushDelayMs: number;
+
+  private st: SiteStatus['state'] = 'starting';
+  private transportKind: 'http' | 'ws' | undefined;
+  private lastError: string | undefined;
+
+  private state!: SiteState;
+  private outbox!: Outbox;
+  private audit!: AuditLog;
+  private host!: RuntimeHost;
+  private transport!: AgentTransport;
+  private deps!: CommandDeps;
+
+  private starting: Promise<void> | undefined;
+  private loop: Promise<void> | undefined;
+  private stopping: Promise<void> | undefined;
+  /** No new pulls (stop in progress). */
+  private draining = false;
+  /** The loop must end (stopped, abandoned, revoked or incompatible). */
+  private halted = false;
+  /** Reports are no longer accepted (crash simulation). */
+  private abandoned = false;
+  private readonly halt = new AbortController();
+  private session: Session | undefined;
+  private readonly wakers = new Set<() => void>();
+
+  constructor(o: SiteLinkOptions) {
+    this.o = o;
+    this.key = siteKey(o.site.hubUrl);
+    this.dir = siteDir(o.home, this.key);
+    this.backoff = o.backoff ?? { minMs: 250, maxMs: 30_000 };
+    this.flushDelayMs = o.flushDelayMs ?? 20;
+  }
+
+  /**
+   * Opens the site's state, audit log and outbox, reports runs left over by a previous process as
+   * `run.incomplete` (`agent_restarted`), and starts the connection loop. Resolves once the loop
+   * has started (not once connected).
+   */
+  start(): Promise<void> {
+    this.starting ??= this.open();
+    return this.starting;
+  }
+
+  private async open(): Promise<void> {
+    const { logger } = this.o;
+    this.state = await SiteState.open(this.dir);
+    this.audit = new AuditLog(join(this.dir, 'audit.jsonl'), this.key, {
+      onError: (e) => logger.error('audit: write failed', { site: this.key, error: shortError(e) }),
+    });
+    this.outbox = await Outbox.open(join(this.dir, 'outbox.jsonl'), { ...this.o.outbox, logger });
+    const sink: ReportSink = { enqueue: (r) => this.enqueue(r) };
+    this.host = new RuntimeHost({
+      site: this.key,
+      registry: this.o.registry,
+      guard: this.o.guard,
+      audit: this.audit,
+      state: this.state,
+      sink,
+      logger,
+    });
+    this.deps = { host: this.host, state: this.state, sink, guard: this.o.guard, audit: this.audit, logger };
+
+    for (const { runId, sessionId } of this.state.activeRuns()) {
+      logger.warn('run left over by a previous agent process; reporting it incomplete', { site: this.key, runId });
+      // The outbox adds the run's lossy count (reports it dropped) to `droppedReports`.
+      await this.enqueue({
+        kind: 'event',
+        sessionId,
+        runId,
+        type: 'run.incomplete',
+        payload: { runId, reason: 'agent_restarted', droppedReports: 0 },
+        at: new Date().toISOString(),
+      });
+      await this.state.removeRun(runId);
+    }
+
+    this.transport = this.makeTransport();
+    if (this.halted) return;
+    this.loop = this.run().catch((e: unknown) => {
+      logger.error('site link loop failed', { site: this.key, error: shortError(e) });
+      this.st = 'offline';
+      this.lastError = shortError(e);
+    });
+  }
+
+  /**
+   * Stops the link: every active run ends as `run.incomplete` (`agent_stopped`), queued reports are
+   * flushed for up to 2 s while online, then the transport is closed.
+   */
+  stop(): Promise<void> {
+    this.stopping ??= this.shutdown();
+    return this.stopping;
+  }
+
+  private async shutdown(): Promise<void> {
+    await this.starting?.catch(() => {});
+    if (!this.loop) {
+      this.halted = true;
+      this.st = 'stopped';
+      return;
+    }
+    this.draining = true;
+    this.session?.pull.abort();
+    if (!this.halted) {
+      await this.host.stopAll('agent_stopped');
+      const deadline = Date.now() + STOP_FLUSH_MS;
+      while (this.st === 'online' && this.outbox.stats().count > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+    await this.end();
+    await this.outbox.flush().catch(() => {});
+    await this.audit.flush();
+    if (this.st !== 'revoked' && this.st !== 'incompatible') this.st = 'stopped';
+  }
+
+  /** Test hook (simulates a crash): ends the loops without stopping runs or flushing. */
+  async abandon(): Promise<void> {
+    await this.starting?.catch(() => {});
+    this.abandoned = true;
+    await this.end();
+    this.st = 'stopped';
+  }
+
+  /** Ends the loop and closes the transport. */
+  private async end(): Promise<void> {
+    this.halted = true;
+    this.halt.abort();
+    this.session?.pull.abort();
+    this.session?.flush.abort();
+    this.notify();
+    await this.transport?.close().catch(() => {});
+    await this.loop;
+  }
+
+  status(): SiteStatus {
+    return {
+      site: this.key,
+      hubUrl: this.o.site.hubUrl,
+      state: this.st,
+      ...(this.transportKind !== undefined && { transport: this.transportKind }),
+      ...(this.lastError !== undefined && { lastError: this.lastError }),
+      outbox: this.outbox?.stats() ?? { count: 0, bytes: 0, dropped: 0 },
+      activeRuns: this.host?.active().length ?? 0,
+    };
+  }
+
+  // ---- connection loop -------------------------------------------------------------------------
+
+  private makeTransport(): AgentTransport {
+    const { site, fetch, logger } = this.o;
+    switch (site.transport ?? 'auto') {
+      case 'http':
+        return httpTransport({ hubUrl: site.hubUrl, token: site.token, ...(fetch && { fetch }) });
+      case 'ws':
+        return wsTransport({ url: site.wsUrl ?? defaultWsUrl(site.hubUrl), token: site.token, logger });
+      case 'auto':
+        return autoTransport({
+          hubUrl: site.hubUrl,
+          token: site.token,
+          logger,
+          ...(site.wsUrl !== undefined && { wsUrl: site.wsUrl }),
+          ...(fetch && { fetch }),
+        });
+    }
+  }
+
+  private async run(): Promise<void> {
+    const { logger } = this.o;
+    let attempt = 0;
+    while (!this.halted) {
+      try {
+        const res = await this.transport.hello({ ...this.o.hello, protocol: PROTOCOL, runtimes: this.o.registry.describe() });
+        if (this.halted) break;
+        attempt = 0;
+        this.transportKind = this.transport.kind;
+        // Nothing is in flight here: the previous session's loops have ended.
+        await this.outbox.adopt(res.reportCursor);
+        if (res.commandCursorHint < this.state.commandCursor) {
+          logger.warn('hub command log is behind the local cursor; reading it again from the start', {
+            site: this.key,
+            local: this.state.commandCursor,
+            hub: res.commandCursorHint,
+          });
+          // The hub lost its log. Every command in its new log may be one this agent never saw
+          // (the hint is the newest seq, not the oldest unseen one), so read it all again; the
+          // recent command ids keep already processed ones from running twice.
+          await this.state.resetCursor(0);
+        }
+        this.st = 'online';
+        logger.info('connected', { site: this.key, transport: this.transport.kind });
+        await this.connected();
+      } catch (e) {
+        if (this.halted) break;
+        this.lastError = shortError(e);
+        if (e instanceof Revoked || (e instanceof TransportError && e.kind === 'unauthorized')) {
+          await this.revoked();
+          return;
+        }
+        if (e instanceof TransportError && e.kind === 'incompatible') {
+          logger.error('the hub speaks no protocol version this agent supports; upgrade the agent', {
+            site: this.key,
+            error: this.lastError,
+          });
+          this.st = 'incompatible';
+          this.halted = true;
+          await this.transport.close().catch(() => {});
+          return;
+        }
+        this.st = 'offline';
+        const cap = Math.min(this.backoff.maxMs, this.backoff.minMs * 2 ** Math.min(attempt, 30));
+        attempt++;
+        const delay = Math.random() * cap;
+        logger.warn('hub connection lost; retrying', { site: this.key, error: this.lastError, delayMs: Math.round(delay) });
+        await sleep(delay, this.halt.signal);
+      }
+    }
+  }
+
+  private async revoked(): Promise<void> {
+    const { logger } = this.o;
+    logger.error('the hub revoked this machine; the site link stops (pair again to reconnect)', { site: this.key });
+    this.st = 'revoked';
+    this.halted = true;
+    await this.host.stopAll('machine_revoked');
+    await this.audit.append({ action: 'site.revoked', grantRef: null, decision: 'info' });
+    await this.transport.close().catch(() => {});
+  }
+
+  /** Runs the pull and flush loops until one fails (rethrown) or both end (link halted). */
+  private async connected(): Promise<void> {
+    const s: Session = { pull: new AbortController(), flush: new AbortController() };
+    this.session = s;
+    if (this.draining) s.pull.abort();
+    let failure: { e: unknown } | undefined;
+    const fail = (e: unknown) => {
+      failure ??= { e };
+      s.pull.abort();
+      s.flush.abort();
+      this.notify();
+    };
+    await Promise.all([this.pullLoop(s.pull.signal).catch(fail), this.flushLoop(s.flush.signal).catch(fail)]);
+    this.session = undefined;
+    if (failure) throw failure.e;
+  }
+
+  private async pullLoop(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted) {
+      let commands;
+      try {
+        commands = await this.transport.pull(this.state.commandCursor, signal);
+      } catch (e) {
+        if (signal.aborted) return;
+        throw e;
+      }
+      for (const cmd of commands) {
+        if (signal.aborted) return;
+        if (cmd.seq <= this.state.commandCursor) continue;
+        await processCommand(cmd, this.deps);
+        if (cmd.op === 'revoke') throw new Revoked();
+      }
+    }
+  }
+
+  private async flushLoop(signal: AbortSignal): Promise<void> {
+    const { logger } = this.o;
+    for (;;) {
+      await this.waitForReports(signal);
+      if (signal.aborted) return;
+      await sleep(this.flushDelayMs, signal);
+      if (signal.aborted) return;
+      // [] while reports are queued means "not durable yet": retry after the flush delay.
+      const batch = await this.outbox.next();
+      if (signal.aborted) return;
+      if (batch.length === 0) continue;
+      let cursor: number;
+      try {
+        cursor = (await this.transport.post(this.outbox.cursor, batch)).cursor;
+      } catch (e) {
+        if (e instanceof TransportError && e.kind === 'gap' && e.cursor !== undefined) {
+          logger.info('hub report cursor differs; renumbering', { site: this.key, local: this.outbox.cursor, hub: e.cursor });
+          await this.outbox.adopt(e.cursor);
+          continue;
+        }
+        if (e instanceof TransportError && e.kind === 'rejected') {
+          logger.error('hub rejected a report batch; keeping it and backing off', {
+            site: this.key,
+            error: shortError(e),
+            first: batch[0]?.seq,
+            count: batch.length,
+          });
+        }
+        throw e;
+      }
+      await this.outbox.ack(cursor);
+    }
+  }
+
+  // ---- outbox wiring ---------------------------------------------------------------------------
+
+  private async enqueue(r: OutgoingReport): Promise<number> {
+    if (this.abandoned) return 0;
+    try {
+      return await this.outbox.enqueue(r);
+    } finally {
+      this.notify();
+    }
+  }
+
+  private notify(): void {
+    for (const w of [...this.wakers]) w();
+  }
+
+  /** Resolves once the outbox holds reports, or `signal` aborts. */
+  private waitForReports(signal: AbortSignal): Promise<void> {
+    if (signal.aborted || this.outbox.stats().count > 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        if (!signal.aborted && this.outbox.stats().count === 0) return;
+        this.wakers.delete(done);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      this.wakers.add(done);
+      signal.addEventListener('abort', done, { once: true });
+    });
+  }
+}

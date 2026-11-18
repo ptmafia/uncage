@@ -1,0 +1,191 @@
+/* eslint-disable require-yield -- scripted runtimes */
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Command } from '@uncage/protocol';
+import { describe, expect, it } from 'vitest';
+import { AuditLog, readAudit } from './audit.js';
+import { processCommand } from './commands.js';
+import { unrestrictedGrantGuard, type GrantGuard } from './grants.js';
+import { silentLogger } from './logger.js';
+import type { OutgoingReport } from './outbox.js';
+import { RuntimeHost } from './runtime/host.js';
+import { RuntimeRegistry } from './runtime/registry.js';
+import type { HostedRuntime, HostRunInput } from './runtime/types.js';
+import { SiteState } from './state.js';
+
+function fakeRuntime(id: string, available = true): HostedRuntime & { inputs: HostRunInput[] } {
+  const inputs: HostRunInput[] = [];
+  return {
+    id,
+    inputs,
+    probe: async () => (available ? { available: true } : { available: false, reason: 'not installed' }),
+    async *run(input) {
+      inputs.push(input);
+    },
+  };
+}
+
+async function setup(o: { guard?: GrantGuard } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'uncage-cmd-'));
+  const state = await SiteState.open(join(dir, 'site'));
+  const auditFile = join(dir, 'audit.jsonl');
+  const audit = new AuditLog(auditFile, 'site1');
+  const fake = fakeRuntime('fake');
+  const registry = new RuntimeRegistry([
+    { id: 'fake', load: async () => fake },
+    { id: 'gone', load: async () => fakeRuntime('gone', false) },
+  ]);
+  await registry.load();
+  const reports: OutgoingReport[] = [];
+  const sink = { enqueue: async (r: OutgoingReport) => reports.push(r) };
+  const guard = o.guard ?? unrestrictedGrantGuard();
+  const host = new RuntimeHost({ site: 'site1', registry, guard, audit, state, sink });
+  let seq = 0;
+  const run = async (op: string, args: unknown, id?: string) => {
+    seq++;
+    const cmd: Command = { seq, id: id ?? `c${seq}`, op, args, at: new Date().toISOString() };
+    await processCommand(cmd, { host, state, sink, guard, audit, logger: silentLogger });
+    return cmd;
+  };
+  const results = () => reports.filter((r) => r.kind === 'commandResult');
+  const auditEntries = async () => {
+    await audit.flush();
+    return readAudit(auditFile);
+  };
+  return { state, host, fake, reports, results, run, auditEntries };
+}
+
+const startArgs = { sessionId: 's1', runId: 'r1', prompt: 'hi', permission: 'write', tools: [], runtime: 'fake', settings: {} };
+
+describe('processCommand', () => {
+  it('createSession stores the session and answers ok', async () => {
+    const t = await setup();
+    await t.run('createSession', { sessionId: 's1', runtime: 'fake' });
+    expect(t.results()).toMatchObject([{ kind: 'commandResult', commandId: 'c1', ok: true }]);
+    expect(t.state.session('s1')).toEqual({ runtime: 'fake' });
+    expect(t.state.commandCursor).toBe(1);
+    expect((await t.auditEntries()).map((e) => [e.action, e.decision])).toEqual([['command.createSession', 'allow']]);
+  });
+
+  it('createSession for an unavailable runtime answers runtime_unavailable', async () => {
+    const t = await setup();
+    await t.run('createSession', { sessionId: 's1', runtime: 'gone' });
+    await t.run('createSession', { sessionId: 's2', runtime: 'missing' });
+    expect(t.results()).toMatchObject([
+      { commandId: 'c1', ok: false, error: { code: 'runtime_unavailable' } },
+      { commandId: 'c2', ok: false, error: { code: 'runtime_unavailable' } },
+    ]);
+    expect(t.state.session('s1')).toBeUndefined();
+    expect(t.state.commandCursor).toBe(2);
+  });
+
+  it('startRun commits the run before launching it', async () => {
+    const t = await setup();
+    await t.run('startRun', startArgs);
+    expect(t.state.commandCursor).toBe(1);
+    await expect.poll(() => t.reports.map((r) => (r.kind === 'event' ? r.type : r.kind))).toEqual([
+      'run.started',
+      'run.completed',
+    ]);
+    expect(t.fake.inputs).toHaveLength(1);
+    await expect.poll(() => t.state.activeRuns()).toEqual([]);
+  });
+
+  it('startRun falls back to the stored session runtime', async () => {
+    const t = await setup();
+    await t.run('createSession', { sessionId: 's1', runtime: 'fake' });
+    await t.run('startRun', { ...startArgs, runtime: undefined, settings: undefined });
+    await expect.poll(() => t.fake.inputs.length).toBe(1);
+  });
+
+  it('a guard-denied startRun answers grant_denied and never launches', async () => {
+    const guard: GrantGuard = {
+      check: (_site, a) =>
+        a.kind === 'command' && a.op === 'startRun'
+          ? { allow: false, grantRef: 'g1', code: 'grant_denied', message: 'no' }
+          : { allow: true, grantRef: null },
+    };
+    const t = await setup({ guard });
+    await t.run('startRun', startArgs);
+    expect(t.results()).toMatchObject([{ commandId: 'c1', ok: false, error: { code: 'grant_denied' } }]);
+    expect(t.state.commandCursor).toBe(1);
+    expect(t.state.activeRuns()).toEqual([]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.fake.inputs).toHaveLength(0);
+    expect(t.reports.filter((r) => r.kind === 'event')).toEqual([]);
+    const audit = await t.auditEntries();
+    expect(audit).toMatchObject([{ action: 'command.startRun', decision: 'deny', grantRef: 'g1' }]);
+    expect(JSON.stringify(audit)).not.toContain('hi');
+  });
+
+  it('a startRun refused by the host (unavailable runtime) answers its error', async () => {
+    const t = await setup();
+    await t.run('startRun', { ...startArgs, runtime: 'gone' });
+    expect(t.results()).toMatchObject([{ ok: false, error: { code: 'runtime_unavailable' } }]);
+    expect(t.state.activeRuns()).toEqual([]);
+  });
+
+  it('a seen command id only advances the cursor', async () => {
+    const t = await setup();
+    await t.state.commit({ seq: 0, id: 'dup' });
+    await t.run('createSession', { sessionId: 's1', runtime: 'fake' }, 'dup');
+    expect(t.reports).toEqual([]);
+    expect(t.state.commandCursor).toBe(1);
+    expect(t.state.session('s1')).toBeUndefined();
+    expect(await t.auditEntries()).toEqual([]);
+  });
+
+  it('unknown ops are ignored and the cursor advances', async () => {
+    const t = await setup();
+    await t.run('teleport', { anything: 1 });
+    expect(t.reports).toEqual([]);
+    expect(t.state.commandCursor).toBe(1);
+    expect(await t.auditEntries()).toEqual([]);
+  });
+
+  it('malformed args answer invalid_request', async () => {
+    const t = await setup();
+    await t.run('createSession', { sessionId: 7 });
+    await t.run('startRun', null);
+    expect(t.results()).toMatchObject([
+      { commandId: 'c1', ok: false, error: { code: 'invalid_request' } },
+      { commandId: 'c2', ok: false, error: { code: 'invalid_request' } },
+    ]);
+    expect(t.state.commandCursor).toBe(2);
+    expect(t.fake.inputs).toHaveLength(0);
+    expect((await t.auditEntries()).map((e) => e.action)).toEqual(['command.createSession', 'command.startRun']);
+  });
+
+  it('updateSettings merges settings and grantUpdate reaches the guard', async () => {
+    const updates: unknown[] = [];
+    const guard: GrantGuard = { check: () => ({ allow: true, grantRef: null }), update: async (_s, a) => void updates.push(a) };
+    const t = await setup({ guard });
+    await t.run('createSession', { sessionId: 's1', runtime: 'fake' });
+    await t.run('updateSettings', { sessionId: 's1', settings: { model: 'x' } });
+    await t.run('grantUpdate', { grants: [] });
+    expect(t.state.session('s1')).toEqual({ runtime: 'fake', settings: { model: 'x' } });
+    expect(updates).toEqual([{ grants: [] }]);
+    expect(t.state.commandCursor).toBe(3);
+    expect((await t.auditEntries()).map((e) => e.action)).toEqual([
+      'command.createSession',
+      'command.updateSettings',
+      'command.grantUpdate',
+    ]);
+  });
+
+  it('cancelRun, decide and toolResult for unknown ids are audited and harmless', async () => {
+    const t = await setup();
+    await t.run('cancelRun', { runId: 'nope' });
+    await t.run('decide', { approvalId: 'apr_x', decision: 'allow' });
+    await t.run('toolResult', { toolCallId: 'tc_x', ok: true, result: 1 });
+    await t.run('revoke', {});
+    expect(t.state.commandCursor).toBe(4);
+    expect((await t.auditEntries()).map((e) => e.action)).toEqual([
+      'command.cancelRun',
+      'approval.decide',
+      'command.toolResult',
+      'command.revoke',
+    ]);
+  });
+});

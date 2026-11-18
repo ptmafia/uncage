@@ -1,0 +1,205 @@
+import { CommandArgsSchemas, type Command, type CommandOp, type ErrorBody, type RunPermission, type ToolDescriptor } from '@uncage/protocol';
+import type { AuditLog } from './audit.js';
+import type { GrantGuard } from './grants.js';
+import type { AgentLogger } from './logger.js';
+import type { AuditDetail, ReportSink, RuntimeHost } from './runtime/host.js';
+import type { SiteState } from './state.js';
+
+/** What `processCommand` works with (one site). */
+export type CommandDeps = {
+  host: RuntimeHost;
+  state: SiteState;
+  sink: ReportSink;
+  guard: GrantGuard;
+  /** Kept for callers; commands are audited only through `host.check` (one guard + audit path). */
+  audit: AuditLog;
+  logger: AgentLogger;
+};
+
+type Args = {
+  createSession: { sessionId: string; runtime: string; title?: string };
+  startRun: {
+    sessionId: string;
+    runId: string;
+    prompt: string;
+    permission: RunPermission;
+    tools: ToolDescriptor[];
+    runtime?: string;
+    settings?: Record<string, unknown>;
+  };
+  cancelRun: { runId: string };
+  decide: { approvalId: string; decision: 'allow' | 'deny' };
+  toolResult: { toolCallId: string; ok: boolean; result?: unknown; error?: ErrorBody };
+  updateSettings: { sessionId: string; settings: Record<string, unknown> };
+  grantUpdate: Record<string, unknown>;
+  revoke: Record<string, unknown>;
+};
+
+const isOp = (op: string): op is CommandOp => Object.hasOwn(CommandArgsSchemas, op);
+
+function byteLength(v: unknown): number {
+  if (v === undefined) return 0;
+  try {
+    return Buffer.byteLength(JSON.stringify(v) ?? '');
+  } catch {
+    return -1;
+  }
+}
+
+const errMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/**
+ * Applies one hub command for a site. Commands must be processed one at a time, in `seq` order.
+ *
+ * - A command id already seen only advances the cursor.
+ * - Unknown ops are logged and skipped (I5); every other op is audited through `host.check`.
+ * - Args that fail their schema answer `commandResult { ok: false, error: { code: 'invalid_request' } }`.
+ * - Immediate reports are enqueued first, then the cursor is committed; side effects that must not
+ *   repeat (launching a run) start only after the commit.
+ * - `revoke` is only audited and committed here; the site link stops itself afterwards.
+ *
+ * Rejects only when the state cannot be written (the command is then processed again later).
+ */
+export async function processCommand(cmd: Command, deps: CommandDeps): Promise<void> {
+  const { host, state, sink, logger } = deps;
+  const commit = (addRun?: { runId: string; sessionId: string }) =>
+    state.commit({ seq: cmd.seq, id: cmd.id, ...(addRun && { addRun }) });
+  const answer = (ok: boolean, error?: ErrorBody) =>
+    sink.enqueue({
+      kind: 'commandResult',
+      commandId: cmd.id,
+      ok,
+      ...(error && { error }),
+      at: new Date().toISOString(),
+    });
+
+  if (state.seen(cmd.id)) {
+    logger.debug('command already processed', { seq: cmd.seq, id: cmd.id });
+    return commit();
+  }
+  if (!isOp(cmd.op)) {
+    logger.warn('unknown command op; ignored', { seq: cmd.seq, op: cmd.op.slice(0, 64) });
+    return commit();
+  }
+  const parsed = CommandArgsSchemas[cmd.op].safeParse(cmd.args);
+  if (!parsed.success) {
+    logger.warn('command args are malformed', { seq: cmd.seq, op: cmd.op });
+    await host.check({ kind: 'command', op: cmd.op }, { detail: { invalidArgs: true } });
+    await answer(false, { code: 'invalid_request', message: `malformed ${cmd.op} args` });
+    return commit();
+  }
+
+  const check = (extra: { sessionId?: string; runId?: string; runtime?: string; permission?: RunPermission }, detail?: AuditDetail) =>
+    host.check(
+      {
+        kind: 'command',
+        op: cmd.op,
+        ...Object.fromEntries(Object.entries(extra).filter(([, v]) => v !== undefined)),
+      },
+      detail ? { detail } : {},
+    );
+  const deny = (d: { code: string; message: string }) => ({ code: d.code, message: d.message });
+
+  switch (cmd.op) {
+    case 'createSession': {
+      const a = parsed.data as Args['createSession'];
+      const d = await check({ sessionId: a.sessionId, runtime: a.runtime });
+      if (!d.allow) {
+        await answer(false, deny(d));
+        return commit();
+      }
+      const unavailable = host.runtimeError(a.runtime);
+      if (unavailable) {
+        await answer(false, unavailable);
+        return commit();
+      }
+      await state.setSession(a.sessionId, { runtime: a.runtime });
+      await answer(true);
+      return commit();
+    }
+
+    case 'startRun': {
+      const a = parsed.data as Args['startRun'];
+      const ref = state.session(a.sessionId);
+      const runtime = a.runtime ?? ref?.runtime;
+      const d = await check(
+        { sessionId: a.sessionId, runId: a.runId, runtime, permission: a.permission },
+        { promptBytes: Buffer.byteLength(a.prompt), tools: a.tools.length },
+      );
+      if (!d.allow) {
+        await answer(false, deny(d));
+        return commit();
+      }
+      if (runtime === undefined) {
+        await answer(false, { code: 'runtime_unavailable', message: `session ${a.sessionId} names no runtime` });
+        return commit();
+      }
+      const started = host.startRun({
+        commandId: cmd.id,
+        sessionId: a.sessionId,
+        runId: a.runId,
+        prompt: a.prompt,
+        permission: a.permission,
+        tools: a.tools,
+        runtime,
+        settings: a.settings ?? ref?.settings ?? {},
+      });
+      if (!started.ok) {
+        await answer(false, started.error);
+        return commit();
+      }
+      // The run is durable before it starts: a crash after this reports it as run.incomplete.
+      await commit({ runId: a.runId, sessionId: a.sessionId });
+      started.launch();
+      return;
+    }
+
+    case 'cancelRun': {
+      const a = parsed.data as Args['cancelRun'];
+      const d = await check({ runId: a.runId });
+      if (d.allow) host.cancelRun(a.runId);
+      return commit();
+    }
+
+    case 'decide': {
+      // host.decide passes the decision through the guard and audits it (`approval.decide`).
+      await host.decide(parsed.data as Args['decide']);
+      return commit();
+    }
+
+    case 'toolResult': {
+      const a = parsed.data as Args['toolResult'];
+      const d = await check({}, { ok: a.ok, resultBytes: byteLength(a.result) });
+      if (d.allow) {
+        host.toolResult(a);
+      } else {
+        host.toolResult({ toolCallId: a.toolCallId, ok: false, error: deny(d) });
+      }
+      return commit();
+    }
+
+    case 'updateSettings': {
+      const a = parsed.data as Args['updateSettings'];
+      const d = await check({ sessionId: a.sessionId });
+      if (d.allow) await state.setSession(a.sessionId, { settings: a.settings });
+      return commit();
+    }
+
+    case 'grantUpdate': {
+      const d = await check({});
+      if (d.allow && deps.guard.update) {
+        try {
+          await deps.guard.update(host.site, cmd.args);
+        } catch (e) {
+          logger.error('grant update failed', { seq: cmd.seq, error: errMessage(e) });
+        }
+      }
+      return commit();
+    }
+
+    case 'revoke': {
+      await check({});
+      return commit();
+    }
+  }
+}

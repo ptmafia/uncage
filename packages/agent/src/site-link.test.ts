@@ -1,0 +1,361 @@
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHub, hashToken, type Hub, type HubStore } from '@uncage/hub';
+import { pgliteHubStore } from '@uncage/hub/node';
+import type { HubEvent } from '@uncage/protocol';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createAgent } from './agent.js';
+import { readAudit } from './audit.js';
+import { unrestrictedGrantGuard } from './grants.js';
+import { siteDir, siteKey } from './paths.js';
+import { RuntimeRegistry } from './runtime/registry.js';
+import type { HostedRuntime, HostRunContext, HostRunInput, HostRuntimeEvent } from './runtime/types.js';
+import { SiteLink } from './site-link.js';
+import { SiteState } from './state.js';
+
+const PUBLIC = 'https://site.test';
+const HUB_URL = `${PUBLIC}/uncage`;
+const TOKEN = 'machine-token-1';
+
+type TestHub = {
+  hub: Hub;
+  store: HubStore;
+  fetch: typeof fetch;
+  /** Requests the agent made, as `METHOD path`. */
+  calls: string[];
+  /** Makes report POSTs fail like a network error. */
+  failPosts: boolean;
+  /** Rewrites the hello body before the hub sees it. */
+  helloBody?: (b: Record<string, unknown>) => Record<string, unknown>;
+  api(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Record<string, unknown>>;
+  events(sessionId: string): Promise<HubEvent[]>;
+  close(): Promise<void>;
+};
+
+const closers: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  while (closers.length) await closers.pop()!().catch(() => {});
+});
+
+async function startHub(): Promise<TestHub> {
+  const store = await pgliteHubStore({});
+  const hub = createHub({
+    publicUrl: PUBLIC,
+    store,
+    getUser: async (req) => (req.headers.get('x-user') ? { id: req.headers.get('x-user')! } : null),
+    longPollMs: 200,
+  });
+  const now = new Date().toISOString();
+  const tokenHash = await hashToken(TOKEN);
+  await store.tx((t) =>
+    t.insertMachine({
+      id: 'm1',
+      userId: 'u1',
+      tokenHash,
+      name: 'box',
+      os: 'linux',
+      agentVersion: '1.0.0',
+      protocol: [1, 0],
+      createdAt: now,
+      lastSeenAt: now,
+    }),
+  );
+  const th: TestHub = {
+    hub,
+    store,
+    calls: [],
+    failPosts: false,
+    fetch: async (input, init) => {
+      let req = new Request(input, init);
+      const path = new URL(req.url).pathname;
+      th.calls.push(`${req.method} ${path}`);
+      if (th.failPosts && path.endsWith('/agent/reports')) throw new TypeError('fetch failed');
+      if (th.helloBody && path.endsWith('/agent/hello')) {
+        const body = th.helloBody((await req.json()) as Record<string, unknown>);
+        req = new Request(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(body), signal: req.signal });
+      }
+      return (await hub.handle(req)) ?? new Response('not found', { status: 404 });
+    },
+    async api(method, path, body) {
+      const res = await hub.handle(
+        new Request(`${HUB_URL}/api${path}`, {
+          method,
+          headers: { 'x-user': 'u1', ...(body !== undefined && { 'content-type': 'application/json' }) },
+          ...(body !== undefined && { body: JSON.stringify(body) }),
+        }),
+      );
+      if (!res || res.status >= 300) throw new Error(`${method} ${path}: ${res?.status} ${await res?.text()}`);
+      return (await res.json()) as Record<string, unknown>;
+    },
+    events: (sessionId) => store.tx((t) => t.readEvents(sessionId, 0, 1000)),
+    async close() {
+      await hub.close();
+      await store.close();
+    },
+  };
+  closers.push(() => th.close());
+  return th;
+}
+
+type Script = (input: HostRunInput, ctx: HostRunContext) => AsyncIterable<HostRuntimeEvent>;
+
+function scripted(script: Script): HostedRuntime & { calls: number } {
+  const rt = {
+    id: 'fake',
+    calls: 0,
+    probe: async () => ({ available: true, version: '1' }),
+    run(input: HostRunInput, ctx: HostRunContext) {
+      rt.calls++;
+      return script(input, ctx);
+    },
+  };
+  return rt;
+}
+
+async function* chatty(): AsyncIterable<HostRuntimeEvent> {
+  yield { type: 'message.started', payload: { messageId: 'm', role: 'assistant' } };
+  for (let i = 0; i < 3; i++) yield { type: 'message.delta', payload: { messageId: 'm', chunkIndex: i, text: `t${i}` } };
+  yield { type: 'message.completed', payload: { messageId: 'm', text: 't0t1t2' } };
+}
+
+async function* blocking(_input: HostRunInput, ctx: HostRunContext): AsyncIterable<HostRuntimeEvent> {
+  yield { type: 'message.started', payload: { messageId: 'm', role: 'assistant' } };
+  await new Promise<void>((resolve) => ctx.signal.addEventListener('abort', () => resolve(), { once: true }));
+}
+
+async function newHome(): Promise<string> {
+  return mkdtemp(join(tmpdir(), 'uncage-link-'));
+}
+
+async function registryOf(rt: HostedRuntime): Promise<RuntimeRegistry> {
+  const registry = new RuntimeRegistry([{ id: rt.id, load: async () => rt }]);
+  await registry.load();
+  return registry;
+}
+
+function link(th: TestHub, home: string, registry: RuntimeRegistry): SiteLink {
+  const l = new SiteLink({
+    site: { hubUrl: HUB_URL, token: TOKEN, transport: 'http' },
+    home,
+    registry,
+    guard: unrestrictedGrantGuard(),
+    hello: { agentVersion: '1.0.0-test', name: 'box', os: 'linux' },
+    logger: process.env.DEBUG_LINK
+      ? { debug: console.log, info: console.log, warn: console.log, error: console.log }
+      : { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+    fetch: th.fetch,
+    backoff: { minMs: 10, maxMs: 50 },
+    flushDelayMs: 5,
+  });
+  closers.push(() => l.stop());
+  return l;
+}
+
+const poll = { timeout: 4000, interval: 20 };
+
+async function readySession(th: TestHub): Promise<string> {
+  const { session } = (await th.api('POST', '/sessions', { machineId: 'm1', runtime: 'fake' })) as { session: { id: string } };
+  await expect
+    .poll(async () => (await th.store.tx((t) => t.getSession(session.id)))?.status, poll)
+    .toBe('ready');
+  return session.id;
+}
+
+async function startRun(th: TestHub, sessionId: string, key = 'k1'): Promise<string> {
+  const { run } = (await th.api('POST', `/sessions/${sessionId}/runs`, { prompt: 'hello', idempotencyKey: key })) as {
+    run: { id: string };
+  };
+  return run.id;
+}
+
+const runState = (th: TestHub, runId: string) => async () => (await th.store.tx((t) => t.getRun(runId)))?.state;
+
+describe('SiteLink', () => {
+  it('golden path: session ready, run completed, events in order', async () => {
+    const th = await startHub();
+    const rt = scripted(chatty);
+    const l = link(th, await newHome(), await registryOf(rt));
+    await l.start();
+    const sessionId = await readySession(th);
+    expect(l.status()).toMatchObject({ site: siteKey(HUB_URL), hubUrl: HUB_URL, state: 'online', transport: 'http' });
+    const runId = await startRun(th, sessionId);
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+    const events = await th.events(sessionId);
+    expect(events.map((e) => e.type)).toEqual([
+      'session.created',
+      'session.updated',
+      'run.queued',
+      'run.started',
+      'message.started',
+      'message.delta',
+      'message.delta',
+      'message.delta',
+      'message.completed',
+      'run.completed',
+    ]);
+    expect(events.map((e) => e.seq)).toEqual(events.map((_, i) => i + 1));
+    expect(events.filter((e) => e.type === 'message.delta').map((e) => (e.payload as { text: string }).text)).toEqual([
+      't0',
+      't1',
+      't2',
+    ]);
+    await expect.poll(() => l.status().outbox.count, poll).toBe(0);
+    expect(l.status().activeRuns).toBe(0);
+    await l.stop();
+    expect(l.status().state).toBe('stopped');
+  });
+
+  it('restart after a crash reports run.incomplete and does not re-run', async () => {
+    const th = await startHub();
+    const home = await newHome();
+    const rt = scripted(blocking);
+    const registry = await registryOf(rt);
+    const l1 = link(th, home, registry);
+    await l1.start();
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    await expect.poll(runState(th, runId), poll).toBe('running');
+    await l1.abandon();
+
+    const l2 = link(th, home, registry);
+    await l2.start();
+    await expect.poll(runState(th, runId), poll).toBe('incomplete');
+    const incomplete = (await th.events(sessionId)).filter((e) => e.type === 'run.incomplete');
+    expect(incomplete).toHaveLength(1);
+    expect(incomplete[0]!.payload).toMatchObject({ runId, reason: 'agent_restarted', droppedReports: 0 });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(rt.calls).toBe(1);
+    expect(l2.status().activeRuns).toBe(0);
+  });
+
+  it('reports queued while the hub is down are delivered after restart', async () => {
+    const th = await startHub();
+    const home = await newHome();
+    const rt = scripted(chatty);
+    const registry = await registryOf(rt);
+    const l1 = link(th, home, registry);
+    await l1.start();
+    const sessionId = await readySession(th);
+    th.failPosts = true;
+    const runId = await startRun(th, sessionId);
+    await expect.poll(() => rt.calls, poll).toBe(1);
+    // run.started + 5 runtime events + run.completed, none delivered
+    await expect.poll(() => l1.status().outbox.count, poll).toBe(7);
+    expect(l1.status().lastError).toBeTypeOf('string');
+    await l1.stop();
+    expect(await runState(th, runId)()).toBe('queued');
+
+    th.failPosts = false;
+    const l2 = link(th, home, registry);
+    await l2.start();
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+    const types = (await th.events(sessionId)).map((e) => e.type);
+    expect(types).toEqual([
+      'session.created',
+      'session.updated',
+      'run.queued',
+      'run.started',
+      'message.started',
+      'message.delta',
+      'message.delta',
+      'message.delta',
+      'message.completed',
+      'run.completed',
+    ]);
+    expect(rt.calls).toBe(1);
+  });
+
+  it('unauthorized stops the link', async () => {
+    const th = await startHub();
+    const home = await newHome();
+    const l = link(th, home, await registryOf(scripted(chatty)));
+    await l.start();
+    await expect.poll(() => l.status().state, poll).toBe('online');
+    await th.store.tx((t) => t.updateMachine('m1', { revokedAt: new Date().toISOString() }));
+    await expect.poll(() => l.status().state, { timeout: 2000, interval: 20 }).toBe('revoked');
+    const n = th.calls.length;
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(th.calls.length).toBe(n);
+    const audit = await readAudit(join(siteDir(home, siteKey(HUB_URL)), 'audit.jsonl'));
+    expect(audit.map((e) => e.action)).toContain('site.revoked');
+  });
+
+  it('a revoke command stops the link', async () => {
+    const th = await startHub();
+    const home = await newHome();
+    const l = link(th, home, await registryOf(scripted(chatty)));
+    await l.start();
+    await expect.poll(() => l.status().state, poll).toBe('online');
+    await th.store.tx((t) => t.appendCommand('m1', { id: 'revoke:1', op: 'revoke', args: {}, at: new Date().toISOString() }));
+    await expect.poll(() => l.status().state, poll).toBe('revoked');
+    const audit = await readAudit(join(siteDir(home, siteKey(HUB_URL)), 'audit.jsonl'));
+    expect(audit.map((e) => e.action)).toEqual(['command.revoke', 'site.revoked']);
+  });
+
+  it('incompatible stops the link', async () => {
+    const th = await startHub();
+    th.helloBody = (b) => ({ ...b, protocol: { min: [9, 0], max: [9, 0] } });
+    const l = link(th, await newHome(), await registryOf(scripted(chatty)));
+    await l.start();
+    await expect.poll(() => l.status().state, poll).toBe('incompatible');
+    const n = th.calls.length;
+    await new Promise((r) => setTimeout(r, 300));
+    expect(th.calls.length).toBe(n);
+    expect(l.status().lastError).toContain('incompatible');
+  });
+
+  it('a hub that lost its command log resets the cursor', async () => {
+    const th = await startHub();
+    const home = await newHome();
+    const state = await SiteState.open(siteDir(home, siteKey(HUB_URL)));
+    await state.commit({ seq: 50, id: 'old-command' });
+    // The hub's command log starts again at seq 1 (already there before the agent says hello, so the
+    // hint is 1); the agent must not skip it.
+    const { session } = (await th.api('POST', '/sessions', { machineId: 'm1', runtime: 'fake' })) as { session: { id: string } };
+    const l = link(th, home, await registryOf(scripted(chatty)));
+    await l.start();
+    await expect.poll(async () => (await th.store.tx((t) => t.getSession(session.id)))?.status, poll).toBe('ready');
+    // Later commands still flow.
+    const runId = await startRun(th, session.id);
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+  });
+});
+
+describe('createAgent', () => {
+  it('refuses two sites with the same site key', () => {
+    expect(() =>
+      createAgent({
+        sites: [
+          { hubUrl: 'https://a.test/uncage', token: 't' },
+          { hubUrl: 'https://A.test/other', token: 't' },
+        ],
+        runtimes: [],
+        grants: unrestrictedGrantGuard(),
+      }),
+    ).toThrow(/a\.test/);
+  });
+
+  it('starts every site with the shared registry and stops them', async () => {
+    const th = await startHub();
+    const rt = scripted(chatty);
+    const agent = createAgent({
+      home: await newHome(),
+      sites: [{ hubUrl: HUB_URL, token: TOKEN, transport: 'http' }],
+      runtimes: [{ id: 'fake', load: async () => rt }],
+      grants: unrestrictedGrantGuard(),
+      fetch: th.fetch,
+    });
+    closers.push(() => agent.stop());
+    await agent.start();
+    expect(agent.runtimes()).toEqual([{ id: 'fake', available: true, version: '1' }]);
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+    const machine = await th.store.tx((t) => t.getMachine('m1'));
+    expect(machine?.agentVersion).toMatch(/^1\.0\.0/);
+    expect(agent.status()).toMatchObject([{ hubUrl: HUB_URL, state: 'online' }]);
+    await agent.stop();
+    expect(agent.status()).toMatchObject([{ state: 'stopped' }]);
+  });
+});

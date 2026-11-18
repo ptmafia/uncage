@@ -69,6 +69,11 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 const isErrorBody = (v: unknown): v is ErrorBody =>
   isRecord(v) && typeof v.code === 'string' && typeof v.message === 'string';
 
+const unavailableRuntime = (id: string, why: string): ErrorBody => ({
+  code: 'runtime_unavailable',
+  message: `runtime "${id}": ${why}`,
+});
+
 function byteLength(v: unknown): number {
   if (v === undefined) return 0;
   try {
@@ -89,7 +94,8 @@ function byteLength(v: unknown): number {
  * removed from `SiteState` after that terminal event is enqueued. Every event carries `runId`.
  */
 export class RuntimeHost {
-  private readonly site: string;
+  /** The site this host acts for (the name grants and audit entries use). */
+  readonly site: string;
   private readonly registry: RuntimeRegistry;
   private readonly guard: GrantGuard;
   private readonly audit: AuditLog;
@@ -180,11 +186,7 @@ export class RuntimeHost {
    */
   startRun(a: StartRunArgs): { ok: true; launch: () => void } | { ok: false; error: ErrorBody } {
     const runtime = this.registry.get(a.runtime);
-    if (!runtime) {
-      const info = this.registry.describe().find((r) => r.id === a.runtime);
-      const why = info ? (info.reason ?? 'unavailable') : 'not installed on this machine';
-      return { ok: false, error: { code: 'runtime_unavailable', message: `runtime "${a.runtime}": ${why}` } };
-    }
+    if (!runtime) return { ok: false, error: this.runtimeError(a.runtime) ?? unavailableRuntime(a.runtime, 'unavailable') };
     if (this.runs.has(a.runId)) {
       return { ok: false, error: { code: 'invalid_request', message: `run ${a.runId} is already active` } };
     }
@@ -202,6 +204,13 @@ export class RuntimeHost {
         this.launch(runtime, a);
       },
     };
+  }
+
+  /** Why runtime `id` cannot run (`runtime_unavailable`), or null when it is loaded and available. */
+  runtimeError(id: string): ErrorBody | null {
+    if (this.registry.get(id)) return null;
+    const info = this.registry.describe().find((r) => r.id === id);
+    return unavailableRuntime(id, info ? (info.reason ?? 'unavailable') : 'not installed on this machine');
   }
 
   /** Cancel a run: abort it, reject its pending waits, and report `run.cancelled` (at the latest after the grace). */
