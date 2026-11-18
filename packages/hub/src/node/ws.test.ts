@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import type { AddressInfo, Socket } from 'node:net';
+import { connect as tcpConnect, type AddressInfo, type Socket } from 'node:net';
 import { AGENT_WS_CLOSE, MAX_AGENT_FRAME_BYTES, PROTOCOL } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
@@ -118,6 +118,49 @@ describe('attachWebSocket', () => {
     });
     const res = await unexpected(connect('tok_m1', '/other'));
     expect(res.status).toBe(418);
+  });
+
+  it('answers 404 and closes a stray upgrade when no other listener exists', async () => {
+    await attach();
+    expect(server.listenerCount('upgrade')).toBe(1);
+    const res = await unexpected(connect('tok_m1', '/elsewhere'));
+    expect(res.status).toBe(404);
+    expect(res.headers.connection).toBe('close');
+  });
+
+  it('a valid-token upgrade with a bad handshake leaves no open channel', async () => {
+    const opened: Array<Awaited<ReturnType<Hub['agentChannel']>>> = [];
+    const detach = await attachWebSocket(
+      {
+        basePath: hub.basePath,
+        agentChannel: async (req) => {
+          const c = await hub.agentChannel(req);
+          opened.push(c);
+          return c;
+        },
+      },
+      server,
+    );
+    detachers.push(detach);
+    const port = (server.address() as AddressInfo).port;
+    const sock = tcpConnect(port, '127.0.0.1');
+    const reply = new Promise<string>((resolve) => {
+      let text = '';
+      sock.setEncoding('utf8');
+      sock.on('data', (c: string) => (text += c));
+      sock.on('close', () => resolve(text));
+      sock.on('error', () => resolve(text));
+    });
+    // An upgrade with a valid token but no Sec-WebSocket-Key / version: `ws` aborts the handshake.
+    sock.write(
+      'GET /uncage/agent/ws HTTP/1.1\r\nhost: x\r\nconnection: Upgrade\r\nupgrade: websocket\r\nauthorization: Bearer tok_m1\r\n\r\n',
+    );
+    expect(await reply).toMatch(/^HTTP\/1\.1 400/);
+    expect(opened).toHaveLength(1);
+    const channel = opened[0]!;
+    if (channel instanceof Response) throw new Error('expected a channel');
+    const ended = await Promise.race([channel.closed, new Promise((r) => setTimeout(() => r('open'), 1_000))]);
+    expect(ended).toEqual({ code: 1000, reason: 'closed' });
   });
 
   it('accepts a custom path', async () => {
