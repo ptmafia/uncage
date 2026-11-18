@@ -29,7 +29,8 @@ export interface AgentTransport {
 }
 
 /**
- * - `unauthorized`: the hub refused the machine token (re-pair; do not retry).
+ * - `unauthorized`: the hub refused the machine token (re-pair; do not retry). `body.code` is
+ *   `machine_revoked` when the machine was revoked, else `unauthorized`.
  * - `incompatible`: no shared protocol version (upgrade; do not retry).
  * - `gap`: the hub's report cursor is `cursor`; re-post from there.
  * - `rejected`: the hub refused this request (4xx other than 408/429); retrying it unchanged will not help.
@@ -80,8 +81,10 @@ export function errorFromStatus(status: number, rawBody: unknown): TransportErro
   const extra = { status, ...(body ? { body } : {}) };
   const message = body ? `${status} ${body.code}: ${body.message}` : `HTTP ${status}`;
   if (status === 401) {
-    // Only the hub's own 401 means the token is bad; a proxy's 401 says nothing about it.
-    return new TransportError(body?.code === 'unauthorized' ? 'unauthorized' : 'unavailable', message, extra);
+    // Only the hub's own 401 means the token is bad; a proxy's 401 says nothing about it. A revoked
+    // machine is `machine_revoked` (ledger X10): also `unauthorized`, told apart by `body.code`.
+    const hubRefused = body?.code === 'unauthorized' || body?.code === 'machine_revoked';
+    return new TransportError(hubRefused ? 'unauthorized' : 'unavailable', message, extra);
   }
   if (status === 409 && body?.code === 'incompatible_protocol') return new TransportError('incompatible', message, extra);
   if (status === 409) {

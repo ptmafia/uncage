@@ -25,6 +25,8 @@ export const ERROR_CODES = [
   'ticket_used',
   'pair_code_invalid',
   'pair_rejected',
+  /** 401 for the token of a revoked machine (ledger X10): the agent drops the site's grant and token. */
+  'machine_revoked',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

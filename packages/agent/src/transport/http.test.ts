@@ -80,6 +80,16 @@ describe('httpTransport', () => {
     expect(e1.status).toBe(401);
     expect(e1.body?.code).toBe('unauthorized');
 
+    // A revoked machine (ledger X10): still `unauthorized`; the body code tells it apart.
+    const revoked = httpTransport({
+      hubUrl: HUB,
+      token: 't',
+      fetch: canned(() => json(401, { code: 'machine_revoked', message: 'This computer was disconnected from the site' })).fetch,
+    });
+    const e3 = await failure(revoked.hello(hello));
+    expect(e3.kind).toBe('unauthorized');
+    expect(e3.body?.code).toBe('machine_revoked');
+
     const proxy = httpTransport({
       hubUrl: HUB,
       token: 't',

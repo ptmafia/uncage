@@ -14,7 +14,7 @@ describe('ERROR_CODES', () => {
 describe('pairing error codes', () => {
   it('are registered', async () => {
     const { ERROR_CODES } = await import('./errors.js');
-    for (const c of ['already_bound', 'ticket_expired', 'ticket_used', 'pair_code_invalid', 'pair_rejected']) {
+    for (const c of ['already_bound', 'ticket_expired', 'ticket_used', 'pair_code_invalid', 'pair_rejected', 'machine_revoked']) {
       expect(ERROR_CODES).toContain(c);
     }
   });
