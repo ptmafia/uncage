@@ -178,6 +178,9 @@ export function createAgent(opts: AgentOptions): Agent {
         ...(opts.link?.flushDelayMs !== undefined && { flushDelayMs: opts.link.flushDelayMs }),
       }),
   );
+  // A tampered or unsigned grant is audited in the site's own log (review B6, ledger X14).
+  const linkOf = new Map(links.map((l, i) => [siteKey(opts.sites[i]!.hubUrl), l]));
+  grantStore?.wireAudit((key, e) => linkOf.get(key)?.appendAudit(e));
   let starting: Promise<void> | undefined;
   let releaseLock: (() => Promise<void>) | null = null;
   return {

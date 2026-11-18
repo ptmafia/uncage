@@ -258,7 +258,7 @@ checks against the grant in `~/.uncage/grants/<siteKey>.json` (0600, dir 0700), 
 machine's Ed25519 key (secret store account `grant-signing-key`, one line of base64 PKCS8 DER); a
 grant that does not verify, whose hash is not its manifest's, or whose origin is not the site
 it is stored for, counts as none and is audited
-`grant.invalid`. The signature protects grants from the sandboxed runtime and from sync or backup
+`grant.invalid` (in the site's audit log: `createAgent` wires the `grantStore` it is given). The signature protects grants from the sandboxed runtime and from sync or backup
 tools; another process of the same user can read the key.
 
 - No accepted grant: `grant_pending` for everything but the `revoke` and `grantUpdate` commands.

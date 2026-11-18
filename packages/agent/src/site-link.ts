@@ -2,7 +2,7 @@ import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CapabilityManifestSchema, PROTOCOL, manifestHash, type AgentHelloRequest, type GrantStatus } from '@uncage/protocol';
 import { z } from 'zod';
-import { AuditLog } from './audit.js';
+import { AuditLog, type AuditInput } from './audit.js';
 import { processCommand, type CommandDeps } from './commands.js';
 import type { GrantGuard } from './grants.js';
 import type { AgentLogger } from './logger.js';
@@ -571,6 +571,16 @@ export class SiteLink {
   }
 
   /** The stamps of this site's grant and pending manifest files (null without a grant store). */
+  /**
+   * Appends one entry to this site's audit log (the link's own writer, ledger X14), for others that
+   * audit on the site's behalf (the grant store's `grant.invalid`). Dropped before `start` opened it.
+   */
+  appendAudit(e: AuditInput): void {
+    // (Unset until `start` opens it.)
+    if (!(this.audit as AuditLog | undefined)) return;
+    void this.audit.append(e);
+  }
+
   private async grantFilesStamp(): Promise<string | null> {
     const g = this.o.grants;
     if (!g) return null;

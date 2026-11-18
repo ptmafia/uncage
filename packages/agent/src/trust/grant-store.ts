@@ -58,12 +58,20 @@ export async function fileStamp(path: string): Promise<string | null> {
 export class GrantStore {
   private readonly home: string;
   private readonly key: SigningKey;
-  private readonly audit: ((siteKey: string, e: AuditInput) => void) | undefined;
+  private audit: ((siteKey: string, e: AuditInput) => void) | undefined;
 
   constructor(o: { home: string; key: SigningKey; audit?: (siteKey: string, e: AuditInput) => void }) {
     this.home = o.home;
     this.key = o.key;
     this.audit = o.audit;
+  }
+
+  /**
+   * Where `grant.invalid` is audited when the constructor was given no `audit`: `createAgent` wires
+   * each site's own audit log here (one writer per file, ledger X14). A callback already set stays.
+   */
+  wireAudit(audit: (siteKey: string, e: AuditInput) => void): void {
+    this.audit ??= audit;
   }
 
   /** The grant file of a site. */

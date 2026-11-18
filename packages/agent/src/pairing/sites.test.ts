@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { manifestHash, type CapabilityManifest } from '@uncage/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -288,6 +288,35 @@ describe('createAgent trust wiring', () => {
     await expect.poll(() => listSites(a.home), poll).toEqual([]);
     expect(await a.secrets.get(tokenAccount(r.siteKey))).toBeNull();
     expect(agent.status()[0]?.state).toBe('revoked');
+  });
+
+  it("a tampered grant is audited grant.invalid in the site's own audit log (review B6, ledger X14)", async () => {
+    const { h, a, r } = await connected(V1);
+    // The daemon's GrantStore, built without an audit callback: createAgent wires it.
+    const store = new GrantStore({ home: a.home, key: await loadSigningKey(a.secrets) });
+    const guard = createGrantGuard({ store, siteKeyOf: (s) => s, workspaceOf: (s) => workspaceDir(a.home, s) });
+    const agent = createAgent({
+      home: a.home,
+      sites: (await loadSiteOptions(a.home, a.secrets)).map((s) => ({ ...s, transport: 'http' as const })),
+      runtimes: [],
+      grants: guard,
+      grantStore: store,
+      secrets: a.secrets,
+      fetch: h.fetch,
+      link: { backoff: { minMs: 10, maxMs: 50 }, flushDelayMs: 5 },
+    });
+    closers.push(() => agent.stop());
+    await agent.start();
+    await expect.poll(() => agent.status()[0]?.state, poll).toBe('online');
+    // Someone edits the signed grant: it no longer verifies.
+    const file = store.grantPath(r.siteKey);
+    const raw = JSON.parse(await readFile(file, 'utf8')) as { grant: { manifest: CapabilityManifest } };
+    raw.grant.manifest = { ...raw.grant.manifest, shell: 'workspace' };
+    await writeFile(file, JSON.stringify(raw));
+    expect(await store.get(r.siteKey)).toBeNull();
+    await expect
+      .poll(async () => (await readAudit(join(siteDir(a.home, r.siteKey), 'audit.jsonl'))).filter((e) => e.action === 'grant.invalid').length, poll)
+      .toBeGreaterThan(0);
   });
 });
 
