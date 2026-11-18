@@ -60,5 +60,5 @@ export {
   type AuditDetail,
 } from './runtime/host.js';
 export { processCommand, type CommandDeps } from './commands.js';
-export { SiteLink, type SiteLinkOptions, type SiteOptions, type SiteStatus } from './site-link.js';
+export type { SiteLink, SiteLinkOptions, SiteOptions, SiteStatus } from './site-link.js';
 export { createAgent, AGENT_VERSION, type Agent, type AgentOptions } from './agent.js';
