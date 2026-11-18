@@ -1,5 +1,6 @@
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import {
   methods,
@@ -153,12 +154,52 @@ const isNotFound = (e: unknown): boolean => {
 };
 const exitedOf = (child: ChildProcess): boolean => child.exitCode !== null || child.signalCode !== null;
 
-/** Kills `child`'s tree after `ms` unless it exits first (the timer never keeps the process alive). */
+/** Whether the POSIX process group `pgid` still has members (a live group keeps its id from being reused). */
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * After the agent (its group leader) exited: whatever it left running in its group (a background
+ * shell command, the stdio bridge) gets SIGTERM, then SIGKILL after `KILL_GRACE_MS`. POSIX only;
+ * on Windows `killTree`'s `taskkill /T` covers the tree while the agent runs.
+ */
+function reapGroup(child: ChildProcess): void {
+  const pgid = child.pid;
+  if (process.platform === 'win32' || pgid === undefined || !groupAlive(pgid)) return;
+  try {
+    process.kill(-pgid, 'SIGTERM');
+  } catch {
+    return;
+  }
+  const timer = setTimeout(() => {
+    if (!groupAlive(pgid)) return;
+    try {
+      process.kill(-pgid, 'SIGKILL');
+    } catch {
+      /* emptied meanwhile */
+    }
+  }, KILL_GRACE_MS);
+  timer.unref();
+}
+
+/**
+ * Kills `child`'s tree after `ms` unless it exits first (the timer never keeps the process alive);
+ * once it exited, what it left in its process group is reaped.
+ */
 function killAfter(child: ChildProcess, ms: number): void {
-  if (exitedOf(child)) return;
+  if (exitedOf(child)) return reapGroup(child);
   const timer = setTimeout(() => void killTree(child, KILL_GRACE_MS), ms);
   timer.unref();
-  child.once('exit', () => clearTimeout(timer));
+  child.once('exit', () => {
+    clearTimeout(timer);
+    reapGroup(child);
+  });
 }
 
 /**
@@ -207,7 +248,15 @@ export function probeEnv(env: NodeJS.ProcessEnv, extra: string[], platform: Node
 }
 
 /** The capabilities for an agent's `initialize` answer (null: not known yet) and the session modes last seen. */
-export function acpCapabilities(init: InitializeResponse | null, modes: readonly string[] | null, mcp: NonNullable<AcpRuntimeOptions['mcp']>): RuntimeCapabilities {
+export function acpCapabilities(
+  init: InitializeResponse | null,
+  modes: readonly string[] | null,
+  mcp: NonNullable<AcpRuntimeOptions['mcp']>,
+  preset?: AcpPreset,
+): RuntimeCapabilities {
+  // Only a preset whose own permission rules Uncage pins (`sessionMeta`) can be exact: any other
+  // agent may run commands or edits its own rules allow, whatever its session mode.
+  const pinned = preset?.sessionMeta !== undefined;
   const caps = init?.agentCapabilities ?? {};
   const resume = caps.loadSession === true || Boolean(caps.sessionCapabilities?.resume);
   const unsupported: Record<string, string> = {};
@@ -226,11 +275,16 @@ export function acpCapabilities(init: InitializeResponse | null, modes: readonly
     models: [],
     modelsAuthoritative: false,
     efforts: [],
-    permissions: acpPermissions(modes),
+    permissions: acpPermissions(modes, pinned),
     // An ACP agent may run commands without asking (its own rules), has no sandbox Uncage controls,
     // loads its own settings from the workspace, and its proxy support is unknown.
     enforcement: { shellNone: false, innerSandbox: 'none', settingsInjectionSafe: false, proxyEnv: false },
     unsupported,
+    ...(!pinned && {
+      extensions: {
+        permissionsNote: "not exact: the agent's own settings and rules decide what it does without asking (Uncage answers only what it asks)",
+      },
+    }),
   };
 }
 
@@ -317,7 +371,7 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
 
   async function capabilities(): Promise<RuntimeCapabilities> {
     if (handshake === null && Date.now() >= handshakeStaleAt) await handshakeOnce().catch(() => undefined);
-    return acpCapabilities(handshake, modesSeen, mcpMode);
+    return acpCapabilities(handshake, modesSeen, mcpMode, preset);
   }
 
   function authMessage(init: InitializeResponse | null): string {
@@ -452,7 +506,8 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
       if (notAccepted) return yield end(runFailed('invalid_request', `${o.displayName} does not accept this attachment (${notAccepted.mediaType})`));
 
       const mcpServers: McpServer[] = endpoint && mcpMode !== 'off' ? [siteMcpServer(endpoint, caps.mcpCapabilities, mcpMode)] : [];
-      const session = { cwd: exec.workspace, mcpServers };
+      const session = { cwd: exec.workspace, mcpServers, ...(preset?.sessionMeta && { _meta: structuredClone(preset.sessionMeta) }) };
+      const workspace = realpathSync(exec.workspace);
       let modes: SessionModeState | null | undefined;
       const ref = input.nativeRef;
       if (ref !== undefined) {
@@ -551,7 +606,7 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
           case 'permission': {
             for (const e of map.ensureTool(item.req.toolCall)) yield e;
             const id = item.req.toolCall.toolCallId;
-            const d = permissionDecision(item.req, { tier, siteTools, known: map.tool(id) });
+            const d = permissionDecision(item.req, { tier, siteTools, workspace, mode: current, known: map.tool(id) });
             if ('cancel' in d) {
               item.respond(CANCELLED);
               if (!warnedNoAllowOnce) {

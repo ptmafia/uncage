@@ -97,10 +97,11 @@ export function toolOutput(content: ToolCallContent[] | null | undefined): strin
 const checklist = (entries: PlanEntry[]): string => entries.map((e) => `- [${e.status === 'completed' ? 'x' : ' '}] ${e.content}`).join('\n');
 
 /**
- * The site tool a tool call is for, or undefined: the name or title is exactly
- * `mcp__uncage_site__<tool>`, or the `name` (never the title) is a bare `<tool>`, for one of the
- * run's site tools, and the kind is unset or `other`. So a native tool (execute, edit, fetch, …)
- * that happens to share the name is never taken for a site tool.
+ * The site tool a tool call is for, or undefined: its name or title is exactly
+ * `mcp__uncage_site__<tool>` for one of the run's site tools (empty when the run configured no
+ * site server), and its kind is unset or `other`. A bare tool name is never enough: agents report
+ * native tools (Claude Code's `Monitor`, `Skill`, …) as kind `other` under their bare names, and
+ * site tool names are free strings.
  */
 export function siteToolOf(call: Pick<ToolCallUpdate, 'kind' | 'title' | 'name'>, siteTools: ReadonlySet<string>, known?: Pick<KnownTool, 'kind' | 'title'>): string | undefined {
   if (siteTools.size === 0) return undefined;
@@ -109,7 +110,24 @@ export function siteToolOf(call: Pick<ToolCallUpdate, 'kind' | 'title' | 'name'>
   for (const n of [call.name, call.title, known?.title]) {
     if (typeof n === 'string' && n.startsWith(SITE_TOOL_PREFIX) && siteTools.has(n.slice(SITE_TOOL_PREFIX.length))) return n.slice(SITE_TOOL_PREFIX.length);
   }
-  return typeof call.name === 'string' && siteTools.has(call.name) ? call.name : undefined;
+  return undefined;
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+
+/** The command a tool's input carries (`command` as a string or an argv array), if any. */
+export function commandOf(input: unknown): string | undefined {
+  const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  return Array.isArray(raw.command) ? str(raw.command.filter((x) => typeof x === 'string').join(' ')) : str(raw.command);
+}
+
+/**
+ * The ACP kind Uncage applies its rules to: the reported kind, except that an unset or `other`
+ * kind whose input carries a command counts as `execute` (Claude Code's `Monitor` runs a shell
+ * command but is reported as `other`).
+ */
+export function effectiveKind(kind: AcpToolKind | null | undefined, input: unknown): AcpToolKind | null | undefined {
+  return (!kind || kind === 'other') && commandOf(input) !== undefined ? 'execute' : kind;
 }
 
 export interface AcpMapper {
@@ -166,13 +184,14 @@ export function createAcpMapper(o: { newId: () => string; siteTools?: ReadonlySe
   function startTool(u: ToolCallUpdate): RuntimeEvent[] {
     const title = u.title || u.name || 'Tool';
     const siteTool = siteToolOf(u, siteTools);
-    const state: ToolState = { title, kind: u.kind, input: u.rawInput, site: siteTool !== undefined, done: false };
+    const kind = siteTool === undefined ? effectiveKind(u.kind, u.rawInput) : u.kind;
+    const state: ToolState = { title, kind, input: u.rawInput, site: siteTool !== undefined, done: false };
     tools.set(u.toolCallId, state);
     const started: RuntimeEvent = {
       type: 'tool.started',
       toolId: u.toolCallId,
       name: siteTool ?? title,
-      kind: toolKind(u.kind, siteTool !== undefined),
+      kind: toolKind(kind, siteTool !== undefined),
       title,
       ...(u.rawInput !== undefined && u.rawInput !== null && { input: u.rawInput }),
     };
@@ -278,24 +297,27 @@ export function createAcpMapper(o: { newId: () => string; siteTools?: ReadonlySe
   };
 }
 
-const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
-
-/** The approval the host is asked for a `session/request_permission` tool call. */
+/**
+ * The approval the host is asked for a `session/request_permission` tool call: the title, and
+ * whatever command, path or URL the agent sent (an opaque `other` tool with a command is shown and
+ * ruled on as a shell command).
+ */
 export function approvalRequest(call: ToolCallUpdate, known: KnownTool | undefined): ApprovalRequest {
-  const acpKind = call.kind ?? known?.kind;
-  const kind = toolKind(acpKind);
   const input = call.rawInput !== undefined ? call.rawInput : known?.input;
+  const acpKind = call.kind ?? known?.kind;
+  const kind = toolKind(effectiveKind(acpKind, input));
   const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
-  const command = Array.isArray(raw.command) ? raw.command.filter((x) => typeof x === 'string').join(' ') : str(raw.command);
-  const path = call.locations?.[0]?.path ?? str(raw.path) ?? str(raw.file_path) ?? str(raw.filePath);
+  const command = commandOf(input);
+  const path = call.locations?.[0]?.path ?? str(raw.path) ?? str(raw.file_path) ?? str(raw.filePath) ?? str(raw.notebook_path);
   const url = str(raw.url);
+  const description = str(raw.description);
   return {
     toolId: call.toolCallId,
     kind,
-    title: call.title || known?.title || 'Tool',
-    ...(command !== undefined && kind === 'shell' && { command }),
+    title: call.title || known?.title || call.name || 'Tool',
+    ...(command !== undefined && { command }),
     ...(path !== undefined && kind !== 'shell' && { path }),
-    ...(url !== undefined && kind === 'network' && { description: url }),
-    ...(acpKind && { extensions: { acpKind } }),
+    ...((url ?? description) !== undefined && { description: url ?? description }),
+    ...((acpKind || call.name) && { extensions: { ...(acpKind && { acpKind }), ...(call.name && { name: call.name }) } }),
   };
 }

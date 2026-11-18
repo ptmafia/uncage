@@ -35,13 +35,15 @@ describe('looseness', () => {
 });
 
 describe('acpPermissions', () => {
-  it('before any session: the preferred modes, not exact; then what the agent offers', () => {
+  it('before any session: the preferred modes, not exact; then what the agent offers, exact only when pinned', () => {
     expect(acpPermissions(null)).toEqual({
       read: { native: 'plan', exact: false },
       write: { native: 'acceptEdits', exact: false },
       grant: { native: 'acceptEdits', exact: false },
     });
-    expect(acpPermissions(ALL)).toEqual({
+    // Without the agent's own rules pinned, no tier is exact.
+    for (const t of Object.values(acpPermissions(ALL))) expect(t.exact).toBe(false);
+    expect(acpPermissions(ALL, true)).toEqual({
       read: { native: 'plan', exact: true },
       write: { native: 'acceptEdits', exact: true },
       grant: { native: 'acceptEdits', exact: true },

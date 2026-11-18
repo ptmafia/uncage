@@ -6,8 +6,10 @@ export type { AcpToolKind };
 /**
  * How a tier reaches an ACP agent: the session mode to switch to (`session/set_mode`, null when
  * the agent offers neither the tier's mode nor `default`), the tool kinds whose permission
- * requests Uncage answers itself without asking (allow / reject once), and whether the agent's own
- * mode keeps the run inside the tier (`exact`). Everything else is asked through the host.
+ * requests Uncage may answer itself without asking (allow / reject once; auto-allow further needs
+ * in-workspace paths, see `permissionDecision`), and whether the tier's mode is the one it prefers
+ * (`exact`; capabilities report it exact only when the agent's own rules are pinned too).
+ * Everything else is asked through the host.
  */
 export type AcpTier = { mode: string | null; autoAllowKinds: AcpToolKind[]; autoDenyKinds: AcpToolKind[]; exact: boolean };
 
@@ -48,8 +50,10 @@ export const looseness = (mode: string): number => MODE_LOOSENESS[mode] ?? Numbe
  * `capabilities().permissions`: the session mode id each tier runs under (ledger ruling, Tasks
  * 5/7/8). `modes` are the session modes the agent last offered; null before any session was seen,
  * when each tier reports its preferred mode, not exact (whether the agent offers it is unknown).
+ * `pinned`: Uncage pins the agent's own permission rules (the claude preset's session meta);
+ * without it no tier is exact, whatever the mode.
  */
-export function acpPermissions(modes: readonly string[] | null): Record<RunPermission, PermissionMapping> {
+export function acpPermissions(modes: readonly string[] | null, pinned = false): Record<RunPermission, PermissionMapping> {
   const out = {} as Record<RunPermission, PermissionMapping>;
   for (const p of ['read', 'write', 'grant'] as const) {
     if (modes === null) {
@@ -57,7 +61,7 @@ export function acpPermissions(modes: readonly string[] | null): Record<RunPermi
       continue;
     }
     const t = acpTier(p, modes);
-    out[p] = { native: t.mode ?? 'default', exact: t.exact };
+    out[p] = { native: t.mode ?? 'default', exact: t.exact && pinned };
   }
   return out;
 }

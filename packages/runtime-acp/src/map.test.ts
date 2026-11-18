@@ -67,6 +67,12 @@ describe('createAcpMapper', () => {
     expect(m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't3', status: 'failed' })).toEqual([{ type: 'tool.failed', toolId: 't3', error: 'Tool failed' }]);
   });
 
+  it('an opaque other tool that carries a command (Claude Code Monitor) is a shell tool', () => {
+    expect(mapper(['Monitor']).update({ sessionUpdate: 'tool_call', toolCallId: 'm', title: 'Monitor', name: 'Monitor', kind: 'other', rawInput: { command: 'tail -f x' } })).toEqual([
+      { type: 'tool.started', toolId: 'm', name: 'Monitor', kind: 'shell', title: 'Monitor', input: { command: 'tail -f x' } },
+    ]);
+  });
+
   it("a call of the run's site server is kind site, named by the tool", () => {
     const m = mapper(['echo']);
     expect(m.update({ sessionUpdate: 'tool_call', toolCallId: 's1', title: 'mcp__uncage_site__echo', kind: 'other' })).toEqual([

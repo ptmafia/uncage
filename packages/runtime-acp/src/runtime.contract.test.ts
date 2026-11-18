@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +7,7 @@ import type { RunInput, RunPermission, RuntimeEvent } from '@uncage/protocol';
 import { collect, contractContext, contractExec, contractInput, contractRecordFile, fakeAcpCommand, readObservations, recordingTarget, runtimeContract } from '@uncage/testkit';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bridgePath, SITE_TOKEN_ENV } from './bridge.js';
+import { CLAUDE_ACP_SESSION_META } from './presets.js';
 import { acpRuntimeFromPreset, createAcpRuntime, type AcpRuntimeOptions } from './runtime.js';
 
 // The scripted ACP agent (testkit's fake, on the official SDK) plays the contract scenarios, one
@@ -61,7 +62,8 @@ const ECHO_TOOL = { name: 'echo', description: 'Echoes', inputSchema: { type: 'o
 describe('acp runtime', () => {
   it('tier table against agents with and without plan/acceptEdits modes', async () => {
     const cases: Array<{ modes: string | undefined; expected: Record<RunPermission, string | null>; exact: Record<RunPermission, boolean> }> = [
-      { modes: undefined, expected: { read: 'plan', write: 'acceptEdits', grant: 'acceptEdits' }, exact: { read: true, write: true, grant: true } },
+      // A custom agent's own rules are not pinned: never exact (the claude preset test covers exact).
+      { modes: undefined, expected: { read: 'plan', write: 'acceptEdits', grant: 'acceptEdits' }, exact: { read: false, write: false, grant: false } },
       { modes: 'default', expected: { read: 'default', write: 'default', grant: 'default' }, exact: { read: false, write: false, grant: false } },
       { modes: '', expected: { read: null, write: null, grant: null }, exact: { read: false, write: false, grant: false } },
     ];
@@ -96,8 +98,13 @@ describe('acp runtime', () => {
     expect(readEdit.approvals).toEqual([]);
     expect(existsSync(join(dir, 'workspace', 'hello.txt'))).toBe(false);
 
+    // In acceptEdits an edit request is one the agent escalated itself: the host is asked.
+    const escalated = contractContext();
+    await collect(runtime().run(traced('edit', { permission: 'write' }), escalated));
+    expect(escalated.approvals).toEqual([expect.objectContaining({ toolId: 'call_edit', kind: 'edit', path: join(dir, 'workspace', 'hello.txt') })]);
+    // In `default` (no acceptEdits offered) an in-workspace edit is allowed without asking.
     const write = contractContext();
-    const edited = await collect(runtime().run(traced('edit', { permission: 'write' }), write));
+    const edited = await collect(runtime().run(traced('edit', { permission: 'write' }, { UNCAGE_FAKE_ACP_MODES: 'default,plan' }), write));
     expect(write.approvals).toEqual([]);
     expect(edited).toContainEqual(expect.objectContaining({ type: 'tool.started', toolId: 'call_edit', kind: 'edit' }));
     expect(edited).toContainEqual(expect.objectContaining({ type: 'tool.completed', toolId: 'call_edit' }));
@@ -179,6 +186,30 @@ describe('acp runtime', () => {
     expect(second.filter((e) => e.type === 'message.completed').map((e) => (e as { text: string }).text)).toEqual(['remembered banana']);
   });
 
+  it('the claude preset pins Claude Code\'s own rules through session _meta; only then are its tiers exact', async () => {
+    const r = acpRuntimeFromPreset('claude', { command: fakeAcpCommand() });
+    expect(await collect(r.run(traced('simple', { permission: 'read' }), contractContext()))).toContainEqual({ type: 'run.ended', outcome: 'completed' });
+    expect(sentParams('session/new')[0]!._meta).toEqual(CLAUDE_ACP_SESSION_META);
+    expect(CLAUDE_ACP_SESSION_META.claudeCode.options).toMatchObject({
+      settingSources: [],
+      settings: { permissions: { ask: expect.arrayContaining(['Bash', 'Monitor', 'WebFetch', 'WebSearch']) } },
+      allowDangerouslySkipPermissions: false,
+      mcpServersDelivery: 'initialize',
+    });
+    const caps = await r.capabilities();
+    expect(caps.permissions.read).toEqual({ native: 'plan', exact: true });
+    expect(caps.extensions).toBeUndefined();
+    // Resumes carry it too (the agent builds the session from them again).
+    const ref = (await collect(r.run(traced('remember x'), contractContext()))).find((e) => e.type === 'session.ref') as { ref: string };
+    await collect(r.run(traced('recall', { nativeRef: ref.ref }), contractContext()));
+    expect(sentParams('session/resume')[0]!._meta).toEqual(CLAUDE_ACP_SESSION_META);
+    // A custom agent gets no _meta and reports why it is not exact.
+    const custom = runtime();
+    await collect(custom.run(traced('simple'), contractContext()));
+    expect(sentParams('session/new').at(-1)!._meta).toBeUndefined();
+    expect((await custom.capabilities()).extensions).toMatchObject({ permissionsNote: expect.stringMatching(/not exact/) });
+  });
+
   it('the claude preset sets CLAUDE_CONFIG_DIR only when exec.stateDir is', async () => {
     const r = acpRuntimeFromPreset('claude', { command: fakeAcpCommand() });
     expect(r.meta).toMatchObject({ id: 'acp-claude', displayName: 'Claude Code (ACP)', stateEnv: 'CLAUDE_CONFIG_DIR' });
@@ -254,6 +285,17 @@ describe('acp runtime', () => {
     await vi.waitFor(() => expect(observations()).toHaveLength(1));
     const pid = observations()[0]!.pid!;
     await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 8_000, interval: 50 });
+  }, 15_000);
+
+  it.skipIf(process.platform === 'win32')('what the agent left running in its process group is reaped after it exits', async () => {
+    const script = join(dir, 'agent.sh');
+    const fake = fakeAcpCommand();
+    writeFileSync(script, `#!/bin/sh\nsleep 60 &\necho $! > "${dir}/child.pid"\nexec "${fake.file}" "${fake.args[0]}"\n`);
+    chmodSync(script, 0o755);
+    const events = await collect(runtime({ command: { file: script, args: [] } }).run(contractInput({ prompt: 'simple', dir }), contractContext()));
+    expect(last(events)).toMatchObject({ outcome: 'completed' });
+    const child = Number(readFileSync(join(dir, 'child.pid'), 'utf8'));
+    await vi.waitFor(() => expect(isAlive(child)).toBe(false), { timeout: 8_000, interval: 50 });
   }, 15_000);
 
   it('probe and capabilities come from the handshake; a missing command is unavailable', async () => {

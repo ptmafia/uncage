@@ -10,7 +10,34 @@ export interface AcpPreset {
   verifiedLive: boolean;
   /** The preset's `RuntimeMeta` facts (state env, credential env, required env, model hosts). */
   meta: Pick<RuntimeMeta, 'stateEnv' | 'credentialEnv' | 'requiredEnv' | 'modelHosts'>;
+  /**
+   * `_meta` sent with `session/new` / `load` / `resume` to pin the agent's own permission rules, so
+   * that its session mode alone decides what it does without asking (then tiers can be exact).
+   */
+  sessionMeta?: Record<string, unknown>;
 }
+
+/**
+ * claude-agent-acp's `_meta.claudeCode.options` (spread over its Claude Agent SDK options, 0.108.0):
+ * - `settingSources: []`: nothing from the workspace's or the user's settings (no hooks, permission
+ *   rules, MCP servers or CLAUDE.md from `.claude/`);
+ * - `permissions.ask` on the shell, Monitor and web tools: Claude Code would otherwise run
+ *   read-only commands (even in `plan`), acceptEdits file commands (rm, mv, mkdir, …) and fetches
+ *   of preapproved hosts without asking (same fix as `@uncage/runtime-claude`, Task 6);
+ * - no inline shell from skills; `bypassPermissions` not offered;
+ * - MCP servers delivered over stdin, never on the CLI's argv (the site token).
+ * Live verification: phase 3 Task 9.
+ */
+export const CLAUDE_ACP_SESSION_META = {
+  claudeCode: {
+    options: {
+      settingSources: [],
+      settings: { disableSkillShellExecution: true, permissions: { ask: ['Bash', 'PowerShell', 'Monitor', 'WebFetch', 'WebSearch'] } },
+      allowDangerouslySkipPermissions: false,
+      mcpServersDelivery: 'initialize',
+    },
+  },
+};
 
 /** The facts of an ACP agent Uncage knows nothing about: no state env, no credential env, no hosts. */
 export const CUSTOM_META: AcpPreset['meta'] = { stateEnv: null, credentialEnv: [], requiredEnv: [], modelHosts: [] };
@@ -35,6 +62,7 @@ export const ACP_PRESETS: readonly AcpPreset[] = [
       requiredEnv: ['ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'],
       modelHosts: ['api.anthropic.com', 'claude.ai', 'console.anthropic.com', 'statsig.anthropic.com'],
     },
+    sessionMeta: CLAUDE_ACP_SESSION_META,
   },
   {
     id: 'gemini',
