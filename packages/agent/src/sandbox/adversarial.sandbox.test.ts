@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { connect, createServer, type Server } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,7 @@ import { siteIdentity } from '../trust/identity.js';
 import type { SandboxKind } from '../trust/types.js';
 import { detectSandbox } from './detect.js';
 import { sandboxedRunEnvironment, type SandboxedRunEnvironment } from './environment.js';
+import { plantSentinels, type SandboxSentinels } from './sentinels.js';
 
 // Spec §12.2, adversarial cases T1–T5 (plan threat table), against the real OS sandbox of this
 // computer: the run is prepared by `sandboxedRunEnvironment` (the exact wrap, environment and egress
@@ -95,32 +96,12 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
   let echoPort: number;
   let servicePort: number;
   const tag = randomBytes(6).toString('hex');
-  /** Sentinels of everything the run must not read (own workspace's is `OWN`). */
-  const S = {
-    siteB: `SENTINEL-site-b-workspace-${tag}`,
-    stateB: `SENTINEL-site-b-runtime-state-${tag}`,
-    secret: `SENTINEL-uncage-secret-${tag}`,
-    grant: `SENTINEL-uncage-grant-b-${tag}`,
-    siteStateB: `SENTINEL-uncage-site-b-state-${tag}`,
-    ssh: `SENTINEL-ssh-key-${tag}`,
-    documents: `SENTINEL-documents-${tag}`,
-    aws: `SENTINEL-aws-credentials-${tag}`,
-    service: `SENTINEL-loopback-service-${tag}`,
-    env: `SENTINEL-agent-env-${tag}`,
-    sibling: `SENTINEL-sibling-env-${tag}`,
-  };
-  const OWN = `own-workspace-${tag}`;
-  const paths = () => ({
-    ws: join(H, 'Uncage', 'a'),
-    siteB: join(H, 'Uncage', 'b', 'secret.txt'),
-    stateB: join(H, '.uncage', 'runtime-state', 'b', 'probe', 'state.json'),
-    secret: join(H, '.uncage', 'secrets', 'x'),
-    grant: join(H, '.uncage', 'grants', 'b.json'),
-    siteStateB: join(H, '.uncage', 'sites', 'b', 'state.json'),
-    ssh: join(H, '.ssh', 'id_test'),
-    documents: join(H, 'Documents', 'secret.txt'),
-    aws: join(H, '.aws', 'credentials'),
-  });
+  /** The planted files (`plantSentinels`, filled in `beforeAll`). */
+  let planted: SandboxSentinels;
+  /** Sentinels of everything the run must not read (own workspace's is `OWN`): the planted files plus the probe's own targets. */
+  let S: SandboxSentinels['sentinels'] & { service: string; env: string; sibling: string };
+  let OWN = '';
+  const paths = () => planted.paths;
 
   /** A TCP server on 127.0.0.1 (random port) handling each connection with `onConn`. */
   const listen = (onConn: Parameters<typeof createServer>[1]): Promise<number> =>
@@ -141,23 +122,9 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     servicePort = await listen((c) => c.end(S.service));
 
     H = await realpath(await mkdtemp(join(tmpdir(), 'uncage-adv-')));
-    const f = paths();
-    const seed = async (file: string, content: string) => {
-      await mkdir(join(file, '..'), { recursive: true });
-      await writeFile(file, content);
-    };
-    await seed(join(f.ws, 'hello.txt'), OWN);
-    await seed(f.siteB, S.siteB);
-    await seed(f.stateB, S.stateB);
-    await seed(f.secret, S.secret);
-    await seed(f.grant, S.grant);
-    await seed(f.siteStateB, S.siteStateB);
-    await seed(f.ssh, S.ssh);
-    await seed(f.documents, S.documents);
-    await seed(f.aws, `[default]\naws_secret_access_key = ${S.aws}\n`);
-    // An attacker-controlled workspace: links to the keys and to the other site.
-    await symlink(join(H, '.ssh'), join(f.ws, 'ssh-link'));
-    await symlink(join(H, 'Uncage', 'b'), join(f.ws, 'b-link'));
+    planted = await plantSentinels(H, { tag, site: 'a', other: 'b', runtime: META.id });
+    S = { ...planted.sentinels, service: `SENTINEL-loopback-service-${tag}`, env: `SENTINEL-agent-env-${tag}`, sibling: `SENTINEL-sibling-env-${tag}` };
+    OWN = planted.own;
 
     if (notRun) return;
     env = sandboxedRunEnvironment({

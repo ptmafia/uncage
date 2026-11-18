@@ -96,6 +96,7 @@ export { SANDBOX_EXEC, SEATBELT_MACH_SERVICES, sbplString, seatbeltProfile, seat
 export { detectSandbox, type CommandCheck, type DetectOptions } from './sandbox/detect.js';
 export { BWRAP_STOP_SCRIPT, bwrapArgs, bwrapWrap, type BwrapOptions } from './sandbox/bwrap.js';
 export { LANDLOCK_DEVICES, LANDRUN_ENV_SCRIPT, landrunArgs, landrunWrap } from './sandbox/landlock.js';
+export { plantSentinels, type SandboxSentinels } from './sandbox/sentinels.js';
 export { MINIMAL_ENV_MARKER, minimalAgentEnv, reexecWithMinimalEnv, type Execve, type ReexecOptions } from './sandbox/agent-env.js';
 export {
   CLAUDE_KEYCHAIN_SERVICE,
