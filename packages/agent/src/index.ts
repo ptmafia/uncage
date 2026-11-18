@@ -1,7 +1,7 @@
 export { silentLogger, type AgentLogger } from './logger.js';
-export { agentDir, runtimeStateDir, secretsDir, siteDir, siteKey, workspaceDir } from './paths.js';
+export { agentDir, grantFile, grantsDir, runtimeStateDir, secretsDir, siteDir, siteKey, workspaceDir } from './paths.js';
 export { SiteState, type SessionRef } from './state.js';
-export { AuditLog, readAudit, type AuditEntry } from './audit.js';
+export { AuditLog, readAudit, type AuditEntry, type AuditInput } from './audit.js';
 export {
   Outbox,
   DROPPABLE_EVENT_TYPES,
@@ -25,9 +25,18 @@ export {
 export {
   unrestrictedGrantGuard,
   type GrantAction,
+  type GrantContext,
   type GrantDecision,
   type GrantGuard,
+  type RuntimeActionRequest,
+  type RuntimeActionTarget,
 } from './grants.js';
+export { SIGNING_KEY_ACCOUNT, loadSigningKey, type SigningKey } from './trust/signing.js';
+export { GrantStore, type Grant, type GrantInvalidReason, type PendingManifest } from './trust/grant-store.js';
+export { createGrantGuard, type GrantGuardOptions, type SiteGrantGuard } from './trust/guard.js';
+export { DEFAULT_PORT, effectiveAllow, hostAllowed, splitAuthority } from './trust/hosts.js';
+export { pathInWorkspace } from './trust/paths-check.js';
+export type { SandboxKind } from './trust/types.js';
 export { importRuntime, type RuntimeSource } from './runtime/load.js';
 export { RuntimeRegistry } from './runtime/registry.js';
 export {

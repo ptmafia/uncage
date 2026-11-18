@@ -95,7 +95,10 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
     return commit();
   }
 
-  const check = (extra: { sessionId?: string; runId?: string; runtime?: string; permission?: RunPermission }, detail?: AuditDetail) =>
+  const check = (
+    extra: { sessionId?: string; runId?: string; runtime?: string; permission?: RunPermission; skills?: string[] },
+    detail?: AuditDetail,
+  ) =>
     host.check(
       {
         kind: 'command',
@@ -146,7 +149,7 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
       const ref = state.session(a.sessionId);
       const runtime = a.runtime ?? ref?.runtime;
       const d = await check(
-        { sessionId: a.sessionId, runId: a.runId, runtime, permission: a.permission },
+        { sessionId: a.sessionId, runId: a.runId, runtime, permission: a.permission, skills: a.skills.map((s) => s.name) },
         { promptBytes: Buffer.byteLength(a.prompt), tools: a.tools.length },
       );
       if (!d.allow) {
@@ -213,12 +216,14 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
     }
 
     case 'grantUpdate': {
+      // The new manifest itself is fetched and stored as pending by the site link (ledger X8); here
+      // the guard re-reads what is stored.
       const d = await check({});
-      if (d.allow && deps.guard.update) {
+      if (d.allow && deps.guard.refresh) {
         try {
-          await deps.guard.update(host.site, cmd.args);
+          await deps.guard.refresh(host.site);
         } catch (e) {
-          logger.error('grant update failed', { seq: cmd.seq, error: errMessage(e) });
+          logger.error('grant refresh failed', { seq: cmd.seq, error: errMessage(e) });
         }
       }
       return commit();

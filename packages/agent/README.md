@@ -20,12 +20,23 @@ pnpm add @uncage/agent
 ## Start an agent
 
 ```ts
-import { createAgent, importRuntime, unrestrictedGrantGuard } from '@uncage/agent';
+import { homedir } from 'node:os';
+import {
+  GrantStore,
+  createAgent,
+  createGrantGuard,
+  importRuntime,
+  loadSigningKey,
+  openSecretStore,
+  workspaceDir,
+} from '@uncage/agent';
 
+const home = homedir();
+const store = new GrantStore({ home, key: await loadSigningKey(await openSecretStore({ home })) });
 const agent = createAgent({
   sites: [{ hubUrl: 'https://app.example.com/api/uncage', token: process.env.UNCAGE_MACHINE_TOKEN! }],
   runtimes: [importRuntime('claude', import.meta.resolve('@uncage/runtime-claude'))],
-  grants: unrestrictedGrantGuard(), // phase-2 placeholder, see "Grants"
+  grants: createGrantGuard({ store, siteKeyOf: (site) => site, workspaceOf: (site) => workspaceDir(home, site) }), // see "Grants"
 });
 
 await agent.start(); // resolves once every site loop has started, not once connected
@@ -217,23 +228,50 @@ A site tool call the run was not offered is audited as a deny (`tool.<name>`, co
 `tool_not_offered`) without asking the guard.
 
 A runtime's approval request is checked as `runtime.<kind>` first (the action carries the request's
-`command`, `path`, `host` and `url` as `target`; the audit entry never does): a denial answers the runtime
+`command`, `path`, `host` and `url` as `target`, and a site tool confirmation the tool name as `tool`;
+the audit entry never does): a denial answers the runtime
 `deny` and nothing reaches the site. In the `grant` tier an allowed request is answered `allow` at
 once (audited `approval.auto`); otherwise the site gets `approval.requested` and decides. A site tool
 marked `requiresConfirmation` asks the same way before its call (so in the `grant` tier it is
 auto-allowed too); a refusal answers the runtime `tool_declined` and the call never reaches the site.
 
-`unrestrictedGrantGuard()` allows everything and is a phase-2 placeholder for tests and development:
-**it must not be the default of a shipped CLI**.
-Phase 4 provides the real, grant-backed guard.
+A site's decision on an approval is checked together with the request it answers: an `allow` for a
+request outside the grant is refused, and the runtime gets `deny`.
+
+`createGrantGuard({ store, siteKeyOf, workspaceOf, runtimeHostsOf })` is the real guard (I4). It
+checks against the grant in `~/.uncage/grants/<siteKey>.json` (0600, dir 0700), signed with the
+machine's Ed25519 key (secret store account `grant-signing-key`, one line of base64 PKCS8 DER); a
+grant that does not verify, or whose hash is not its manifest's, counts as none and is audited
+`grant.invalid`. The signature protects grants from the sandboxed runtime and from sync or backup
+tools; another process of the same user can read the key.
+
+- No accepted grant: `grant_pending` for everything but the `revoke` and `grantUpdate` commands.
+- `startRun`: runtime in `manifest.runtimes` (when set), permission within `maxPermission`, every
+  skill in `manifest.skills`. Site tools: in `manifest.tools`.
+- Runtime actions: `shell` needs `shell: 'workspace'`; `read`/`edit` paths must lie inside the site
+  workspace after resolving every symlink; `network` hosts and URLs must match the site origin
+  (`host:port`), `network.allow` or the runtime's model hosts (`hostAllowed`, shared with the egress
+  proxy), and a network request naming no host passes only with `maxPermission: 'grant'`. With
+  `maxPermission: 'read'`, `edit`, `shell`, `mcp` and `other` are refused.
+- A pending (not yet accepted) manifest grants nothing: what only it would allow is
+  `grant_pending` ("run `uncage sites accept <site>`"), the rest `grant_denied`. `grantRef` is the
+  accepted manifest hash.
+
+The guard sees only what a runtime asks about. Actions a runtime takes without asking (whatever its
+native permission mode allows on its own) are bounded by the OS sandbox and the egress proxy, not by
+the guard.
+
+`unrestrictedGrantGuard()` allows everything; it is for tests only and never a default (`grants` is a
+required option).
 
 ## Status
 
 Phases 2 and 3 of the 1.0 rebuild: agent core, transports, outbox, audit and runtime hosting, tested
 end to end against the hub over HTTP and WebSocket in `@uncage/testkit` (with a fake runtime), and the
 three runtime packages on the `Runtime` contract (live results in
-[compatibility.md](../../docs/compatibility.md#10-runtimes-phase-3)). Not yet implemented: grants,
-the OS sandbox and the network proxy (phase 4), the CLI (phase 6). CI also runs this package's tests
+[compatibility.md](../../docs/compatibility.md#10-runtimes-phase-3)). Phase 4 (in progress): the
+OS secret store, the signed grant store and the grant guard; not yet implemented: pairing, the OS
+sandbox and the network proxy (phase 4), the CLI (phase 6). CI also runs this package's tests
 on Windows.
 
 MIT licensed. Docs: https://uncage-dev.vercel.app/docs/

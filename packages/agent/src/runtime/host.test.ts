@@ -16,7 +16,7 @@ import {
 import { LINGER_KILL_MS, STOP_WAIT_MS } from '@uncage/protocol/node';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuditLog, readAudit } from '../audit.js';
-import { unrestrictedGrantGuard, type GrantGuard } from '../grants.js';
+import { unrestrictedGrantGuard, type GrantAction, type GrantGuard } from '../grants.js';
 import { silentLogger, type AgentLogger } from '../logger.js';
 import type { OutgoingReport } from '../outbox.js';
 import { SiteState } from '../state.js';
@@ -783,6 +783,41 @@ describe('RuntimeHost', () => {
       ['approval.decide', 'allow'],
     ]);
     expect(audits.filter((a) => a.action === 'approval.decide').map((a) => a.detail?.requested)).toEqual(['deny', 'allow']);
+  });
+
+  it('decide hands the guard the request the approval answers; an allow the guard refuses answers deny', async () => {
+    const seen: GrantAction[] = [];
+    const guard: GrantGuard = {
+      check: (_s, a) => {
+        seen.push(a);
+        return a.kind === 'approval' && a.request?.target?.host === 'evil.test'
+          ? { allow: false, grantRef: 'g', code: 'grant_denied', message: 'no' }
+          : { allow: true, grantRef: 'g' };
+      },
+    };
+    const answers: string[] = [];
+    const outcomes: unknown[] = [];
+    const rt = scripted('fake', async function* (_i, ctx) {
+      answers.push(await ctx.requestApproval({ kind: 'network', title: 'Fetch?', host: 'evil.test' }));
+      outcomes.push(await ctx.callSiteTool('buy', { sku: 1 }));
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const h = await setup([rt], { guard });
+    await h.start({ tools: [tool('buy', { requiresConfirmation: true })] });
+    await h.host.decide({ approvalId: (await h.approval('r1', 0)).id, decision: 'allow' });
+    await h.host.decide({ approvalId: (await h.approval('r1', 1)).id, decision: 'deny' });
+    await h.ended();
+    expect(answers).toEqual(['deny']);
+    expect(outcomes).toEqual([{ ok: false, error: { code: 'tool_declined', message: expect.any(String) } }]);
+    const approvals = seen.filter((a) => a.kind === 'approval');
+    expect(approvals).toEqual([
+      expect.objectContaining({ decision: 'allow', request: { category: 'network', runtime: 'fake', target: { host: 'evil.test' } } }),
+      expect.objectContaining({
+        decision: 'deny',
+        request: { category: 'site', runtime: 'fake', target: { command: 'buy({"sku":1})', tool: 'buy' } },
+      }),
+    ]);
+    expect(seen).toContainEqual(expect.objectContaining({ kind: 'runtimeAction', category: 'site', target: { command: 'buy({"sku":1})', tool: 'buy' } }));
   });
 
   it('a site tool call whose input could never be reported is refused invalid_request and audited', async () => {

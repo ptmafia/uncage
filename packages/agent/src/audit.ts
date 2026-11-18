@@ -15,6 +15,9 @@ export type AuditEntry = {
   detail?: Record<string, string | number | boolean | null>;
 };
 
+/** An entry as a writer hands it over: the log fills in `at` and `site` (ledger X14). */
+export type AuditInput = Omit<AuditEntry, 'at' | 'site'>;
+
 const AuditEntrySchema = z.object({
   at: z.string(),
   site: z.string(),
@@ -58,7 +61,7 @@ export class AuditLog {
   }
 
   /** Queue an entry. Write failures go to `onError`; this never rejects. */
-  append(e: Omit<AuditEntry, 'at' | 'site'>): Promise<void> {
+  append(e: AuditInput): Promise<void> {
     const line = `${JSON.stringify({ ...e, at: this.now().toISOString(), site: this.site })}\n`;
     const run = this.chain.then(async () => {
       try {

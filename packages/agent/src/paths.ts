@@ -32,3 +32,13 @@ export function runtimeStateDir(home: string, key: string, runtimeId: string): s
 export function secretsDir(home: string): string {
   return join(agentDir(home), 'secrets');
 }
+
+/** Signed grants and pending manifests: `<home>/.uncage/grants` (dir 0700, files 0600). */
+export function grantsDir(home: string): string {
+  return join(agentDir(home), 'grants');
+}
+
+/** A site's signed grant: `<home>/.uncage/grants/<key>.json`. */
+export function grantFile(home: string, key: string): string {
+  return join(grantsDir(home), `${key}.json`);
+}

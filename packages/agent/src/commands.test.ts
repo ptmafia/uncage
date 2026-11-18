@@ -6,7 +6,7 @@ import type { Command } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
 import { AuditLog, readAudit } from './audit.js';
 import { processCommand } from './commands.js';
-import { unrestrictedGrantGuard, type GrantGuard } from './grants.js';
+import { unrestrictedGrantGuard, type GrantAction, type GrantGuard } from './grants.js';
 import { silentLogger } from './logger.js';
 import type { OutgoingReport } from './outbox.js';
 import { RuntimeHost } from './runtime/host.js';
@@ -101,12 +101,14 @@ describe('processCommand', () => {
     await expect.poll(() => t.state.activeRuns()).toEqual([]);
   });
 
-  it('startRun hands the command skills to the runtime', async () => {
-    const t = await setup();
+  it('startRun hands the command skills to the runtime, after the guard saw their names', async () => {
+    const seen: GrantAction[] = [];
+    const t = await setup({ guard: { check: (_s, a) => (seen.push(a), { allow: true, grantRef: null }) } });
     const skills = [{ name: 'greet', description: 'Greets', markdown: '# Greet', files: [{ path: 'a.txt', content: 'a' }] }];
     await t.run('startRun', { ...startArgs, skills });
     await expect.poll(() => t.fake.inputs.length).toBe(1);
     expect(t.fake.inputs[0]?.skills).toEqual(skills);
+    expect(seen).toContainEqual(expect.objectContaining({ kind: 'command', op: 'startRun', skills: ['greet'] }));
   });
 
   it('startRun falls back to the stored session runtime', async () => {
@@ -188,15 +190,15 @@ describe('processCommand', () => {
     expect(t.state.commandCursor).toBe(3);
   });
 
-  it('updateSettings merges settings and grantUpdate reaches the guard', async () => {
-    const updates: unknown[] = [];
-    const guard: GrantGuard = { check: () => ({ allow: true, grantRef: null }), update: async (_s, a) => void updates.push(a) };
+  it('updateSettings merges settings and grantUpdate refreshes the guard', async () => {
+    const refreshed: string[] = [];
+    const guard: GrantGuard = { check: () => ({ allow: true, grantRef: null }), refresh: async (site) => void refreshed.push(site) };
     const t = await setup({ guard });
     await t.run('createSession', { sessionId: 's1', runtime: 'fake' });
     await t.run('updateSettings', { sessionId: 's1', settings: { model: 'x' } });
-    await t.run('grantUpdate', { grants: [] });
+    await t.run('grantUpdate', { version: 2, hash: 'sha256:ab' });
     expect(t.state.session('s1')).toEqual({ runtime: 'fake', settings: { model: 'x' } });
-    expect(updates).toEqual([{ grants: [] }]);
+    expect(refreshed).toEqual(['site1']);
     expect(t.state.commandCursor).toBe(3);
     expect((await t.auditEntries()).map((e) => e.action)).toEqual([
       'command.createSession',

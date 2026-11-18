@@ -22,7 +22,7 @@ import {
 } from '@uncage/protocol';
 import { LINGER_KILL_MS, STOP_WAIT_MS } from '@uncage/protocol/node';
 import { jsonBytes, type AuditEntry, type AuditLog } from '../audit.js';
-import type { GrantAction, GrantDecision, GrantGuard } from '../grants.js';
+import type { GrantAction, GrantDecision, GrantGuard, RuntimeActionRequest, RuntimeActionTarget } from '../grants.js';
 import { silentLogger, type AgentLogger } from '../logger.js';
 import type { OutgoingReport } from '../outbox.js';
 import type { SiteState } from '../state.js';
@@ -197,7 +197,7 @@ export class RuntimeHost {
   private readonly streams = new Map<string, Promise<void>>();
   /** The state isolation each runtime was announced with (`describeRuntimes`, sent in `hello`). */
   private readonly forecasts = new Map<string, 'isolated' | 'shared'>();
-  private readonly approvals = new Map<string, Waiter<ApprovalAnswer> & { run: ActiveRun }>();
+  private readonly approvals = new Map<string, Waiter<ApprovalAnswer> & { run: ActiveRun; request: RuntimeActionRequest }>();
   private readonly toolCalls = new Map<string, Waiter<SiteToolOutcome> & { run: ActiveRun }>();
   /**
    * Set by `stopAll` (reason) or `discardAll` (silent): a run launched afterwards never reaches its
@@ -422,8 +422,9 @@ export class RuntimeHost {
       return;
     }
     const { run } = w;
+    // The decision is checked together with the request it answers: an `allow` outside the grant is refused.
     const d = await this.check(
-      { kind: 'approval', approvalId: a.approvalId, decision: a.decision, sessionId: run.sessionId, runId: run.runId },
+      { kind: 'approval', approvalId: a.approvalId, decision: a.decision, sessionId: run.sessionId, runId: run.runId, request: w.request },
       { sessionId: run.sessionId, runId: run.runId },
     );
     // The run may have ended (and rejected the wait) during the check.
@@ -860,20 +861,23 @@ export class RuntimeHost {
    * A runtime asks before acting: guard (`runtime.<kind>`), then auto-allow in the `grant` tier
    * (audited `approval.auto`), else ask the site (`approval.requested`) and wait for `decide`.
    */
-  private async requestApproval(run: ActiveRun, req: ApprovalRequest): Promise<ApprovalAnswer> {
+  private async requestApproval(run: ActiveRun, req: ApprovalRequest, siteTool?: string): Promise<ApprovalAnswer> {
     if (run.ended || run.cancelled) throw abortError();
     const kind = String(req.kind).slice(0, 64);
     const ids = { sessionId: run.sessionId, runId: run.runId };
-    const target = {
+    const target: RuntimeActionTarget = {
       ...(req.command !== undefined && { command: req.command }),
       ...(req.path !== undefined && { path: req.path }),
       ...(req.host !== undefined && { host: req.host }),
       ...(req.url !== undefined && { url: req.url }),
+      ...(siteTool !== undefined && { tool: siteTool }),
     };
-    const d = await this.check(
-      { kind: 'runtimeAction', category: req.kind, ...ids, runtime: run.runtime, ...(Object.keys(target).length > 0 && { target }) },
-      ids,
-    );
+    const request: RuntimeActionRequest = {
+      category: req.kind,
+      runtime: run.runtime,
+      ...(Object.keys(target).length > 0 && { target }),
+    };
+    const d = await this.check({ kind: 'runtimeAction', ...ids, ...request }, ids);
     if (!d.allow) return 'deny';
     if (run.ended || run.cancelled) throw abortError();
     if (run.permission === 'grant') {
@@ -882,7 +886,7 @@ export class RuntimeHost {
     }
     const id = `apr_${randomUUID()}`;
     const p = new Promise<ApprovalAnswer>((resolve, reject) => {
-      this.approvals.set(id, { resolve, reject, run });
+      this.approvals.set(id, { resolve, reject, run, request });
       run.approvals.add(id);
     });
     const detail = {
@@ -920,11 +924,11 @@ export class RuntimeHost {
     const d = await this.check(action, { sessionId: run.sessionId, runId: run.runId, detail: { inputBytes } });
     if (!d.allow) return { ok: false, error: { code: d.code, message: d.message } };
     if (descriptor.requiresConfirmation) {
-      const answer = await this.requestApproval(run, {
-        kind: 'site',
-        title: descriptor.description || name,
-        command: `${name}(${compactArgs(input)})`,
-      });
+      const answer = await this.requestApproval(
+        run,
+        { kind: 'site', title: descriptor.description || name, command: `${name}(${compactArgs(input)})` },
+        name,
+      );
       if (answer !== 'allow') return { ok: false, error: { code: 'tool_declined', message: `site tool "${name}" was declined` } };
     }
     if (run.ended || run.cancelled) throw abortError();
