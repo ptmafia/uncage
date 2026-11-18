@@ -861,6 +861,24 @@ describe('RuntimeHost', () => {
     expect(rt.inputs[1]?.nativeRef).toBe('claude-session-9');
   });
 
+  it('a session is free again once its run ended, even while that run\'s runtime is still ending', async () => {
+    const release = gate();
+    const rt = scripted('fake', async function* (input) {
+      yield { type: 'run.ended', outcome: 'completed' };
+      // The first run's runtime takes a while to end after run.ended.
+      if (input.runId === 'r1') await release.p;
+    });
+    const h = await setup([rt]);
+    await h.start({ runId: 'r1' });
+    await vi.waitFor(() => expect(h.terminal('r1')).toEqual(['run.completed']));
+    expect(h.host.active()).toContain('r1');
+    await h.start({ runId: 'r2' });
+    await h.ended('r2');
+    expect(h.terminal('r2')).toEqual(['run.completed']);
+    release.open();
+    await h.ended('r1');
+  });
+
   it('a second run in a busy session is refused session_busy', async () => {
     const hold = gate();
     const rt = scripted('fake', async function* () {

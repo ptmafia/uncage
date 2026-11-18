@@ -339,7 +339,9 @@ export class RuntimeHost {
       return { ok: false, error: { code: 'invalid_request', message: `run ${a.runId} is already active` } };
     }
     for (const r of this.runs.values()) {
-      if (r.sessionId === a.sessionId) {
+      // A run whose terminal event is decided no longer holds its session (its runtime may still be
+      // ending, and the hub may already know the run ended, e.g. from an outbox overflow).
+      if (r.sessionId === a.sessionId && !r.ended) {
         return { ok: false, error: { code: 'session_busy', message: `session already has an active run (${r.runId})` } };
       }
     }
