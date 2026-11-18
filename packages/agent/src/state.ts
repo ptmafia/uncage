@@ -164,18 +164,20 @@ export class SiteState {
   /**
    * Copy-on-write: mutate a copy, persist it (fsynced), and only then make it current. On failure
    * memory stays unchanged and the returned promise rejects. Writes are serialized, one in flight;
-   * mutations queued while one is in flight are applied together in the next single write.
+   * mutations queued while one is in flight are applied together in the next single write. A
+   * mutator that throws rejects its own write only: the copy it touched is discarded and the
+   * others are applied again to a fresh copy.
    */
   private write(mutate: (draft: Snap) => void): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       this.pending.push({ mutate, resolve, reject });
-      if (this.pending.length === 1) this.chain = this.chain.then(() => this.drain());
+      // `drain` handles its own failures; the catch only keeps the chain alive whatever happens.
+      if (this.pending.length === 1) this.chain = this.chain.then(() => this.drain()).catch(() => {});
     });
   }
 
-  private async drain(): Promise<void> {
-    const batch = this.pending.splice(0);
-    const d: Snap = {
+  private copy(): Snap {
+    return {
       cursor: this.snap.cursor,
       floor: this.snap.floor,
       recent: [...this.snap.recent],
@@ -183,7 +185,25 @@ export class SiteState {
       runs: new Map(this.snap.runs),
       sessions: new Map(this.snap.sessions),
     };
-    for (const p of batch) p.mutate(d);
+  }
+
+  private async drain(): Promise<void> {
+    let batch = this.pending.splice(0);
+    let d = this.copy();
+    for (let i = 0; i < batch.length; ) {
+      const p = batch[i] as (typeof batch)[number];
+      try {
+        p.mutate(d);
+        i++;
+      } catch (e) {
+        p.reject(e);
+        // The throw may have left the copy half-changed: start over without it.
+        batch = batch.filter((q) => q !== p);
+        d = this.copy();
+        for (let j = 0; j < i; j++) (batch[j] as (typeof batch)[number]).mutate(d);
+      }
+    }
+    if (batch.length === 0) return;
     const data = {
       v: 1,
       commandCursor: d.cursor,

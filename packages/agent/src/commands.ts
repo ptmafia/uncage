@@ -44,7 +44,7 @@ const errMessage = (e: unknown): string => (e instanceof Error ? e.message : Str
  *
  * - A command id already seen only advances the cursor.
  * - Unknown ops are logged and skipped (I5); every other op is audited through `host.check`.
- *   `cancelRun` is audited but never blocked (fail-safe); a denied `updateSettings` is answered
+ *   `cancelRun` is applied before its audit and never blocked (fail-safe); a denied `updateSettings` is answered
  *   `commandResult { ok: false }` with the guard's error.
  * - A `startRun` at or below the state's replay floor (commands redelivered after the agent lost its
  *   state) never launches: it is audited as a deny and answered `ok: false` (`invalid_request`).
@@ -160,10 +160,11 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
     }
 
     case 'cancelRun': {
-      // Audited, but never blocked: stopping work is the fail-safe direction.
+      // Audited, but never blocked: stopping work is the fail-safe direction. The cancel is applied
+      // first, so a guard that is slow (or hangs) never delays it.
       const a = parsed.data as Args['cancelRun'];
-      await check({ runId: a.runId });
       host.cancelRun(a.runId);
+      await check({ runId: a.runId });
       return commit();
     }
 

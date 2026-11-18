@@ -47,7 +47,7 @@ lowercased, characters outside `[a-z0-9.-]` replaced by `_`):
 | File | Content |
 | --- | --- |
 | `state.json` | the command cursor, the 4096 most recent command ids, active run ids, a `sessionId` to `{ runtime, nativeRef?, settings? }` map, and the replay floor (see below) |
-| `outbox.jsonl` | reports not yet confirmed by the hub (rewritten to its header alone once everything is confirmed) |
+| `outbox.jsonl` | reports not yet confirmed by the hub; confirmations append an `{"ack":n}` marker, and once the file is over 1 MiB it is rewritten without the confirmed reports (to its header alone when everything is confirmed) |
 | `audit.jsonl` | one line per command or runtime action (and `audit.jsonl.1`, the previous generation) |
 
 Files are created `0600` (directories `0700`) on POSIX; rewrites are atomic and fsynced. **No session data is
@@ -126,7 +126,8 @@ replaces it with the neutral `Runtime` contract in `@uncage/protocol`.
 
 Every command and runtime action calls `GrantGuard.check(site, action)` inside the agent; a denial is
 audited and answered with the matching error (a denied `updateSettings` answers `commandResult
-{ ok: false }`). `cancelRun` is audited but never blocked: stopping work is the fail-safe direction.
+{ ok: false }`). `cancelRun` is applied first and audited after, never blocked: stopping work is the
+fail-safe direction, and a slow guard does not delay it.
 A site tool call the run was not offered is audited as a deny (`tool.<name>`, code
 `tool_not_offered`) without asking the guard. `unrestrictedGrantGuard()` allows everything and is a
 phase-2 placeholder for tests and development: **it must not be the default of a shipped CLI**.

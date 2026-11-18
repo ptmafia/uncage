@@ -17,8 +17,13 @@ export const TERMINAL_RUN_EVENTS = ['run.completed', 'run.failed', 'run.cancelle
 
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-/** Rewrite the file once this many bytes of it are acked lines (or more than half of it). */
+/** Rewrite the file once this many bytes of it are acked lines, whatever its size. */
 const COMPACT_DEAD_BYTES = 8 * 1024 * 1024;
+/**
+ * Below this file size an ack only appends an `{"ack":n}` marker (one small write, no fsync). Above
+ * it, an ack that empties the outbox or leaves more than half of the file acked rewrites it.
+ */
+export const COMPACT_MIN_BYTES = 1024 * 1024;
 /** Envelope slack counted on top of the JSON report array in `next()`. */
 const ENVELOPE_SLACK = 64;
 /** Over the byte bound, drop down to this fraction of it, so a full outbox is not rewritten on every enqueue. */
@@ -83,8 +88,10 @@ function truncatedPayload(payload: unknown, originalBytes: number): Record<strin
  *
  * File format: a header line `{"base":<acked>,"lossy":{<runId>:<n>}}`, then one `{"t":<ms>,"r":<report>}`
  * line per report and `{"ack":<n>}` markers. The file is rewritten atomically after every drop or
- * truncation, after `adopt`, when acked lines exceed half the file (or 8 MiB), and when an ack
- * empties the outbox (so delivered text does not linger on disk).
+ * truncation, after `adopt`, when acked lines exceed 8 MiB, and, once the file is over
+ * `COMPACT_MIN_BYTES` (1 MiB), when an ack empties the outbox or acked lines exceed half the file.
+ * So at most about 1 MiB of delivered reports lingers on disk, and a chatty run does not pay a
+ * rewrite (two fsyncs) per ack.
  *
  * A report over `MAX_REPORT_BYTES` could never be delivered: an event or command result is
  * truncated at enqueue (marker `truncated: true, originalBytes` in its payload / data; the event's
@@ -108,6 +115,8 @@ export class Outbox {
   private dropped = 0;
   private nextId = 1;
   private warnedOver = false;
+  /** Set while `next()` cannot persist the outbox, so the warning is logged once per outage. */
+  private warnedPersist = false;
   /** Droppable entries in enqueue order; those before `dqHead` are dead or frozen. */
   private dq: Entry[] = [];
   private dqHead = 0;
@@ -149,6 +158,9 @@ export class Outbox {
     }
     if (raw === undefined) o.dirty = true;
     else o.replay(raw);
+    // Everything on disk may have been posted by the previous process (its reply lost when it
+    // died): freeze it, so the bounds never drop or renumber it before the next `adopt`.
+    o.sentHigh = o.base + o.entries.length;
     if (o.dirty) await o.rewrite();
     return o;
   }
@@ -223,13 +235,19 @@ export class Outbox {
   async next(max: { count?: number; bytes?: number } = {}): Promise<Report[]> {
     for (let i = 0; i < 3; i++) {
       await this.chain;
-      if (!this.dirty) return this.take(max);
+      if (!this.dirty) {
+        this.warnedPersist = false;
+        return this.take(max);
+      }
       try {
         await this.run(async () => {
           if (this.dirty) await this.rewrite();
         });
       } catch (err) {
-        this.log.warn('outbox: cannot persist the outbox; sending nothing', { error: String(err) });
+        if (!this.warnedPersist) {
+          this.warnedPersist = true;
+          this.log.warn('outbox: cannot persist the outbox; sending nothing', { error: String(err) });
+        }
         return [];
       }
     }
@@ -264,12 +282,15 @@ export class Outbox {
     this.base = cursor;
     return this.run(async () => {
       if (this.dirty) return this.rewrite();
-      // Nothing left: rewrite to the header alone, so delivered prompt and message text leaves the disk.
-      if (this.entries.length === 0) return this.rewrite();
       const line = `${JSON.stringify({ ack: cursor })}\n`;
       await this.append(line);
       this.deadBytes += Buffer.byteLength(line);
-      if (this.deadBytes > this.fileBytes / 2 || this.deadBytes > COMPACT_DEAD_BYTES) await this.rewrite();
+      // Past 1 MiB, an empty outbox is rewritten to the header alone, so delivered prompt and
+      // message text leaves the disk; below it the marker is enough (no fsync per ack).
+      const big = this.fileBytes > COMPACT_MIN_BYTES;
+      if ((big && (this.entries.length === 0 || this.deadBytes > this.fileBytes / 2)) || this.deadBytes > COMPACT_DEAD_BYTES) {
+        await this.rewrite();
+      }
     });
   }
 
@@ -438,13 +459,14 @@ export class Outbox {
     return changed;
   }
 
-  /** Remove entries with `seq <= cursor` (acked). */
+  /** Remove entries with `seq <= cursor` (acked). A run whose terminal event is acked is no longer lossy. */
   private removeThrough(cursor: number): void {
     const n = Math.max(0, Math.min(this.entries.length, cursor - this.base));
     for (const e of this.entries.slice(0, n)) {
       e.live = false;
       this.bytes -= e.size;
       this.deadBytes += e.onDisk;
+      if (e.r.kind === 'event' && terminal.has(e.r.type) && e.r.runId !== undefined) this.lossy.delete(e.r.runId);
     }
     this.entries = this.entries.slice(n);
   }

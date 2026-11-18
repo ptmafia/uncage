@@ -110,6 +110,32 @@ describe('SiteState', () => {
     expect(r.seen('a')).toBe(true);
   });
 
+  it('a throwing mutator rejects its own write and later writes still land', async () => {
+    const dir = await tmp();
+    const s = await SiteState.open(dir);
+    const boom = new Error('mutator bug');
+    // Queued together: the throwing write shares a batch with good ones before and after it.
+    const before = s.commit({ seq: 1, id: 'a' });
+    // @ts-expect-error -- reach the private write to inject a mutator that throws
+    const bad = (s.write as (m: (d: unknown) => void) => Promise<void>).call(s, (d: { cursor: number }) => {
+      d.cursor = 99; // a partial change must be discarded with the write
+      throw boom;
+    });
+    const after = s.commit({ seq: 2, id: 'b', addRun: { runId: 'r', sessionId: 's' } });
+    await expect(bad).rejects.toBe(boom);
+    await before;
+    await after;
+    expect(s.commandCursor).toBe(2);
+    expect(s.seen('a')).toBe(true);
+    // a throw alone in its batch does not wedge the chain either
+    // @ts-expect-error -- see above
+    await expect((s.write as (m: () => void) => Promise<void>).call(s, () => { throw boom; })).rejects.toBe(boom);
+    await s.commit({ seq: 3, id: 'c' });
+    const r = await SiteState.open(dir);
+    expect(r.commandCursor).toBe(3);
+    expect(r.activeRuns()).toEqual([{ runId: 'r', sessionId: 's' }]);
+  });
+
   it('setSession ignores undefined patch values', async () => {
     const s = await SiteState.open(await tmp());
     await s.setSession('s', { runtime: 'x', nativeRef: 'n' });

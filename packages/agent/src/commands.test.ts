@@ -214,6 +214,32 @@ describe('processCommand', () => {
     expect((await t.auditEntries()).find((e) => e.action === 'command.cancelRun')).toMatchObject({ decision: 'deny', grantRef: 'g9' });
   });
 
+  it('cancelRun is applied even while the guard hangs', async () => {
+    const inputs: HostRunInput[] = [];
+    const blocking: HostedRuntime & { inputs: HostRunInput[] } = {
+      id: 'fake',
+      inputs,
+      probe: async () => ({ available: true }),
+      async *run(input, ctx) {
+        inputs.push(input);
+        await new Promise<void>((r) => ctx.signal.addEventListener('abort', () => r(), { once: true }));
+      },
+    };
+    const guard: GrantGuard = {
+      check: (_site, a) =>
+        a.kind === 'command' && a.op === 'cancelRun' ? new Promise<never>(() => {}) : { allow: true, grantRef: null },
+    };
+    const t = await setup({ guard, fake: blocking });
+    await t.run('startRun', startArgs);
+    await expect.poll(() => inputs.length).toBe(1);
+    const t0 = Date.now();
+    void t.run('cancelRun', { runId: 'r1' }); // never settles: its audit waits on the guard
+    await expect
+      .poll(() => t.reports.map((r) => (r.kind === 'event' ? r.type : r.kind)), { timeout: 1_000, interval: 10 })
+      .toEqual(['run.started', 'run.cancelled']);
+    expect(Date.now() - t0).toBeLessThan(1_000);
+  });
+
   it('a denied updateSettings answers ok: false with the guard error', async () => {
     const guard: GrantGuard = {
       check: (_site, a) =>

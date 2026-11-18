@@ -1,10 +1,10 @@
 import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { MAX_REPORTS, MAX_REPORTS_BODY_BYTES, type Report } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
 import type { AgentLogger } from './logger.js';
-import { MAX_REPORT_BYTES, Outbox, type OutgoingReport } from './outbox.js';
+import { COMPACT_MIN_BYTES, MAX_REPORT_BYTES, Outbox, type OutgoingReport } from './outbox.js';
 
 const tmpFile = async () => join(await mkdtemp(join(tmpdir(), 'uncage-outbox-')), 'site', 'outbox.jsonl');
 const AT = '2026-11-18T00:00:00.000Z';
@@ -52,7 +52,8 @@ describe('Outbox', () => {
   it('ack and reopen keep only unacked reports; compaction rewrites the file', async () => {
     const file = await tmpFile();
     const o = await Outbox.open(file);
-    for (let i = 1; i <= 10; i++) await o.enqueue(result(`c${i}`));
+    // 1.5 MiB in all: above COMPACT_MIN_BYTES, where acked lines are compacted away
+    for (let i = 1; i <= 10; i++) await o.enqueue(result(`c${i}`, 'x'.repeat(150 * 1024)));
     expect(seqs(await o.next())).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     await o.ack(2);
     expect(o.cursor).toBe(2);
@@ -136,18 +137,77 @@ describe('Outbox', () => {
     expect(await (await Outbox.open(file)).next()).toEqual(all);
   });
 
-  it('the file is rewritten to its header once an ack empties the outbox', async () => {
+  it('an ack that empties a small outbox appends a marker; a large one is rewritten', async () => {
+    const file = await tmpFile();
+    const o = await Outbox.open(file);
+    await o.enqueue(result('c1', 'secret'));
+    await o.ack((await o.next()).at(-1)?.seq ?? 0);
+    // small file: one appended marker, no rewrite
+    expect((await lines(file)).map((l) => JSON.parse(l) as unknown)).toEqual([
+      { base: 0, lossy: {} },
+      expect.objectContaining({ r: expect.objectContaining({ seq: 1 }) }),
+      { ack: 1 },
+    ]);
+    const re = await Outbox.open(file);
+    expect(re.cursor).toBe(1);
+    expect(await re.next()).toEqual([]);
+
+    // past COMPACT_MIN_BYTES the emptying ack rewrites the file to its header alone
+    const big = await Outbox.open(await tmpFile());
+    const chunk = 'x'.repeat(200 * 1024);
+    for (let i = 0; i < Math.ceil(COMPACT_MIN_BYTES / chunk.length) + 1; i++) await big.enqueue(result(`b${i}`, `secret ${chunk}`));
+    let last = 0;
+    for (let sent = await big.next(); sent.length > 0; sent = await big.next()) {
+      last = sent.at(-1)?.seq ?? 0;
+      await big.ack(last);
+    }
+    await big.flush();
+    const bigFile = (big as unknown as { file: string }).file;
+    expect(await lines(bigFile)).toEqual([JSON.stringify({ base: last, lossy: {} })]);
+    expect(await readFile(bigFile, 'utf8')).not.toContain('secret');
+  });
+
+  it('after reopen, overflow before adopt keeps every report from the previous process', async () => {
+    const file = await tmpFile();
+    const o = await Outbox.open(file, { maxBytes: 4096 });
+    for (let i = 0; i < 10; i++) await o.enqueue(delta('r1', `old ${i} ${'x'.repeat(200)}`));
+    // The process posts them and dies before the reply: the hub may hold (or still apply) seqs 1..10.
+    const posted = await o.next();
+    expect(seqs(posted)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const r = await Outbox.open(file, { maxBytes: 4096 });
+    // Overflow in the new process before its first hello/adopt.
+    for (let i = 0; i < 40; i++) await r.enqueue(delta('r1', `new ${i} ${'x'.repeat(200)}`));
+    expect(r.stats().dropped).toBeGreaterThan(0);
+    const now = await r.next();
+    expect(now.slice(0, 10)).toEqual(posted);
+    expect(seqs(now)).toEqual(now.map((_, i) => i + 1));
+  });
+
+  it('a run is no longer lossy once its terminal event is acked', async () => {
     const file = await tmpFile();
     const o = await Outbox.open(file, { maxBytes: 2048 });
-    // Many lossy runs make a big header, so the acked lines are less than half of the file.
-    for (let i = 0; i < 300; i++) await o.enqueue(delta(`run-${i}`, `secret ${'x'.repeat(40)}`));
-    const sent = await o.next();
-    await o.ack(sent.at(-1)?.seq ?? 0);
-    await o.flush();
-    const ls = await lines(file);
-    expect(ls).toHaveLength(1);
-    expect(JSON.parse(ls[0] as string)).toMatchObject({ base: sent.at(-1)?.seq });
-    expect(await readFile(file, 'utf8')).not.toContain('secret');
+    const done = await o.enqueue(ev('r1', 'run.completed'));
+    expect(seqs(await o.next())).toEqual([done]); // in flight: never converted
+    for (let i = 0; i < 30; i++) await o.enqueue(delta('r1'));
+    expect(o.stats().dropped).toBeGreaterThan(0);
+    await o.ack(done);
+    await o.enqueue(ev('r1', 'run.cancelled'));
+    expect((await o.next()).at(-1)).toMatchObject({ type: 'run.cancelled' });
+    const re = await Outbox.open(file, { maxBytes: 2048 });
+    await re.enqueue(ev('r1', 'run.failed'));
+    expect((await re.next()).at(-1)).toMatchObject({ type: 'run.failed' });
+  });
+
+  it('an ack marker past the last entry replays as empty', async () => {
+    const file = await tmpFile();
+    await mkdir(dirname(file), { recursive: true });
+    const r1 = JSON.stringify({ ...result('c1'), seq: 1 });
+    await writeFile(file, `${JSON.stringify({ base: 0, lossy: {} })}\n{"t":1,"r":${r1}}\n${JSON.stringify({ ack: 5 })}\n`);
+    const o = await Outbox.open(file);
+    expect(o.cursor).toBe(5);
+    expect(o.stats().count).toBe(0);
+    expect(await o.next()).toEqual([]);
+    expect(await o.enqueue(result('c2'))).toBe(6);
   });
 
   it('a batch the hub applies late after a timeout never collides with renumbered reports', async () => {
@@ -440,7 +500,9 @@ describe('Outbox', () => {
       expect(results.some((r) => r.status === 'rejected')).toBe(true);
       expect(o.stats().dropped).toBeGreaterThan(0);
       expect(await o.next()).toEqual([]);
-      expect(log.warns.some((w) => w.includes('cannot persist'))).toBe(true);
+      expect(await o.next()).toEqual([]);
+      // warned once per outage, not on every attempt
+      expect(log.warns.filter((w) => w.includes('cannot persist'))).toHaveLength(1);
       await expect(o.adopt(0)).rejects.toThrow();
       // whatever is on disk was never handed out, so the hub cannot hold any of its seqs
     } finally {
