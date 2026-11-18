@@ -66,7 +66,8 @@ frame over that is answered 429 `rate_limited`). `opts.logger` receives unexpect
 HTTP agents keep working without it.
 
 `hub.close()` waits (up to 5 s in all) for agent operations already in flight (a reports ingest, a
-hello) and then for the site tool calls they started.
+hello) and then for the site tool calls they started; a hello or reports arriving after that is
+answered 503 (the agent retries).
 
 ## Delivery model
 
