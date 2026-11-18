@@ -61,35 +61,81 @@ async function writeResponse(res: ServerResponse, response: Response): Promise<v
   }
 }
 
+/** True when `pathname` is `basePath` or below it (the only paths `hub.handle` can answer). */
+const inBase = (pathname: string, basePath: string) =>
+  basePath === '' || pathname === basePath || pathname.startsWith(`${basePath}/`);
+
+/**
+ * The request body as a Web stream that touches `req` only when first read: until then `req` is
+ * left untouched, so a `next()` middleware still gets the whole body.
+ */
+function lazyBody(req: IncomingMessage): ReadableStream<Uint8Array> {
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        reader ??= (Readable.toWeb(req) as ReadableStream<Uint8Array>).getReader();
+        const { done, value } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      async cancel(reason) {
+        await reader?.cancel(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
 /**
  * Adapts the hub's Fetch handler to Node: builds a `Request` (streamed body; its `signal` aborts when
  * the client disconnects) and streams the `Response` back chunk by chunk, so SSE flushes per event.
- * A non-hub path goes to `next()` when given (Express/Connect middleware), else answers 404.
+ * A non-hub path goes to `next()` when given (Express/Connect middleware), else answers 404; its
+ * request body is left unread for the next handler.
  */
-export function toNodeHandler(hub: Pick<Hub, 'handle'>): NodeHandler {
+export function toNodeHandler(hub: Pick<Hub, 'handle' | 'basePath'>): NodeHandler {
   return (req, res, next) => {
     void handle(hub, req, res, next);
   };
 }
 
-async function handle(hub: Pick<Hub, 'handle'>, req: IncomingMessage, res: ServerResponse, next?: () => void) {
+const notOurs = (res: ServerResponse, next?: () => void) => {
+  if (next) next();
+  else json(res, 404, { code: 'not_found', message: 'Not found' });
+};
+
+async function handle(
+  hub: Pick<Hub, 'handle' | 'basePath'>,
+  req: IncomingMessage,
+  res: ServerResponse,
+  next?: () => void,
+) {
+  // Express strips a mount prefix from req.url; the hub routes on the full path.
+  const url = (req as IncomingMessage & { originalUrl?: string }).originalUrl ?? req.url ?? '/';
+  let pathname: string;
+  try {
+    pathname = new URL(url, 'http://x').pathname;
+  } catch {
+    pathname = '';
+  }
+  if (!inBase(pathname, hub.basePath)) {
+    notOurs(res, next);
+    return;
+  }
   const ac = new AbortController();
   res.on('close', () => {
     if (!res.writableFinished) ac.abort();
   });
   try {
     const method = req.method ?? 'GET';
-    // Express strips a mount prefix from req.url; the hub routes on the full path.
-    const url = (req as IncomingMessage & { originalUrl?: string }).originalUrl ?? req.url;
     const init: RequestInit & { duplex?: 'half' } = { method, headers: nodeRequestHeaders(req), signal: ac.signal };
     if (method !== 'GET' && method !== 'HEAD') {
-      init.body = Readable.toWeb(req) as ReadableStream<Uint8Array>;
+      init.body = lazyBody(req);
       init.duplex = 'half';
     }
     const response = await hub.handle(new Request(nodeRequestUrl(req, url), init));
     if (response === null) {
-      if (next) next();
-      else json(res, 404, { code: 'not_found', message: 'Not found' });
+      notOurs(res, next);
       return;
     }
     await writeResponse(res, response);

@@ -15,7 +15,7 @@ afterEach(async () => {
 });
 
 async function serve(handle: Handle, next?: () => void): Promise<string> {
-  const handler = toNodeHandler({ handle } as unknown as Hub);
+  const handler = toNodeHandler({ handle, basePath: '/uncage' });
   server = createServer((req, res) => handler(req, res, next ? () => { next(); res.writeHead(299).end('next'); } : undefined));
   await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -97,6 +97,43 @@ describe('toNodeHandler', () => {
     expect(res.statusCode).toBe(299);
     expect(await readAll(res)).toBe('next');
     expect(nexted).toBe(1);
+  });
+
+  it('leaves the body of a non-hub POST to next() middleware', async () => {
+    let handled = 0;
+    const handler = toNodeHandler({ handle: async () => (handled++, null), basePath: '/uncage' });
+    server = createServer((req, res) =>
+      handler(req, res, () => {
+        let body = '';
+        req.setEncoding('utf8');
+        req.on('data', (c: string) => (body += c));
+        req.on('end', () => res.writeHead(200).end(`got:${body}`));
+      }),
+    );
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const big = 'x'.repeat(256 * 1024);
+    for (const path of ['/api/thing', '/uncage-other/x']) {
+      const res = await get(`${url}${path}`, { method: 'POST', body: big, headers: { 'content-type': 'text/plain' } });
+      expect(await readAll(res)).toBe(`got:${big}`);
+    }
+    expect(handled).toBe(0);
+  });
+
+  it('does not consume the body when the hub returns null for an in-base path', async () => {
+    const handler = toNodeHandler({ handle: async () => null, basePath: '/uncage' });
+    server = createServer((req, res) =>
+      handler(req, res, () => {
+        let body = '';
+        req.setEncoding('utf8');
+        req.on('data', (c: string) => (body += c));
+        req.on('end', () => res.writeHead(200).end(`got:${body}`));
+      }),
+    );
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const res = await get(`${url}/uncage/nope`, { method: 'POST', body: 'hello', headers: { 'content-type': 'text/plain' } });
+    expect(await readAll(res)).toBe('got:hello');
   });
 
   it('answers 404 for non-hub paths without next', async () => {
