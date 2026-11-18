@@ -42,7 +42,7 @@ The confirmation labels the weaker kinds:
 | denied, even inside an allowed dir | `~/.uncage`, `~/Uncage` (other sites), `~/.ssh`, `~/Documents`, `~/Desktop`, `~/Downloads`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.gnupg`; on macOS also `~/Library/Keychains` and Homebrew's `var` trees |
 | everything else | denied (`seatbelt`, `bwrap`; `landlock`: planned rules, not run); **not** denied under `weak` |
 
-A `PATH` entry that is the home or contains a denied dir is dropped. Every path is resolved to its real path first. On macOS the profile also allows only two named system services (directory lookups), so the login keychain (`security`), launching apps (`open`) and Apple events (`osascript`) fail inside a run. Seatbelt allows file *metadata* (whether a path exists, its size and times) everywhere; contents and directory listings outside the allowed dirs are denied.
+A `PATH` entry that is the home or contains a denied dir is dropped. Every path is resolved to its real path first. The read-write dirs themselves are pinned: before every run the agent checks that the site's folder, the scratch dir, the state dir and their parents below the home are real directories of this user (no symbolic link) at their expected place, and refuses the run otherwise (audited `sandbox.path_tampered`; move the link aside to run the site again). Under Seatbelt a run also cannot remove, rename or recreate those dirs (their contents stay writable), so a run cannot swap its own folder for a link that would widen the next run's rules. On macOS the profile also allows only two named system services (directory lookups), so the login keychain (`security`), launching apps (`open`) and Apple events (`osascript`) fail inside a run. Seatbelt allows file *metadata* (whether a path exists, its size and times) everywhere; contents and directory listings outside the allowed dirs are denied.
 
 The run's environment is an allowlist (OS basics, locale, proxy and CA variables, the runtime's required and login variables). In a real sandbox `GIT_CONFIG_GLOBAL=/dev/null` (the user's git config is not the site's). `uncage doctor --sandbox` (CLI, phase 6; library: `describeSandbox`) prints the rules a site's run would get, including the Seatbelt profile.
 
@@ -73,6 +73,7 @@ From [compatibility.md, "1.0 trust (phase 4)"](https://github.com/ptmafia/uncage
 | connect directly to an outside host or another local port | pass | pass | not run | connects |
 | reach an outside host on the proxy's port | pass | pass | not run (expected to succeed: Landlock limits TCP by port) | not run (not isolated) |
 | proxied request to an unlisted host | `403` | `403` | not run | `403` |
+| swap its own folder or state dir for a link to `~` (the next run is refused either way) | pass | pass | not run | swapped; next run refused |
 | the run's environment holds an agent secret not meant for it | pass | pass | not run | pass |
 | read the login keychain, launch an app, send Apple events | pass | (macOS only) | (macOS only) | not run |
 
