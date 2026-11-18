@@ -16,7 +16,7 @@ import pkg from '../package.json' with { type: 'json' };
 import { CLAUDE_EFFORTS, CLAUDE_FALLBACK_MODELS, claudeCapabilities, toModelOptions } from './capabilities.js';
 import { buildPrompt } from './input.js';
 import { claudeKind, createMapper, isResumeFailure, runFailed, toolTitle } from './map.js';
-import { writeSkillsPlugin } from './plugin.js';
+import { SKILLS_PLUGIN_NAME, writeSkillsPlugin } from './plugin.js';
 import { probeClaude, type ExecFile } from './probe.js';
 import { siteMcpServer } from './site-tools.js';
 import { claudeTier, SHELL_TOOLS } from './tiers.js';
@@ -77,9 +77,59 @@ export type ClaudeRuntimeOptions = {
   execFile?: ExecFile;
   /** The OS the tier's shell tool is chosen for; default `process.platform` (tests). */
   platform?: NodeJS.Platform;
+  /** How long Claude Code may linger after a result before it is killed; default `LINGER_KILL_MS` (tests). */
+  lingerKillMs?: number;
 };
 
 const ABORTED = Symbol('aborted');
+
+/**
+ * What the model-list read inherits from the agent's env (it runs outside any run, as the user):
+ * the OS basics, proxy and CA settings, the user's Claude config dir and Claude's own credential
+ * and provider vars. Nothing else.
+ */
+const MODEL_PROBE_ENV = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'LANG',
+  'LC_ALL',
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'NO_PROXY',
+  'https_proxy',
+  'http_proxy',
+  'no_proxy',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SystemRoot',
+  'SystemDrive',
+  'windir',
+  'ComSpec',
+  'PATHEXT',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'XDG_CONFIG_HOME',
+  'CLAUDE_CONFIG_DIR',
+  ...CLAUDE_META.credentialEnv,
+  ...CLAUDE_META.requiredEnv,
+];
+
+/** The entries of `env` named in `MODEL_PROBE_ENV` (case-insensitively on Windows). */
+export function modelProbeEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  const fold = (k: string): string => (platform === 'win32' ? k.toUpperCase() : k);
+  const wanted = new Set(MODEL_PROBE_ENV.map(fold));
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) if (v !== undefined && wanted.has(fold(k))) out[k] = v;
+  return out;
+}
 
 /** Resolves with the promise's value, or ABORTED as soon as the signal fires. */
 function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T | typeof ABORTED> {
@@ -177,6 +227,7 @@ async function claudeExecutable(exe: string): Promise<string | null> {
 export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
   const queryFn = o.query ?? sdkQuery;
   const platform = o.platform ?? process.platform;
+  const lingerKillMs = o.lingerKillMs ?? LINGER_KILL_MS;
   const clientApp = `uncage/${pkg.version}`;
   const executable = async (): Promise<string | null> => o.executable ?? (await findCommand('claude'));
 
@@ -195,9 +246,7 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
       modelsStaleAt = Date.now() + MODELS_RETRY_MS;
       return;
     }
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
-    env.CLAUDE_AGENT_SDK_CLIENT_APP = clientApp;
+    const env = { ...modelProbeEnv(process.env), CLAUDE_AGENT_SDK_CLIENT_APP: clientApp };
     const cwd = tmpdir();
     const launch = claudeLauncher({ cwd, env, wrap: null });
     const abortController = new AbortController();
@@ -307,8 +356,12 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
       // Nothing from the workspace or the user's settings: no hooks, CLAUDE.md, MCP or permission rules.
       settingSources: [],
       plugins: plugin ? [{ type: 'local', path: plugin }] : [],
-      ...(plugin && { skills: 'all' as const }),
-      settings: { disableSkillShellExecution: true },
+      // Only the site's own skills (plugin-qualified), never Claude Code's bundled or discovered ones.
+      ...(plugin && { skills: input.skills.map((s) => `${SKILLS_PLUGIN_NAME}:${s.name}`) }),
+      // `permissions.ask`: Claude Code would otherwise run read-only shell commands, acceptEdits
+      // file commands (mkdir, rm, mv, …) and fetches of preapproved hosts without asking; a
+      // tool-wide ask rule sends every call of those tools through canUseTool (I4).
+      settings: { disableSkillShellExecution: true, permissions: { ask: tier.ask } },
       tools: tier.tools,
       permissionMode: tier.permissionMode,
       canUseTool,
@@ -328,12 +381,18 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
 
     /** Kills the tree after `ms` unless Claude Code exits first. */
     const killAfter = (ms: number): void => {
+      const child = launch.child();
+      if (child && (child.exitCode !== null || child.signalCode !== null)) {
+        abortController.abort();
+        return;
+      }
       const timer = setTimeout(() => {
         abortController.abort();
         void launch.kill();
       }, ms);
-      const child = launch.child();
-      if (child) child.once('exit', () => clearTimeout(timer));
+      // A live child keeps the event loop up through its pipes; the timer alone never does.
+      timer.unref();
+      child?.once('exit', () => clearTimeout(timer));
     };
     let stopped = false;
     /** On abort: interrupt, then kill after `KILL_GRACE_MS`. */
@@ -358,7 +417,7 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
           if (event.type === 'run.ended') {
             ended = true;
             // Let Claude Code finish writing the session and exit by itself, but never leak the process.
-            killAfter(LINGER_KILL_MS);
+            killAfter(lingerKillMs);
             void drain(q);
             return yield event;
           }

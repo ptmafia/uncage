@@ -3,14 +3,17 @@ import { claudeTier, CLAUDE_PERMISSIONS } from './tiers.js';
 
 const READ = ['Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'TodoWrite', 'Skill'];
 const EDIT = ['Write', 'Edit', 'NotebookEdit'];
+const NET = ['WebFetch', 'WebSearch'];
 
 describe('claudeTier', () => {
   it('tier table: read/write/grant × shell → permissionMode and tools', () => {
     for (const shell of ['workspace', 'none'] as const) {
-      expect(claudeTier('read', shell, 'darwin')).toEqual({ permissionMode: 'default', tools: READ });
+      expect(claudeTier('read', shell, 'darwin')).toEqual({ permissionMode: 'default', tools: READ, ask: NET });
       for (const tier of ['write', 'grant'] as const) {
-        expect(claudeTier(tier, shell, 'darwin')).toEqual({ permissionMode: 'acceptEdits', tools: [...READ, ...EDIT, ...(shell === 'workspace' ? ['Bash'] : [])] });
-        expect(claudeTier(tier, shell, 'win32')).toEqual({ permissionMode: 'acceptEdits', tools: [...READ, ...EDIT, ...(shell === 'workspace' ? ['PowerShell'] : [])] });
+        for (const [platform, sh] of [['darwin', 'Bash'], ['win32', 'PowerShell']] as const) {
+          const shellTools = shell === 'workspace' ? [sh] : [];
+          expect(claudeTier(tier, shell, platform)).toEqual({ permissionMode: 'acceptEdits', tools: [...READ, ...EDIT, ...shellTools], ask: [...shellTools, ...NET] });
+        }
       }
     }
   });

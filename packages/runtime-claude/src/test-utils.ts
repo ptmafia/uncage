@@ -274,7 +274,8 @@ export interface ScriptedCall {
  * `options.spawnClaudeCodeProcess` exactly as the SDK would (command, args, `options.env` plus the
  * SDK's own vars, cwd, a forwarded abort signal), tells it what the run asked for, and plays the
  * contract scenario picked by the prompt's first word: `simple`, `approval`, `shell`, `site-tool`,
- * `slow`, `crash`, `unknown-native`, `remember <word>` / `recall`, `not-logged-in`; anything else
+ * `slow`, `crash`, `unknown-native`, `remember <word>` / `recall`, `not-logged-in`, `linger` (a
+ * result, then the process never exits by itself); anything else
  * echoes the prompt. Like Claude Code, a tool outside `options.tools` is unknown (no permission
  * asked), and every other tool call asks `canUseTool` first. `resume` of an unknown session plays
  * the recorded resume-missing output and throws. `extraSdkEnv` is added to the launch env (tests
@@ -347,10 +348,10 @@ export function scriptedQuery(o: { extraSdkEnv?: Record<string, string> } = {}):
           skills: pluginSkills(options),
         },
       });
-      const finish = async function* (session: string, result: string): AsyncGenerator<SDKMessage, void> {
+      const finish = async function* (session: string, result: string, exit = true): AsyncGenerator<SDKMessage, void> {
         await backend?.op({ op: 'flush' });
         yield resultMessage(session, result);
-        backend?.send({ op: 'end' });
+        if (exit) backend?.send({ op: 'end' });
       };
       if (resume !== undefined && !sessions.has(resume)) {
         await backend?.op({ op: 'flush' });
@@ -387,6 +388,7 @@ export function scriptedQuery(o: { extraSdkEnv?: Record<string, string> } = {}):
       let reply: string[];
       switch (word) {
         case 'simple':
+        case 'linger':
           reply = ['Hello', ' from scripted Claude'];
           break;
         case 'approval':
@@ -446,7 +448,8 @@ export function scriptedQuery(o: { extraSdkEnv?: Record<string, string> } = {}):
       }
       if (aborted()) return;
       yield* streamedText(session, reply);
-      yield* finish(session, reply.join(''));
+      // `linger`: Claude Code delivers its result but never exits by itself.
+      yield* finish(session, reply.join(''), word !== 'linger');
     }
 
     const gen = replay();

@@ -6,7 +6,7 @@ import { collect, contractContext, contractExec, contractInput } from '@uncage/t
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLAUDE_FALLBACK_MODELS } from './capabilities.js';
 import { LOGIN_HINT, NOT_FOUND_HINT } from './probe.js';
-import { createClaudeRuntime, KILL_GRACE_MS, NOT_ALLOWED_MESSAGE, SHELL_DISABLED_MESSAGE } from './runtime.js';
+import { createClaudeRuntime, KILL_GRACE_MS, modelProbeEnv, NOT_ALLOWED_MESSAGE, SHELL_DISABLED_MESSAGE } from './runtime.js';
 import { scriptedExecFile, scriptedQuery } from './test-utils.js';
 
 const isAlive = (pid: number): boolean => {
@@ -52,7 +52,7 @@ describe('createClaudeRuntime', () => {
     expect(options.plugins).toEqual([{ type: 'local', path: join(exec.scratchDir, 'claude-plugin') }]);
     expect(options.plugins![0]!.path.startsWith(exec.scratchDir)).toBe(true);
     expect(options.cwd).toBe(exec.workspace);
-    expect(options.settings).toEqual({ disableSkillShellExecution: true });
+    expect(options.settings).toEqual({ disableSkillShellExecution: true, permissions: { ask: ['Bash', 'WebFetch', 'WebSearch'] } });
     expect(options.mcpServersDelivery).toBe('argv');
     expect(options.sandbox).toEqual({ enabled: false, autoAllowBashIfSandboxed: false });
     expect(options.includePartialMessages).toBe(true);
@@ -141,7 +141,7 @@ describe('createClaudeRuntime', () => {
     expect(md).toContain('```text');
     expect(md).not.toMatch(/(^|[^\\])!`/);
     expect(readFileSync(join(plugin, 'skills', 'deploy', 'notes', 'a.md'), 'utf8')).toBe('see \\!`id`');
-    expect(lastRun(calls).options.skills).toBe('all');
+    expect(lastRun(calls).options.skills).toEqual(['uncage-site:deploy']);
     expect(readdirSync(exec.workspace)).toEqual([]);
   });
 
@@ -187,15 +187,63 @@ describe('createClaudeRuntime', () => {
     15_000,
   );
 
+  it('shell and network always ask: tool-wide permissions.ask rules on every tier (Claude Code auto-allows read-only, acceptEdits file commands and preapproved hosts otherwise)', async () => {
+    const { runtime, calls } = setup();
+    const cases = [
+      ['read', 'workspace', ['WebFetch', 'WebSearch']],
+      ['write', 'workspace', ['Bash', 'WebFetch', 'WebSearch']],
+      ['grant', 'workspace', ['Bash', 'WebFetch', 'WebSearch']],
+      ['write', 'none', ['WebFetch', 'WebSearch']],
+    ] as const;
+    for (const [permission, shell, ask] of cases) {
+      await collect(runtime.run(contractInput({ prompt: 'simple', dir, permission, exec: contractExec(dir, { shell }) }), contractContext()));
+      expect(lastRun(calls).options.settings, `${permission}/${shell}`).toEqual({ disableSkillShellExecution: true, permissions: { ask } });
+    }
+  });
+
+  it(
+    'Claude Code lingering after its result is killed after the linger timeout',
+    async () => {
+      const sq = scriptedQuery();
+      const runtime = createClaudeRuntime({ executable: '/scripted/claude', query: sq.query, lingerKillMs: 500 });
+      const events = await collect(runtime.run(contractInput({ prompt: 'linger', dir }), contractContext()));
+      const endedAt = Date.now();
+      expect(ended(events)).toMatchObject({ outcome: 'completed' });
+      const pid = lastRun(sq.calls).process!.pid!;
+      expect(isAlive(pid)).toBe(true);
+      // Killed by the adapter itself, well before the SDK's own forwarded abort (2 s after it) would.
+      await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 1_500, interval: 50 });
+      expect(Date.now() - endedAt).toBeGreaterThanOrEqual(400);
+    },
+    10_000,
+  );
+
+  it('a Claude Code that exits by itself after its result is left alone (exit 0, never signalled)', async () => {
+    const { runtime, calls } = setup();
+    await collect(runtime.run(contractInput({ prompt: 'simple', dir }), contractContext()));
+    const child = lastRun(calls).process!;
+    await vi.waitFor(() => expect(child.exitCode).toBe(0), { timeout: 3_000, interval: 25 });
+    expect(child.signalCode).toBeNull();
+  });
+
+  it('the model list read gets a minimal env', () => {
+    const env = modelProbeEnv({ PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'k', CLAUDE_CONFIG_DIR: '/c', AWS_SECRET_ACCESS_KEY: 's', GITHUB_TOKEN: 't' }, 'darwin');
+    expect(env).toEqual({ PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'k', CLAUDE_CONFIG_DIR: '/c' });
+    expect(modelProbeEnv({ Path: 'C:\\bin', SYSTEMROOT: 'C:\\Windows', Secret: 'x' }, 'win32')).toEqual({ Path: 'C:\\bin', SYSTEMROOT: 'C:\\Windows' });
+  });
+
   it('not logged in: run fails auth_required', async () => {
     const { runtime } = setup();
     const events = await collect(runtime.run(contractInput({ prompt: 'not-logged-in', dir }), contractContext()));
     expect(ended(events)).toMatchObject({ outcome: 'failed', error: { code: 'auth_required' } });
   });
 
-  it('capabilities read the models from supportedModels(), authoritative', async () => {
-    const { runtime } = setup();
-    const caps = await runtime.capabilities();
+  it('capabilities read the models from supportedModels(), authoritative, with a minimal env', async () => {
+    const { runtime, calls } = setup();
+    process.env.UNCAGE_TEST_UNRELATED_SECRET = 'x';
+    const caps = await runtime.capabilities().finally(() => delete process.env.UNCAGE_TEST_UNRELATED_SECRET);
+    expect(calls[0]!.options.env).not.toHaveProperty('UNCAGE_TEST_UNRELATED_SECRET');
+    expect(calls[0]!.options.env).toMatchObject({ PATH: process.env.PATH, CLAUDE_AGENT_SDK_CLIENT_APP: expect.stringMatching(/^uncage\//) });
     expect(caps.models).toEqual([
       { id: 'default', label: 'Default' },
       { id: 'opus', label: 'Opus' },
