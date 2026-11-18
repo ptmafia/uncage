@@ -1,0 +1,150 @@
+import type { RuntimeMeta } from '@uncage/protocol';
+import { describe, expect, it } from 'vitest';
+import { planSandbox, type PlanArgs, type PlanFs } from './plan.js';
+
+const HOME = '/home/u';
+const meta = (over: Partial<RuntimeMeta> = {}): RuntimeMeta => ({
+  id: 'claude',
+  displayName: 'Claude Code',
+  stateEnv: 'CLAUDE_CONFIG_DIR',
+  credentialEnv: ['CLAUDE_CODE_OAUTH_TOKEN'],
+  requiredEnv: [],
+  modelHosts: ['api.anthropic.com'],
+  installPaths: ['~/.local/share/claude'],
+  credentialPaths: [],
+  sharedStatePaths: ['~/.claude', '~/.claude.json'],
+  ...over,
+});
+
+/** Every path exists and is its own real path, except the ones listed as missing or linked. */
+const fakeFs = (o: { missing?: string[]; links?: Record<string, string> } = {}): PlanFs => ({
+  realpath: (p) => (o.missing?.includes(p) ? null : (o.links?.[p] ?? p)),
+  exists: (p) => !o.missing?.includes(p),
+});
+
+const args = (over: Partial<PlanArgs> = {}): PlanArgs => ({
+  home: HOME,
+  siteKey: 'a.test',
+  workspace: `${HOME}/Uncage/a.test`,
+  scratchDir: `${HOME}/.uncage/sites/a.test/runs/r1`,
+  stateDir: `${HOME}/.uncage/runtime-state/a.test/claude`,
+  meta: meta(),
+  isolation: 'isolated',
+  permission: 'write',
+  executableDirs: ['/opt/node'],
+  pathDirs: [],
+  platform: 'darwin',
+  proxyPort: 40000,
+  fs: fakeFs({ missing: ['/Applications/Xcode.app', '/Library/Developer/CommandLineTools'] }),
+  ...over,
+});
+
+const inside = (parent: string, p: string) => p === parent || p.startsWith(`${parent}/`);
+
+describe('planSandbox', () => {
+  it('plan grants rw only to workspace, scratch and state', () => {
+    const p = planSandbox(args());
+    expect(p.readWrite).toEqual([`${HOME}/Uncage/a.test`, `${HOME}/.uncage/sites/a.test/runs/r1`, `${HOME}/.uncage/runtime-state/a.test/claude`]);
+    expect(p.home).toBe(HOME);
+    expect(p.proxyPort).toBe(40000);
+    // Nothing else of the home is readable, apart from the declared install dir.
+    const homeReads = p.readOnly.filter((d) => inside(HOME, d));
+    expect(homeReads).toEqual([`${HOME}/.local/share/claude`]);
+    expect(p.denyUnder).toEqual(
+      expect.arrayContaining([`${HOME}/.uncage`, `${HOME}/Uncage`, `${HOME}/.ssh`, `${HOME}/Documents`, `${HOME}/.aws`, `${HOME}/Library/Keychains`]),
+    );
+  });
+
+  it('shared isolation adds shared state paths as rw', () => {
+    const p = planSandbox(args({ isolation: 'shared', stateDir: null, fs: fakeFs({ missing: [`${HOME}/.claude.json`] }) }));
+    expect(p.readWrite).toEqual([`${HOME}/Uncage/a.test`, `${HOME}/.uncage/sites/a.test/runs/r1`, `${HOME}/.claude`, `${HOME}/.claude.json`]);
+    // Isolated: never.
+    expect(planSandbox(args()).readWrite).not.toContain(`${HOME}/.claude`);
+  });
+
+  it('PATH dirs under ~/.uncage or another site are dropped', () => {
+    const p = planSandbox(
+      args({
+        pathDirs: [
+          '/usr/bin',
+          `${HOME}/.uncage/bin`,
+          `${HOME}/Uncage/b.test/bin`,
+          `${HOME}/.local/bin`,
+          // X36: the home itself, a parent of it, and anything inside another denied tree.
+          HOME,
+          '/home',
+          `${HOME}/Documents/bin`,
+          `${HOME}/link-to-ssh`,
+          '',
+          'relative/bin',
+        ],
+        fs: fakeFs({ links: { [`${HOME}/link-to-ssh`]: `${HOME}/.ssh` }, missing: ['/Applications/Xcode.app', '/Library/Developer/CommandLineTools'] }),
+      }),
+    );
+    expect(p.readOnly).toContain(`${HOME}/.local/bin`);
+    for (const dropped of [`${HOME}/.uncage/bin`, `${HOME}/Uncage/b.test/bin`, HOME, '/home', `${HOME}/Documents/bin`, `${HOME}/.ssh`, `${HOME}/link-to-ssh`]) {
+      expect(p.readOnly).not.toContain(dropped);
+    }
+    expect(p.readOnly.every((d) => d.startsWith('/'))).toBe(true);
+  });
+
+  it('denyUnder never includes the own workspace', () => {
+    const p = planSandbox(args());
+    for (const d of p.denyUnder) expect(inside(`${HOME}/Uncage/a.test`, d)).toBe(false);
+  });
+
+  it('own scratch and state are writable under ~/.uncage', () => {
+    // X35: they live under a denied tree, so the profile must re-allow them after the deny.
+    const p = planSandbox(args());
+    expect(p.denyUnder).toContain(`${HOME}/.uncage`);
+    expect(p.readWrite).toContain(`${HOME}/.uncage/sites/a.test/runs/r1`);
+    expect(p.readWrite).toContain(`${HOME}/.uncage/runtime-state/a.test/claude`);
+  });
+
+  it('read permission makes the workspace read-only', () => {
+    const p = planSandbox(args({ permission: 'read' }));
+    expect(p.readWrite).not.toContain(`${HOME}/Uncage/a.test`);
+    expect(p.readOnly).toContain(`${HOME}/Uncage/a.test`);
+  });
+
+  it('paths are real paths (a symlinked home and workspace resolve)', () => {
+    const p = planSandbox(
+      args({
+        home: '/var/h',
+        workspace: '/var/h/Uncage/a.test',
+        scratchDir: '/var/h/.uncage/sites/a.test/runs/r1',
+        stateDir: null,
+        fs: fakeFs({
+          links: {
+            '/var/h': '/private/var/h',
+            '/var/h/Uncage/a.test': '/private/var/h/Uncage/a.test',
+            '/var/h/.uncage/sites/a.test/runs/r1': '/private/var/h/.uncage/sites/a.test/runs/r1',
+          },
+        }),
+      }),
+    );
+    expect(p.home).toBe('/private/var/h');
+    expect(p.readWrite).toEqual(['/private/var/h/Uncage/a.test', '/private/var/h/.uncage/sites/a.test/runs/r1']);
+    expect(p.denyUnder).toContain('/private/var/h/.ssh');
+  });
+
+  it('platform system dirs, installs and credentials are read-only; loopback ports are kept', () => {
+    const p = planSandbox(
+      args({
+        meta: meta({ credentialPaths: ['~/.claude/.credentials.json'], installPaths: ['~/.local/share/claude', '~/.nope'] }),
+        fs: fakeFs({ missing: [`${HOME}/.nope`, '/Applications/Xcode.app'] }),
+        loopbackPorts: [41000],
+      }),
+    );
+    expect(p.readOnly).toEqual(
+      expect.arrayContaining(['/usr', '/bin', '/System', '/private/etc', '/opt/node', '/Library/Developer/CommandLineTools', `${HOME}/.claude/.credentials.json`]),
+    );
+    expect(p.readOnly).not.toContain('/Applications/Xcode.app');
+    expect(p.readOnly).not.toContain(`${HOME}/.nope`);
+    expect(p.allowLoopbackPorts).toEqual([41000]);
+    const linux = planSandbox(args({ platform: 'linux', fs: fakeFs({ missing: ['/lib32', '/libx32'] }) }));
+    expect(linux.readOnly).toEqual(expect.arrayContaining(['/usr', '/bin', '/lib', '/lib64', '/etc', '/opt', '/sys', '/proc']));
+    expect(linux.readOnly).not.toContain('/lib32');
+    expect(linux.denyUnder).not.toContain(`${HOME}/Library/Keychains`);
+  });
+});
