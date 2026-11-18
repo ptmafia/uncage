@@ -21,7 +21,8 @@ export const HUB_URL = `${SITE}/uncage`;
 const USER_HEADER = 'x-test-user';
 
 export type PairingHub = {
-  hub: Hub;
+  /** The hub currently serving (replaced by `reconfigure`). */
+  readonly hub: Hub;
   store: HubStore;
   /** The agent's `fetch`: every request goes to `hub.handle()` unauthenticated (no browser session). */
   fetch: typeof fetch;
@@ -41,6 +42,8 @@ export type PairingHub = {
   machines(user?: string): Promise<MachineView[]>;
   /** `POST /api/machines/:id/revoke` from the site, as `user`. */
   revokeMachine(id: string, user?: string): Promise<void>;
+  /** A site redeploy: closes the hub and starts a new one over the same store serving `capabilities`. */
+  reconfigure(capabilities: CapabilityManifest): Promise<void>;
   close(): Promise<void>;
 };
 
@@ -48,7 +51,7 @@ export async function startPairingHub(o: { capabilities?: CapabilityManifest; lo
   const store = await pgliteHubStore({});
   let nowMs = Date.now();
   const notices: MachineConnectedEvent[] = [];
-  const hub = createHub({
+  const make = (capabilities: CapabilityManifest | undefined) => createHub({
     publicUrl: SITE,
     store,
     getUser: async (req) => {
@@ -61,8 +64,9 @@ export async function startPairingHub(o: { capabilities?: CapabilityManifest; lo
     onMachineConnected: (e) => {
       notices.push(e);
     },
-    ...(o.capabilities && { capabilities: o.capabilities }),
+    ...(capabilities && { capabilities }),
   });
+  let hub = make(o.capabilities);
   const calls: string[] = [];
 
   const browser = async (method: 'GET' | 'POST', pathAndQuery: string, user: string, body?: unknown): Promise<unknown> => {
@@ -78,7 +82,9 @@ export async function startPairingHub(o: { capabilities?: CapabilityManifest; lo
   };
 
   return {
-    hub,
+    get hub() {
+      return hub;
+    },
     store,
     calls,
     notices,
@@ -106,6 +112,10 @@ export async function startPairingHub(o: { capabilities?: CapabilityManifest; lo
     machines: async (user = 'u1') => ((await browser('GET', '/machines', user)) as { machines: MachineView[] }).machines,
     async revokeMachine(id, user = 'u1') {
       await browser('POST', `/machines/${encodeURIComponent(id)}/revoke`, user, {});
+    },
+    async reconfigure(capabilities) {
+      await hub.close();
+      hub = make(capabilities);
     },
     async close() {
       await hub.close();

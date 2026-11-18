@@ -1,14 +1,14 @@
-import { PairExchangeResponseSchema, manifestHash, type GrantStatus, type PairExchangeResponse } from '@uncage/protocol';
+import { PairExchangeResponseSchema, manifestHash, type PairExchangeResponse } from '@uncage/protocol';
 import { siteKey as siteKeyOf } from '../paths.js';
 import { tokenAccount, type SecretStore } from '../secrets/index.js';
-import { hubErrorBody, tryJson } from '../transport/types.js';
 import { grantText, type ConfirmLocale, type GrantText, type GrantTextRuntime } from '../trust/confirm-text.js';
 import type { ConfirmOutcome } from '../trust/confirm.js';
 import type { GrantStore } from '../trust/grant-store.js';
 import { registrableDomain, siteIdentity } from '../trust/identity.js';
 import type { SandboxKind } from '../trust/types.js';
 import { webUrl, type DiscoveredSite } from './discovery.js';
-import { PAIR_ERROR_CODES, PairError, type PairErrorCode } from './errors.js';
+import { PairError } from './errors.js';
+import { reportGrant, revokeOnHub } from './hub-api.js';
 import { listSites, registerSite, removeSite } from './sites.js';
 
 export { PairError, type PairErrorCode } from './errors.js';
@@ -41,41 +41,6 @@ export type ConnectOptions = {
  * nothing is kept.
  */
 export type ConnectResult = { status: 'connected' | 'pending' | 'declined'; siteKey: string; origin: string; machineId: string };
-
-type CallOptions = { method: 'GET' | 'POST'; body?: unknown; token?: string; signal?: AbortSignal };
-
-/**
- * Calls a hub route and returns its JSON body (null for 204). A hub error whose code is a pairing
- * code rejects as `PairError`; any other failure as an `Error` naming the status.
- */
-export async function hubCall(fetchFn: typeof fetch, url: string, o: CallOptions): Promise<unknown> {
-  const headers: Record<string, string> = { accept: 'application/json' };
-  if (o.body !== undefined) headers['content-type'] = 'application/json';
-  if (o.token !== undefined) headers.authorization = `Bearer ${o.token}`;
-  const res = await fetchFn(url, {
-    method: o.method,
-    headers,
-    redirect: 'error',
-    ...(o.body !== undefined && { body: JSON.stringify(o.body) }),
-    ...(o.signal && { signal: o.signal }),
-  });
-  const text = await res.text();
-  const json = text ? tryJson(text) : null;
-  if (res.ok) return json;
-  const err = hubErrorBody(json);
-  if (err && PAIR_ERROR_CODES.has(err.code)) throw new PairError(err.code as PairErrorCode, err.message);
-  throw new Error(`${o.method} ${new URL(url).pathname}: HTTP ${res.status}${err ? ` ${err.code}: ${err.message}` : ''}`);
-}
-
-/** Tells the hub what this machine holds for the site (`POST /agent/grant`, display only); failures are ignored. */
-export async function reportGrant(fetchFn: typeof fetch, hubUrl: string, token: string, status: GrantStatus): Promise<void> {
-  await hubCall(fetchFn, `${hubUrl}/agent/grant`, { method: 'POST', token, body: status }).catch(() => {});
-}
-
-/** Revokes this machine on the hub (`POST /agent/revoke`); best-effort, failures are ignored. */
-export async function revokeOnHub(fetchFn: typeof fetch, hubUrl: string, token: string): Promise<void> {
-  await hubCall(fetchFn, `${hubUrl}/agent/revoke`, { method: 'POST', token }).catch(() => {});
-}
 
 /**
  * Refuses (`already_bound`) when this computer already holds a token or a registry entry for the

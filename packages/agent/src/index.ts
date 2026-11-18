@@ -61,7 +61,16 @@ export { discoverSite, type DiscoveredSite } from './pairing/discovery.js';
 export { PairError, type ConnectOptions, type ConnectResult, type PairErrorCode } from './pairing/connect.js';
 export { LOOPBACK_TIMEOUT_MS, connectLoopback } from './pairing/loopback.js';
 export { connectTicket } from './pairing/ticket.js';
-export { listSites, removeSite, sitesFile, type SiteEntry } from './pairing/sites.js';
+export {
+  acceptSite,
+  listSites,
+  loadSiteOptions,
+  removeSite,
+  revokeSite,
+  sitesFile,
+  type AcceptSiteOptions,
+  type SiteEntry,
+} from './pairing/sites.js';
 export { confirmGrant, pickConfirmMode, type ConfirmDeps, type ConfirmMode, type ConfirmOutcome } from './trust/confirm.js';
 export { importRuntime, type RuntimeSource } from './runtime/load.js';
 export { RuntimeRegistry } from './runtime/registry.js';
@@ -80,7 +89,7 @@ export {
   type AuditDetail,
 } from './runtime/host.js';
 export { processCommand, type CommandDeps } from './commands.js';
-export type { SiteLink, SiteLinkOptions, SiteOptions, SiteStatus } from './site-link.js';
+export type { GrantPendingEvent, SiteLink, SiteLinkOptions, SiteOptions, SiteStatus } from './site-link.js';
 export { createAgent, AGENT_VERSION, type Agent, type AgentOptions } from './agent.js';
 export {
   openSecretStore,

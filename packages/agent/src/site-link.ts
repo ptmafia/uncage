@@ -1,6 +1,7 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { PROTOCOL, type AgentHelloRequest } from '@uncage/protocol';
+import { CapabilityManifestSchema, PROTOCOL, manifestHash, type AgentHelloRequest, type GrantStatus } from '@uncage/protocol';
+import { z } from 'zod';
 import { AuditLog } from './audit.js';
 import { processCommand, type CommandDeps } from './commands.js';
 import type { GrantGuard } from './grants.js';
@@ -11,6 +12,8 @@ import { defaultRunEnvironment, type RunEnvironment } from './runtime/environmen
 import { RuntimeHost, type ReportSink } from './runtime/host.js';
 import type { RuntimeRegistry } from './runtime/registry.js';
 import { SiteState } from './state.js';
+import type { GrantStore } from './trust/grant-store.js';
+import { errorFromStatus, resolveToken, tryJson, unavailable } from './transport/types.js';
 import {
   TransportError,
   autoTransport,
@@ -49,7 +52,31 @@ export type SiteLinkOptions = {
   backoff?: { minMs: number; maxMs: number };
   /** How long the flush loop waits after the first new report, to batch. Default 20 ms. */
   flushDelayMs?: number;
+  /**
+   * Where a manifest the hub serves but the user has not accepted is kept (pending). Without it the
+   * link never fetches the hub's manifest (`grantUpdate` only makes the guard re-read).
+   */
+  grants?: GrantStore;
+  /** A new manifest awaits local confirmation (`uncage sites accept`); called after it was stored. */
+  onGrantPending?: (e: GrantPendingEvent) => void;
+  /**
+   * The hub revoked this machine (a `revoke` command, or a 401 `machine_revoked`; never a plain
+   * `unauthorized`, ledger X10): forget the site locally (`removeSite`). Called once, after the link stopped.
+   */
+  onRevoked?: (siteKey: string) => Promise<void>;
 };
+
+/** A manifest the hub serves was stored as pending: what it is and what it would replace. */
+export type GrantPendingEvent = {
+  site: string;
+  origin: string | undefined;
+  version: number;
+  hash: string;
+  /** The accepted grant's manifest hash, null when the site has none. */
+  acceptedHash: string | null;
+};
+
+const ServedManifestSchema = z.looseObject({ manifest: CapabilityManifestSchema, manifestHash: z.string() });
 
 /** What a site link is doing. */
 export type SiteStatus = {
@@ -125,6 +152,14 @@ type Session = { pull: AbortController; flush: AbortController; pulling?: Promis
  * `unauthorized` or a `revoke` command ends the link for good as `revoked`; `incompatible` as
  * `incompatible`. The pull and flush loops share one transport; when one fails the other is
  * aborted and awaited before the next `hello`, so `Outbox.adopt` never runs with a post pending.
+ *
+ * Only a `revoke` command or a 401 `machine_revoked` calls `onRevoked` (the site is forgotten); a
+ * plain `unauthorized` keeps everything and invalidates a cached token (ledger X10/X29).
+ *
+ * Grants (ledger X8): `hello` reports `guard.status()`; when the hub serves another manifest (hello's
+ * `manifest.hash`, or a `grantUpdate` command), the link fetches `GET /agent/manifest`, checks its
+ * hash, stores it as pending in `grants`, calls `onGrantPending`, `guard.refresh` and reports the new
+ * status (`POST /agent/grant`).
  */
 export class SiteLink {
   private readonly o: SiteLinkOptions;
@@ -337,7 +372,16 @@ export class SiteLink {
     const { logger } = this.o;
     while (!this.halted) {
       try {
-        const res = await this.transport.hello({ ...this.o.hello, protocol: PROTOCOL, runtimes: this.host.describeRuntimes() });
+        const grant = await this.grantStatus();
+        const res = await this.transport.hello({
+          ...this.o.hello,
+          protocol: PROTOCOL,
+          runtimes: this.host.describeRuntimes(),
+          ...(grant && { grant }),
+        });
+        if (this.halted) break;
+        // The hub serves a manifest other than the one reported: fetch it (a transport failure reconnects).
+        if (res.manifest && res.manifest.hash !== grant?.hash) await this.syncManifest();
         if (this.halted) break;
         this.transportKind = this.transport.kind;
         // Nothing is in flight here: the previous session's loops have ended.
@@ -372,7 +416,11 @@ export class SiteLink {
         if (this.halted) break;
         this.lastError = shortError(e);
         if (e instanceof Revoked || (e instanceof TransportError && e.kind === 'unauthorized')) {
-          await this.revoked();
+          const byHub = e instanceof Revoked || e.body?.code === 'machine_revoked';
+          // A cached keychain token is read again next time (ledger X29).
+          const token = this.o.site.token;
+          if (typeof token === 'function' && 'invalidate' in token && typeof token.invalidate === 'function') token.invalidate();
+          await this.revoked(byHub);
           return;
         }
         if (e instanceof TransportError && e.kind === 'incompatible') {
@@ -397,14 +445,103 @@ export class SiteLink {
     }
   }
 
-  private async revoked(): Promise<void> {
+  /** Stops the link for good; `byHub`: the hub revoked this machine (else its token was refused). */
+  private async revoked(byHub: boolean): Promise<void> {
     const { logger } = this.o;
-    logger.error('the hub revoked this machine; the site link stops (pair again to reconnect)', { site: this.key });
+    if (byHub) logger.error('the hub revoked this machine; the site link stops (pair again to reconnect)', { site: this.key });
+    else logger.error('the hub refused the machine token; the site link stops (the grant is kept)', { site: this.key });
     this.st = 'revoked';
     this.halted = true;
     await this.host.stopAll('machine_revoked');
-    await this.audit.append({ action: 'site.revoked', grantRef: null, decision: 'info' });
+    await this.audit.append({ action: 'site.revoked', grantRef: null, decision: 'info', ...(!byHub && { detail: { reason: 'unauthorized' } }) });
     await this.transport.close().catch(() => {});
+    if (byHub && this.o.onRevoked) {
+      await this.o.onRevoked(this.key).catch((e: unknown) => {
+        logger.error('could not remove the revoked site locally', { site: this.key, error: shortError(e) });
+      });
+    }
+  }
+
+  // ---- grants ----------------------------------------------------------------------------------
+
+  /** The guard's view of the site's grant (sent in hello), or undefined without one or on failure. */
+  private async grantStatus(): Promise<GrantStatus | undefined> {
+    if (!this.o.guard.status) return undefined;
+    try {
+      return await this.o.guard.status(this.key);
+    } catch (e) {
+      this.o.logger.warn('could not read the grant status', { site: this.key, error: shortError(e) });
+      return undefined;
+    }
+  }
+
+  /**
+   * Fetches the manifest the hub serves (ledger X8). One whose hash checks out and that is not the
+   * accepted grant is stored as pending (the accepted grant keeps deciding), audited
+   * `grant.pending`, announced with `onGrantPending`, re-read by the guard and reported to the hub.
+   * One equal to the accepted grant clears a stale pending manifest. Transport failures reject
+   * (the caller reconnects); a manifest that does not match its hash is logged and ignored.
+   */
+  private async syncManifest(): Promise<void> {
+    const grants = this.o.grants;
+    if (!grants) return;
+    const { logger } = this.o;
+    const token = await resolveToken(this.o.site.token);
+    const fetchFn = this.o.fetch ?? fetch;
+    const auth = { authorization: `Bearer ${token}` };
+    let res: Response;
+    try {
+      res = await fetchFn(`${this.o.site.hubUrl}/agent/manifest`, { headers: { ...auth, accept: 'application/json' }, signal: this.halt.signal });
+    } catch (e) {
+      throw unavailable('Could not fetch the site manifest', e);
+    }
+    const body = tryJson(await res.text().catch(() => ''));
+    if (!res.ok) throw errorFromStatus(res.status, body);
+    const parsed = ServedManifestSchema.safeParse(body);
+    if (!parsed.success || (await manifestHash(parsed.data.manifest)) !== parsed.data.manifestHash) {
+      logger.error('the hub served a manifest that does not match its hash; ignored', { site: this.key });
+      return;
+    }
+    const { manifest, manifestHash: hash } = parsed.data;
+    const [grant, pending] = await Promise.all([grants.get(this.key), grants.getPending(this.key)]);
+    if (grant?.manifestHash === hash) {
+      if (pending) await grants.setPending(this.key, null);
+    } else if (pending?.manifestHash !== hash) {
+      await grants.setPending(this.key, { manifest, manifestHash: hash });
+      await this.audit.append({
+        action: 'grant.pending',
+        grantRef: grant?.manifestHash ?? null,
+        decision: 'info',
+        detail: { version: manifest.version, hash },
+      });
+      logger.warn('the site asks for new capabilities; run `uncage sites accept` to review them', { site: this.key, version: manifest.version });
+      try {
+        this.o.onGrantPending?.({
+          site: this.key,
+          origin: originOf(this.o.site.hubUrl).origin,
+          version: manifest.version,
+          hash,
+          acceptedHash: grant?.manifestHash ?? null,
+        });
+      } catch (e) {
+        logger.error('onGrantPending failed', { site: this.key, error: shortError(e) });
+      }
+    } else {
+      return;
+    }
+    await this.o.guard.refresh?.(this.key);
+    const status = await this.grantStatus();
+    if (status) {
+      await fetchFn(`${this.o.site.hubUrl}/agent/grant`, {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify(status),
+        signal: this.halt.signal,
+      }).then(
+        (r) => r.body?.cancel(),
+        () => {},
+      );
+    }
   }
 
   /** Runs the pull and flush loops until one fails (rethrown) or both end (link halted). */
@@ -438,6 +575,8 @@ export class SiteLink {
       for (const cmd of commands) {
         if (signal.aborted) return;
         if (cmd.seq <= this.state.commandCursor) continue;
+        // The hub serves a new manifest: store it as pending before the guard re-reads (ledger X8).
+        if (cmd.op === 'grantUpdate' && !this.state.seen(cmd.id)) await this.syncManifest();
         await processCommand(cmd, this.deps);
         if (cmd.op === 'revoke') throw new Revoked();
       }

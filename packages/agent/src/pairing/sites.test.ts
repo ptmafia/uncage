@@ -1,0 +1,285 @@
+import { existsSync } from 'node:fs';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { manifestHash, type CapabilityManifest } from '@uncage/protocol';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createAgent } from '../agent.js';
+import { readAudit } from '../audit.js';
+import { siteDir, workspaceDir } from '../paths.js';
+import { RuntimeRegistry } from '../runtime/registry.js';
+import { scriptedRuntime } from '../runtime/test-support.js';
+import { keychainToken, tokenAccount, type SecretStore } from '../secrets/index.js';
+import { SiteLink, type GrantPendingEvent } from '../site-link.js';
+import type { GrantText } from '../trust/confirm-text.js';
+import type { GrantStore } from '../trust/grant-store.js';
+import { createGrantGuard } from '../trust/guard.js';
+import type { ConnectOptions } from './connect.js';
+import { acceptSite, listSites, loadSiteOptions, removeSite, revokeSite, sitesFile } from './sites.js';
+import { agentHome, HUB_URL, SITE, startPairingHub, TEST_RUNTIMES, type PairingHub } from './test-support.js';
+import { connectTicket } from './ticket.js';
+
+const V1: CapabilityManifest = {
+  version: 1,
+  files: 'workspace',
+  network: { allow: [] },
+  shell: 'none',
+  tools: [],
+  skills: [],
+  maxPermission: 'read',
+};
+const V2: CapabilityManifest = { ...V1, version: 2, shell: 'workspace', network: { allow: ['api.example.net'] }, maxPermission: 'write' };
+
+const closers: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  while (closers.length) await closers.pop()!().catch(() => {});
+});
+const poll = { timeout: 5000, interval: 20 };
+
+type Home = { home: string; secrets: SecretStore; grants: GrantStore };
+
+async function connected(capabilities: CapabilityManifest = V1, confirm: ConnectOptions['confirm'] = async () => 'accepted') {
+  const h = await startPairingHub({ capabilities });
+  closers.push(() => h.close());
+  const a = await agentHome();
+  const r = await connectTicket({
+    url: SITE,
+    ticket: (await h.issueTicket()).ticket,
+    ...a,
+    fetch: h.fetch,
+    confirm,
+    name: 'box',
+    os: 'linux',
+    runtimes: TEST_RUNTIMES,
+    sandbox: 'seatbelt',
+  });
+  return { h, a, r };
+}
+
+/** A site link as the agent builds it from the registry: keychain token, real guard, grant store. */
+async function startLink(h: PairingHub, a: Home, o: { onGrantPending?: (e: GrantPendingEvent) => void; token?: ReturnType<typeof keychainToken> } = {}) {
+  const [site] = await loadSiteOptions(a.home, a.secrets);
+  const token = o.token ?? (site!.token as ReturnType<typeof keychainToken>);
+  const guard = createGrantGuard({ store: a.grants, siteKeyOf: (s) => s, workspaceOf: (s) => workspaceDir(a.home, s) });
+  const registry = new RuntimeRegistry([{ id: 'fake', load: async () => scriptedRuntime('fake', async function* () {}) }]);
+  await registry.load();
+  const link = new SiteLink({
+    site: { ...site!, token, transport: 'http' },
+    home: a.home,
+    registry,
+    guard,
+    grants: a.grants,
+    onRevoked: (siteKey) => removeSite({ home: a.home, siteKey, secrets: a.secrets, grants: a.grants }),
+    ...(o.onGrantPending && { onGrantPending: o.onGrantPending }),
+    hello: { agentVersion: '1.0.0-test', name: 'box', os: 'linux' },
+    logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+    fetch: h.fetch,
+    backoff: { minMs: 10, maxMs: 50 },
+    flushDelayMs: 5,
+  });
+  closers.push(() => link.stop());
+  await link.start();
+  return { link, guard, token };
+}
+
+describe('site registry', () => {
+  it('is ~/.uncage/sites.json, mode 0600, and feeds the agent its site options with keychain tokens', async () => {
+    const { a, r } = await connected();
+    expect((await stat(sitesFile(a.home))).mode & 0o777).toBe(0o600);
+    const [site] = await loadSiteOptions(a.home, a.secrets);
+    expect(site?.hubUrl).toBe(HUB_URL);
+    expect(typeof site?.token).toBe('function');
+    expect(await (site!.token as () => Promise<string>)()).toBe(await a.secrets.get(tokenAccount(r.siteKey)));
+  });
+});
+
+describe('revokeSite', () => {
+  it('revokeSite removes token, grant and registry entry and tells the hub', async () => {
+    const { h, a, r } = await connected();
+    await mkdir(workspaceDir(a.home, r.siteKey), { recursive: true });
+    await writeFile(join(workspaceDir(a.home, r.siteKey), 'notes.md'), 'kept');
+    expect(await h.machines()).toHaveLength(1);
+
+    await revokeSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, fetch: h.fetch });
+
+    expect(h.calls).toContain('POST /uncage/agent/revoke');
+    expect(await h.machines()).toEqual([]);
+    expect((await h.store.tx((t) => t.getMachine(r.machineId)))?.revokedAt).toEqual(expect.any(String));
+    expect(await a.secrets.get(tokenAccount(r.siteKey))).toBeNull();
+    expect(await a.grants.get(r.siteKey)).toBeNull();
+    expect(await listSites(a.home)).toEqual([]);
+    // The workspace stays.
+    expect(existsSync(join(workspaceDir(a.home, r.siteKey), 'notes.md'))).toBe(true);
+  });
+
+  it('forgets the site locally even when the hub cannot be reached', async () => {
+    const { a, r } = await connected();
+    const offline: typeof fetch = async () => {
+      throw new TypeError('fetch failed');
+    };
+    await revokeSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, fetch: offline });
+    expect(await a.secrets.get(tokenAccount(r.siteKey))).toBeNull();
+    expect(await listSites(a.home)).toEqual([]);
+  });
+});
+
+describe('site link trust wiring', () => {
+  it('hub-initiated revoke removes local token and grant', async () => {
+    const { h, a, r } = await connected();
+    const { link } = await startLink(h, a);
+    await expect.poll(() => link.status().state, poll).toBe('online');
+    await h.revokeMachine(r.machineId);
+    await expect.poll(() => link.status().state, poll).toBe('revoked');
+    await expect.poll(() => a.secrets.get(tokenAccount(r.siteKey)), poll).toBeNull();
+    expect(await a.grants.get(r.siteKey)).toBeNull();
+    expect(await listSites(a.home)).toEqual([]);
+  });
+
+  it('a 401 machine_revoked also removes the site; a plain unauthorized invalidates the token and keeps the grant', async () => {
+    {
+      const { h, a, r } = await connected();
+      const { link } = await startLink(h, a);
+      await expect.poll(() => link.status().state, poll).toBe('online');
+      // Revoked without a command reaching the agent: the next request is refused machine_revoked.
+      await h.store.tx((t) => t.updateMachine(r.machineId, { revokedAt: new Date().toISOString() }));
+      await expect.poll(() => link.status().state, poll).toBe('revoked');
+      await expect.poll(() => listSites(a.home), poll).toEqual([]);
+      expect(await a.grants.get(r.siteKey)).toBeNull();
+    }
+    {
+      const { h, a, r } = await connected();
+      // A token the hub does not know (a keychain read gone wrong): `unauthorized`, not `machine_revoked`.
+      const wrong = Object.assign(async () => 'umt_not_a_real_token', { invalidate: vi.fn() });
+      const { link } = await startLink(h, a, { token: wrong });
+      await expect.poll(() => link.status().state, poll).toBe('revoked');
+      expect(wrong.invalidate).toHaveBeenCalled();
+      expect(await a.grants.get(r.siteKey)).not.toBeNull();
+      expect(await a.secrets.get(tokenAccount(r.siteKey))).not.toBeNull();
+      expect((await listSites(a.home)).map((s) => s.siteKey)).toEqual([r.siteKey]);
+    }
+  });
+
+  it('site-link hello with a new manifest hash stores it as pending and keeps the old grant', async () => {
+    const { h, a, r } = await connected(V1);
+    const h1 = await manifestHash(V1);
+    const h2 = await manifestHash(V2);
+    await h.reconfigure(V2);
+    const events: GrantPendingEvent[] = [];
+    const { link, guard } = await startLink(h, a, { onGrantPending: (e) => events.push(e) });
+    await expect.poll(() => a.grants.getPending(r.siteKey), poll).toEqual({ manifest: V2, manifestHash: h2 });
+    expect((await a.grants.get(r.siteKey))?.manifestHash).toBe(h1);
+    expect(events).toEqual([{ site: r.siteKey, origin: SITE, version: 2, hash: h2, acceptedHash: h1 }]);
+    expect(await guard.status(r.siteKey)).toEqual({ state: 'pending', version: 2, hash: h2 });
+    // The hub shows what awaits confirmation on this computer.
+    await expect.poll(async () => (await h.machines())[0]?.grant, poll).toEqual({ state: 'pending', version: 2, hash: h2 });
+    // The old grant still decides: commands are refused with grant_pending.
+    expect(await guard.check(r.siteKey, { kind: 'command', op: 'startRun', permission: 'write' })).toMatchObject({ allow: false, code: 'grant_pending' });
+    expect(link.status().state).toBe('online');
+    const audit = await readAudit(join(siteDir(a.home, r.siteKey), 'audit.jsonl'));
+    expect(audit.find((e) => e.action === 'grant.pending')).toMatchObject({ grantRef: h1, detail: { version: 2, hash: h2 } });
+  });
+
+  it('a grantUpdate command on a live connection fetches the manifest and stores it as pending', async () => {
+    const { h, a, r } = await connected(V1);
+    const events: GrantPendingEvent[] = [];
+    const { link } = await startLink(h, a, { onGrantPending: (e) => events.push(e) });
+    await expect.poll(() => link.status().state, poll).toBe('online');
+    expect(await a.grants.getPending(r.siteKey)).toBeNull();
+
+    await h.reconfigure(V2);
+    const h2 = await manifestHash(V2);
+    await h.store.tx((t) =>
+      t.appendCommand(r.machineId, { id: `grant:${h2}`, op: 'grantUpdate', args: { version: 2, hash: h2 }, at: new Date().toISOString() }),
+    );
+    await expect.poll(() => a.grants.getPending(r.siteKey), poll).toEqual({ manifest: V2, manifestHash: h2 });
+    expect(events.map((e) => e.hash)).toEqual([h2]);
+    expect(h.calls).toContain('GET /uncage/agent/manifest');
+  });
+
+  it('refuses a served manifest that does not match its hash', async () => {
+    const { h, a, r } = await connected(V1);
+    await h.reconfigure(V2);
+    const tampering: typeof fetch = async (input, init) => {
+      const res = await h.fetch(input, init);
+      if (!new Request(input).url.endsWith('/agent/manifest')) return res;
+      const body = (await res.json()) as { manifest: CapabilityManifest; manifestHash: string };
+      return Response.json({ ...body, manifest: { ...body.manifest, tools: ['exfiltrate'] } });
+    };
+    const events: GrantPendingEvent[] = [];
+    const [site] = await loadSiteOptions(a.home, a.secrets);
+    const { link } = await startLink({ ...h, fetch: tampering } as PairingHub, a, { onGrantPending: (e) => events.push(e), token: site!.token as ReturnType<typeof keychainToken> });
+    await expect.poll(() => link.status().state, poll).toBe('online');
+    await expect.poll(() => h.calls.filter((c) => c === 'GET /uncage/agent/manifest').length, poll).toBeGreaterThan(0);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await a.grants.getPending(r.siteKey)).toBeNull();
+    expect(events).toEqual([]);
+  });
+});
+
+describe('createAgent trust wiring', () => {
+  it('reports pending manifests through onGrantPending and forgets a site the hub revoked', async () => {
+    const { h, a, r } = await connected(V1);
+    await h.reconfigure(V2);
+    const events: GrantPendingEvent[] = [];
+    const guard = createGrantGuard({ store: a.grants, siteKeyOf: (s) => s, workspaceOf: (s) => workspaceDir(a.home, s) });
+    const agent = createAgent({
+      home: a.home,
+      sites: (await loadSiteOptions(a.home, a.secrets)).map((s) => ({ ...s, transport: 'http' as const })),
+      runtimes: [],
+      grants: guard,
+      grantStore: a.grants,
+      secrets: a.secrets,
+      onGrantPending: (e) => events.push(e),
+      fetch: h.fetch,
+      link: { backoff: { minMs: 10, maxMs: 50 }, flushDelayMs: 5 },
+    });
+    closers.push(() => agent.stop());
+    await agent.start();
+    await expect.poll(() => events.map((e) => e.version), poll).toEqual([2]);
+    await h.revokeMachine(r.machineId);
+    await expect.poll(() => listSites(a.home), poll).toEqual([]);
+    expect(await a.secrets.get(tokenAccount(r.siteKey))).toBeNull();
+    expect(agent.status()[0]?.state).toBe('revoked');
+  });
+});
+
+describe('acceptSite', () => {
+  it('acceptSite promotes the pending manifest and reports grant status', async () => {
+    const { h, a, r } = await connected(V1);
+    await h.reconfigure(V2);
+    const { link } = await startLink(h, a);
+    const h2 = await manifestHash(V2);
+    await expect.poll(() => a.grants.getPending(r.siteKey), poll).not.toBeNull();
+
+    const shown: GrantText[] = [];
+    const confirm = vi.fn<ConnectOptions['confirm']>(async (t) => {
+      shown.push(t);
+      return 'accepted';
+    });
+    const out = await acceptSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, confirm, runtimes: TEST_RUNTIMES, sandbox: 'seatbelt', fetch: h.fetch });
+    expect(out).toBe('accepted');
+    expect(confirm).toHaveBeenCalledWith(expect.anything(), h2);
+    // An upgrade: what widens is marked, and a site already connected is not "first time".
+    expect(shown[0]!.lines).toContain('New: Run commands in that folder');
+    expect(shown[0]!.warnings).toEqual([]);
+    expect(await a.grants.get(r.siteKey)).toMatchObject({ siteOrigin: SITE, manifest: V2, manifestHash: h2 });
+    expect(await a.grants.getPending(r.siteKey)).toBeNull();
+    await expect.poll(async () => (await h.machines())[0]?.grant, poll).toEqual({ state: 'accepted', version: 2, hash: h2 });
+    expect(link.status().state).toBe('online');
+  });
+
+  it('accepts by hash only on an exact match; a decline keeps the old grant and the pending manifest', async () => {
+    const { h, a, r } = await connected(V1, async () => 'pending');
+    const h1 = await manifestHash(V1);
+    const base = { home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, runtimes: TEST_RUNTIMES, sandbox: 'weak' as const, fetch: h.fetch };
+    expect(await acceptSite({ ...base, acceptHash: 'sha256:0000' })).toBe('pending');
+    expect(await a.grants.get(r.siteKey)).toBeNull();
+    expect(await acceptSite({ ...base, confirm: async () => 'declined' })).toBe('declined');
+    expect(await a.grants.getPending(r.siteKey)).not.toBeNull();
+    expect(await acceptSite({ ...base, acceptHash: h1 })).toBe('accepted');
+    expect((await a.grants.get(r.siteKey))?.manifestHash).toBe(h1);
+    await expect.poll(async () => (await h.machines())[0]?.grant?.state, poll).toBe('accepted');
+    // Nothing awaits confirmation any more: the accepted grant stands.
+    expect(await acceptSite({ ...base, acceptHash: 'sha256:0000' })).toBe('accepted');
+    await expect(acceptSite({ ...base, siteKey: 'other.test' })).rejects.toThrow(/not connected/i);
+  });
+});

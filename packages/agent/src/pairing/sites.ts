@@ -1,10 +1,17 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { manifestHash } from '@uncage/protocol';
 import { z } from 'zod';
 import { writeFileAtomic } from '../fsutil.js';
 import { agentDir } from '../paths.js';
-import { tokenAccount, type SecretStore } from '../secrets/index.js';
+import { keychainToken, tokenAccount, type SecretStore } from '../secrets/index.js';
+import type { SiteOptions } from '../site-link.js';
+import { grantText, type ConfirmLocale, type GrantText, type GrantTextRuntime } from '../trust/confirm-text.js';
+import type { ConfirmOutcome } from '../trust/confirm.js';
 import type { GrantStore } from '../trust/grant-store.js';
+import { registrableDomain, siteIdentity } from '../trust/identity.js';
+import type { SandboxKind } from '../trust/types.js';
+import { reportGrant, revokeOnHub } from './hub-api.js';
 
 /** A site this computer is connected to. */
 export type SiteEntry = { siteKey: string; origin: string; hubUrl: string; machineId: string; connectedAt: string };
@@ -81,4 +88,93 @@ export async function removeSite(o: { home: string; siteKey: string; secrets: Se
   await o.secrets.delete(tokenAccount(o.siteKey));
   await o.grants.remove(o.siteKey);
   await unregisterSite(o.home, o.siteKey);
+}
+
+/** The agent's `sites` from the registry; each token is read from the secret store (cached, `keychainToken`). */
+export async function loadSiteOptions(home: string, secrets: SecretStore): Promise<SiteOptions[]> {
+  return (await listSites(home)).map((s) => ({ hubUrl: s.hubUrl, token: keychainToken(secrets, s.siteKey) }));
+}
+
+async function entryOf(home: string, siteKey: string): Promise<SiteEntry> {
+  const entry = (await listSites(home)).find((s) => s.siteKey === siteKey);
+  if (!entry) throw new Error(`This computer is not connected to ${siteKey}`);
+  return entry;
+}
+
+export type AcceptSiteOptions = {
+  home: string;
+  siteKey: string;
+  secrets: SecretStore;
+  grants: GrantStore;
+  /** Asks the user (usually `confirmGrant` with a picked mode). Without it only `acceptHash` can accept. */
+  confirm?: (t: GrantText, hash: string) => Promise<ConfirmOutcome>;
+  /** Accepts without asking when it is exactly the pending manifest's hash (`--accept-grant`). */
+  acceptHash?: string;
+  runtimes: GrantTextRuntime[];
+  sandbox: SandboxKind;
+  fetch?: typeof fetch;
+  /** Default `en`. */
+  locale?: ConfirmLocale;
+};
+
+/**
+ * Accepts the manifest that awaits confirmation for a site (`uncage sites accept`, spec §6.3): shows
+ * what it allows (lines that widen the accepted grant marked "New:") and, once accepted, signs it as
+ * the site's grant, clears the pending manifest and tells the hub (`POST /agent/grant`, best-effort).
+ * `declined` and `pending` change nothing: the old grant keeps deciding and the manifest keeps
+ * waiting. With nothing pending, an accepted grant answers `accepted`; no grant at all rejects.
+ */
+export async function acceptSite(o: AcceptSiteOptions): Promise<ConfirmOutcome> {
+  const entry = await entryOf(o.home, o.siteKey);
+  const [current, pending] = await Promise.all([o.grants.get(o.siteKey), o.grants.getPending(o.siteKey)]);
+  if (!pending || pending.manifestHash === current?.manifestHash) {
+    if (current) {
+      if (pending) await o.grants.setPending(o.siteKey, null);
+      return 'accepted';
+    }
+    throw new Error(`No capabilities await confirmation for ${o.siteKey}; connect it again`);
+  }
+  if ((await manifestHash(pending.manifest)) !== pending.manifestHash) {
+    throw new Error(`The pending manifest of ${o.siteKey} does not match its hash; it was not accepted`);
+  }
+  const known = (await listSites(o.home)).map((s) => registrableDomain(new URL(s.origin).hostname));
+  const text = grantText(
+    {
+      identity: siteIdentity(entry.origin, known, new URL(entry.hubUrl).pathname),
+      manifest: pending.manifest,
+      manifestHash: pending.manifestHash,
+      runtimes: o.runtimes,
+      sandbox: o.sandbox,
+      ...(current && { previous: current.manifest }),
+    },
+    o.locale ?? 'en',
+  );
+  let outcome: ConfirmOutcome;
+  if (o.confirm) outcome = await o.confirm(text, pending.manifestHash);
+  else outcome = o.acceptHash !== undefined && o.acceptHash === pending.manifestHash ? 'accepted' : 'pending';
+  if (outcome !== 'accepted') return outcome;
+  await o.grants.save(o.siteKey, {
+    siteOrigin: entry.origin,
+    manifest: pending.manifest,
+    manifestHash: pending.manifestHash,
+    acceptedAt: new Date().toISOString(),
+  });
+  await o.grants.setPending(o.siteKey, null);
+  const token = await o.secrets.get(tokenAccount(o.siteKey)).catch(() => null);
+  if (token !== null) {
+    await reportGrant(o.fetch ?? fetch, entry.hubUrl, token, { state: 'accepted', version: pending.manifest.version, hash: pending.manifestHash });
+  }
+  return 'accepted';
+}
+
+/**
+ * Disconnects this computer from a site (`uncage sites revoke`, spec §6.3): tells the hub to revoke
+ * the machine (best-effort: an unreachable hub does not keep the site connected locally), then
+ * forgets the site (`removeSite`: token, grant, pending manifest, registry entry; workspace kept).
+ */
+export async function revokeSite(o: { home: string; siteKey: string; secrets: SecretStore; grants: GrantStore; fetch?: typeof fetch }): Promise<void> {
+  const entry = (await listSites(o.home)).find((s) => s.siteKey === o.siteKey);
+  const token = await o.secrets.get(tokenAccount(o.siteKey)).catch(() => null);
+  if (entry && token !== null) await revokeOnHub(o.fetch ?? fetch, entry.hubUrl, token);
+  await removeSite(o);
 }

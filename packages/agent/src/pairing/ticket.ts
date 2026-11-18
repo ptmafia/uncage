@@ -1,4 +1,5 @@
-import { checkNotBound, finishConnect, hubCall, type ConnectOptions, type ConnectResult } from './connect.js';
+import { checkNotBound, finishConnect, type ConnectOptions, type ConnectResult } from './connect.js';
+import { hubCall } from './hub-api.js';
 import { discoverSite } from './discovery.js';
 
 /**

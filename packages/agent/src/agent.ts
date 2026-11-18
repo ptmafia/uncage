@@ -10,7 +10,10 @@ import { agentDir, siteKey } from './paths.js';
 import { defaultRunEnvironment, type RunEnvironment } from './runtime/environment.js';
 import type { RuntimeSource } from './runtime/load.js';
 import { RuntimeRegistry } from './runtime/registry.js';
-import { SiteLink, type SiteLinkOptions, type SiteOptions, type SiteStatus } from './site-link.js';
+import { removeSite } from './pairing/sites.js';
+import type { SecretStore } from './secrets/index.js';
+import { SiteLink, type GrantPendingEvent, type SiteLinkOptions, type SiteOptions, type SiteStatus } from './site-link.js';
+import type { GrantStore } from './trust/grant-store.js';
 
 /** This package's version, sent in `hello` by default. */
 export const AGENT_VERSION: string = pkg.version;
@@ -22,6 +25,18 @@ export type AgentOptions = {
   sites: SiteOptions[];
   runtimes: RuntimeSource[];
   grants: GrantGuard;
+  /**
+   * Where manifests awaiting local confirmation are stored (the guard's `GrantStore`). Without it a
+   * site's new manifest is never fetched.
+   */
+  grantStore?: GrantStore;
+  /**
+   * The secret store holding the machine tokens. With `grantStore`, a site the hub revoked is
+   * forgotten locally (`removeSite`: token, grant, pending manifest, registry entry).
+   */
+  secrets?: SecretStore;
+  /** A site's new manifest awaits local confirmation (`uncage sites accept <site>`). */
+  onGrantPending?: (e: GrantPendingEvent) => void;
   /**
    * Where runs execute (workspace, scratch and state dirs, child environment, shell, sandbox).
    * Default `defaultRunEnvironment({ home })`; phase 4 builds one from the grant and the sandbox.
@@ -137,6 +152,7 @@ export function createAgent(opts: AgentOptions): Agent {
     name: opts.name ?? hostname(),
     os: opts.os ?? `${process.platform} ${release()}`,
   };
+  const { grantStore, secrets } = opts;
   const links = opts.sites.map(
     (site) =>
       new SiteLink({
@@ -147,6 +163,9 @@ export function createAgent(opts: AgentOptions): Agent {
         guard: opts.grants,
         hello,
         logger,
+        ...(grantStore && { grants: grantStore }),
+        ...(opts.onGrantPending && { onGrantPending: opts.onGrantPending }),
+        ...(grantStore && secrets && { onRevoked: (siteKey: string) => removeSite({ home, siteKey, secrets, grants: grantStore }) }),
         ...(opts.outbox && { outbox: opts.outbox }),
         ...(opts.fetch && { fetch: opts.fetch }),
         ...(opts.link?.backoff && { backoff: opts.link.backoff }),

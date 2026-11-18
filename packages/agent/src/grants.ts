@@ -1,4 +1,4 @@
-import type { RunPermission, ToolKind } from '@uncage/protocol';
+import type { GrantStatus, RunPermission, ToolKind } from '@uncage/protocol';
 
 /**
  * What a runtime action touches: `command` (shell), `path` (read/edit), `host`/`url` (network), `tool`
@@ -57,6 +57,8 @@ export interface GrantGuard {
    * manifest, or an acceptance; ledger X8).
    */
   refresh?(site: string): Promise<void>;
+  /** What the agent holds for the site, reported in `hello.grant` and `POST /agent/grant` (display only). */
+  status?(site: string): Promise<GrantStatus>;
 }
 
 /**
