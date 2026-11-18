@@ -245,6 +245,7 @@ export class SiteLink {
       logger,
     });
     this.deps = { host: this.host, state: this.state, sink, guard: this.o.guard, audit: this.audit, logger };
+    await this.host.refreshEnvironment();
     for (const r of this.host.describeRuntimes()) {
       // `shared`: the runtime uses the user's own native state, visible across sites (§6.4, C9).
       if (r.isolation) logger.info('runtime: state isolation', { site: this.key, runtime: r.id, isolation: r.isolation, available: r.available });
@@ -373,6 +374,7 @@ export class SiteLink {
     while (!this.halted) {
       try {
         const grant = await this.grantStatus();
+        await this.host.refreshEnvironment();
         const res = await this.transport.hello({
           ...this.o.hello,
           protocol: PROTOCOL,
@@ -530,6 +532,7 @@ export class SiteLink {
       return;
     }
     await this.o.guard.refresh?.(this.key);
+    await this.host.refreshEnvironment();
     const status = await this.grantStatus();
     if (status) {
       await fetchFn(`${this.o.site.hubUrl}/agent/grant`, {

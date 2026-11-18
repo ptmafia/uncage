@@ -111,7 +111,7 @@ export const DEFAULT_PORT: Readonly<Record<string, number>> = { 'http:': 80, 'ht
  * scheme's default port when it names none), the manifest's `network.allow`, then the runtime's model
  * hosts. Duplicates are dropped; an origin that is not an http(s) URL adds nothing.
  */
-export function effectiveAllow(o: { origin: string | undefined; manifest: CapabilityManifest; meta?: Pick<RuntimeMeta, 'modelHosts'> }): string[] {
+export function effectiveAllow(o: { origin: string | undefined; manifest: Pick<CapabilityManifest, 'network'>; meta?: Pick<RuntimeMeta, 'modelHosts'> }): string[] {
   const out: string[] = [];
   if (o.origin !== undefined) {
     try {

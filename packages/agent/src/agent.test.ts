@@ -9,6 +9,7 @@ import { pgliteHubStore } from '@uncage/hub/node';
 import { KILL_GRACE_MS, killTreeAfter, spawnRun, waitExit, STOP_WAIT_MS } from '@uncage/protocol/node';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { agentDir, siteDir, siteKey } from './paths.js';
+import { defaultRunEnvironment } from './runtime/environment.js';
 import { scriptedRuntime } from './runtime/test-support.js';
 import type { SiteLinkOptions } from './site-link.js';
 
@@ -126,6 +127,10 @@ describe('createAgent', () => {
       expect(o.flushDelayMs).toBe(3);
     }
     expect(made[0]!.registry).toBe(made[1]!.registry);
+    // Default: the sandboxed environment, shared by every site; without a grant store no site has a grant.
+    expect(made[0]!.environment).toBe(made[1]!.environment);
+    expect(made[0]!.environment?.sandboxKind).toBeTypeOf('function');
+    expect(made[0]!.environment?.siteShell('a.test')).toBe('none');
   });
 });
 
@@ -159,10 +164,13 @@ describe('createAgent: stop waits for backends', () => {
           await waitExit(child, STOP_WAIT_MS);
         }
       });
+      const home = await mkdtemp(join(tmpdir(), 'uncage-agent-'));
       const agent = createAgent({
-        home: await mkdtemp(join(tmpdir(), 'uncage-agent-')),
+        home,
         sites: [{ hubUrl: HUB_URL, token: TOKEN, transport: 'http' }],
         runtimes: [{ id: 'fake', load: async () => rt }],
+        // The backend is a bare `node -e` in this process's tree: no OS sandbox to confine it.
+        environment: defaultRunEnvironment({ home }),
         grants: unrestrictedGrantGuard(),
         fetch: th.fetch,
         logger: quiet,

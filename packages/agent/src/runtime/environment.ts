@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { join, relative, isAbsolute } from 'node:path';
 import { rm } from 'node:fs/promises';
 import type { RunExec, RunPermission, RuntimeCapabilities, RuntimeMeta } from '@uncage/protocol';
+import type { AuditInput } from '../audit.js';
 import { ensureDir } from '../fsutil.js';
+import type { SandboxKind } from '../trust/types.js';
 import { runtimeStateDir, siteDir, workspaceDir } from '../paths.js';
 
 /** What the host tells the run environment about a run it is about to start. */
@@ -18,7 +20,31 @@ export type PrepareArgs = {
   permission: RunPermission;
   /** Names of the skills the run was sent (phase 4 checks them against the grant's `skills`). */
   skills?: string[];
+  /**
+   * Loopback ports of servers the host started for this run before preparing it (the site MCP
+   * server, ledger X11): the OS sandbox lets the run connect to them.
+   */
+  loopbackPorts?: number[];
+  /** Writes one entry to the site's audit log (the host's own log: one writer per file, ledger X14). */
+  audit?: (e: AuditInput) => void;
 };
+
+/**
+ * Thrown by `prepare` when the runtime cannot run for this site on this computer (no login usable
+ * in the sandbox, no per-site state): the host reports `runtime_unavailable` with the hint, never a
+ * weaker run (§6.4).
+ */
+export class RunUnavailableError extends Error {
+  readonly hint: string | undefined;
+  constructor(message: string, hint?: string) {
+    super(message);
+    this.name = 'RunUnavailableError';
+    this.hint = hint;
+  }
+}
+
+/** Why a runtime is unavailable for a site (shown with the runtime, never silently degraded). */
+export type Unavailable = { reason: string; hint?: string };
 
 /**
  * Where a run executes. The host derives `RunExec.innerSandbox` from it and the runtime's
@@ -39,6 +65,16 @@ export interface RunEnvironment {
   siteShell(site: string): 'none' | 'workspace';
   isolation(meta: RuntimeMeta): 'isolated' | 'shared';
   prepare(a: PrepareArgs): Promise<PreparedExec>;
+  /**
+   * Re-reads what the synchronous answers rest on (the site's accepted manifest, the sandbox kind,
+   * runtime logins). The host calls it before it describes its runtimes (`hello`) and when the
+   * site's grant changes (ledger X6).
+   */
+  refresh?(site: string, runtimes: RuntimeMeta[]): Promise<void>;
+  /** Why `meta` cannot run for `site` here, or null (as of the last `refresh`; `prepare` checks again). */
+  unavailable?(site: string, meta: RuntimeMeta): Unavailable | null;
+  /** The OS sandbox runs are confined by (`none`: no sandbox at all). */
+  sandboxKind?(): SandboxKind | 'none';
 }
 
 /** Variables every run may inherit from the agent's environment (besides the runtime's own). */
@@ -108,8 +144,8 @@ export function pickEnv(
 }
 
 /**
- * The phase-3 run environment (phase 4 replaces it with one built from the grant, the OS sandbox and
- * the proxy):
+ * The unsandboxed run environment: the building block of `sandboxedRunEnvironment` (the agent's
+ * default, which adds the grant, the OS sandbox and the egress proxy), and a test fixture:
  * - workspace `<home>/Uncage/<siteKey>` and scratch dir `<home>/.uncage/sites/<siteKey>/runs/<uuid>`
  *   (both `0700`; `cleanup` removes the scratch dir). The scratch dir name is a fresh random UUID, never
  *   wire input such as the hub's `runId`;
@@ -137,6 +173,7 @@ export function defaultRunEnvironment(o: {
   return {
     siteShell: () => shell,
     isolation,
+    sandboxKind: () => 'none',
     async prepare(a) {
       const meta = a.runtime;
       const mode = isolation(meta);

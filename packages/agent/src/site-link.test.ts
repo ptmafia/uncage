@@ -10,6 +10,7 @@ import { createAgent } from './agent.js';
 import { readAudit } from './audit.js';
 import { unrestrictedGrantGuard, type GrantGuard } from './grants.js';
 import { siteDir, siteKey } from './paths.js';
+import { defaultRunEnvironment } from './runtime/environment.js';
 import { RuntimeRegistry } from './runtime/registry.js';
 import { scriptedRuntime, TEST_CAPABILITIES } from './runtime/test-support.js';
 import { SiteLink } from './site-link.js';
@@ -576,11 +577,14 @@ describe('createAgent', () => {
   it('starts every site with the shared registry and stops them', async () => {
     const th = await startHub();
     const rt = scripted(chatty);
+    const home = await newHome();
     const agent = createAgent({
-      home: await newHome(),
+      home,
       sites: [{ hubUrl: HUB_URL, token: TOKEN, transport: 'http' }],
       runtimes: [{ id: 'fake', load: async () => rt }],
       grants: unrestrictedGrantGuard(),
+      // The scripted runtime runs in this process: no OS sandbox to confine it.
+      environment: defaultRunEnvironment({ home }),
       fetch: th.fetch,
     });
     closers.push(() => agent.stop());

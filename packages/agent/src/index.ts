@@ -84,11 +84,31 @@ export { importRuntime, type RuntimeSource } from './runtime/load.js';
 export { RuntimeRegistry } from './runtime/registry.js';
 export {
   BASE_ENV_ALLOW,
+  RunUnavailableError,
   defaultRunEnvironment,
   type RunEnvironment,
   type PreparedExec,
   type PrepareArgs,
+  type Unavailable,
 } from './runtime/environment.js';
+export { nodePlanFs, planSandbox, type PlanArgs, type PlanFs, type SandboxPlan } from './sandbox/plan.js';
+export { SANDBOX_EXEC, SEATBELT_MACH_SERVICES, sbplString, seatbeltProfile, seatbeltWrap } from './sandbox/seatbelt.js';
+export { detectSandbox, type CommandCheck, type DetectOptions } from './sandbox/detect.js';
+export {
+  CLAUDE_KEYCHAIN_SERVICE,
+  claudeKeychainBroker,
+  type CredentialBroker,
+  type CredentialLogin,
+  type SecretRead,
+} from './sandbox/credentials.js';
+export {
+  auditHost,
+  describeSandbox,
+  sandboxedRunEnvironment,
+  type ManifestSource,
+  type SandboxedRunEnvironment,
+  type SandboxedRunEnvironmentOptions,
+} from './sandbox/environment.js';
 export { startSiteMcpServer } from './runtime/site-mcp.js';
 export {
   RuntimeHost,

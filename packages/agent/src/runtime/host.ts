@@ -26,7 +26,7 @@ import type { GrantAction, GrantDecision, GrantGuard, RuntimeActionRequest, Runt
 import { silentLogger, type AgentLogger } from '../logger.js';
 import type { OutgoingReport } from '../outbox.js';
 import type { SiteState } from '../state.js';
-import type { PreparedExec, RunEnvironment } from './environment.js';
+import { RunUnavailableError, type PreparedExec, type RunEnvironment } from './environment.js';
 import type { RuntimeRegistry } from './registry.js';
 import { startSiteMcpServer } from './site-mcp.js';
 
@@ -248,31 +248,63 @@ export class RuntimeHost {
   }
 
   /**
+   * Re-reads what the run environment answers synchronously (the site's grant, the sandbox kind,
+   * runtime logins) for the loaded runtimes. Called before `describeRuntimes` (each `hello`) and when
+   * the site's grant changes; a failure is logged and the previous answers stay.
+   */
+  async refreshEnvironment(): Promise<void> {
+    if (!this.environment.refresh) return;
+    const metas = this.registry.describe().flatMap((info) => {
+      const entry = this.registry.get(info.id);
+      return entry ? [entry.runtime.meta] : [];
+    });
+    try {
+      await this.environment.refresh(this.site, metas);
+    } catch (e) {
+      this.logger.warn('could not refresh the run environment', { error: errMessage(e) });
+    }
+  }
+
+  /**
    * The runtimes as this site sees them (what `hello.runtimes` carries): each loaded runtime with its
    * state `isolation` (a forecast: each run's isolation is the one its prepared environment reports,
-   * and a run that differs warns `isolation_changed`), and unavailable (shown, never degraded, §6.4)
-   * when the site's shell is `none` and the runtime cannot enforce it.
+   * and a run that differs warns `isolation_changed`), the OS sandbox runs are confined by
+   * (`outerSandbox`) and whether the runtime's own sandbox runs inside it (`innerSandbox`, off when
+   * the two cannot nest), and unavailable (shown, never degraded, §6.4) when the site's shell is
+   * `none` and the runtime cannot enforce it, or the run environment cannot run it for this site
+   * (no login usable in the sandbox, no per-site state).
    */
   describeRuntimes(): RuntimeInfo[] {
+    const kind = this.environment.sandboxKind?.();
     return this.registry.describe().map((info) => {
       const entry = this.registry.get(info.id);
       if (!entry) return info;
       const isolation = this.environment.isolation(entry.runtime.meta);
       this.forecasts.set(info.id, isolation);
       const out: RuntimeInfo = { ...info, isolation };
-      const gated = this.shellGate(info.id, entry.caps);
+      if (kind !== undefined) {
+        out.outerSandbox = kind;
+        out.innerSandbox = innerSandboxFor(entry.caps, kind !== 'none' && kind !== 'weak');
+      }
+      const gated = this.gate(info.id, entry);
       if (gated) {
         out.available = false;
         out.reason = gated.message;
+        const hint = (gated.details as { hint?: unknown } | undefined)?.hint;
+        if (typeof hint === 'string') out.hint = hint;
       }
       return out;
     });
   }
 
-  /** `runtime_unavailable` when this site's shell is `none` and the runtime cannot enforce it. */
-  private shellGate(id: string, caps: RuntimeCapabilities): ErrorBody | null {
-    if (this.environment.siteShell(this.site) !== 'none' || caps.enforcement.shellNone) return null;
-    return { code: 'runtime_unavailable', message: `runtime "${id}" cannot enforce shell: none` };
+  /** `runtime_unavailable` when this site's shell is `none` and the runtime cannot enforce it, or the environment cannot run it. */
+  private gate(id: string, entry: { runtime: Runtime; caps: RuntimeCapabilities }): ErrorBody | null {
+    if (this.environment.siteShell(this.site) === 'none' && !entry.caps.enforcement.shellNone) {
+      return { code: 'runtime_unavailable', message: `runtime "${id}" cannot enforce shell: none` };
+    }
+    const why = this.environment.unavailable?.(this.site, entry.runtime.meta);
+    if (!why) return null;
+    return { code: 'runtime_unavailable', message: `runtime "${id}": ${why.reason}`, ...(why.hint !== undefined && { details: { hint: why.hint } }) };
   }
 
   /**
@@ -365,7 +397,7 @@ export class RuntimeHost {
   startRun(a: StartRunArgs): { ok: true; launch: () => void } | { ok: false; error: ErrorBody } {
     const entry = this.registry.get(a.runtime);
     if (!entry) return { ok: false, error: this.runtimeError(a.runtime) ?? unavailableRuntime(a.runtime, 'unavailable') };
-    const gated = this.shellGate(a.runtime, entry.caps);
+    const gated = this.gate(a.runtime, entry);
     if (gated) return { ok: false, error: gated };
     if (this.runs.has(a.runId)) {
       return { ok: false, error: { code: 'invalid_request', message: `run ${a.runId} is already active` } };
@@ -391,7 +423,7 @@ export class RuntimeHost {
   /** Why runtime `id` cannot run (`runtime_unavailable`), or null when it is loaded and available. */
   runtimeError(id: string): ErrorBody | null {
     const entry = this.registry.get(id);
-    if (entry) return this.shellGate(id, entry.caps);
+    if (entry) return this.gate(id, entry);
     const info = this.registry.describe().find((r) => r.id === id);
     return unavailableRuntime(id, info ? (info.reason ?? 'unavailable') : 'not installed on this machine');
   }
@@ -571,6 +603,32 @@ export class RuntimeHost {
       }
     }
 
+    // The site MCP server starts before the environment is prepared: the OS sandbox lets the run
+    // reach exactly its port (ledger X11).
+    let mcp: SiteMcpEndpoint | null = null;
+    if (caps.siteTools === 'mcp-http' && a.tools.length > 0) {
+      try {
+        const server = await startSiteMcpServer({
+          tools: a.tools,
+          call: (name, toolInput) => this.callSiteTool(run, name, toolInput),
+          signal: run.ac.signal,
+          logger: this.logger,
+        });
+        run.mcp = server;
+        mcp = { name: server.name, url: server.url, token: server.token };
+      } catch (e) {
+        run.settle();
+        this.logger.error('could not start the site MCP server', { runId: run.runId, error: errMessage(e) });
+        await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: 'could not start the site tool server' }));
+        return;
+      }
+      if (run.ended || run.cancelled) {
+        run.settle();
+        if (!run.ended) await this.finish(run, CANCELLED(run.runId));
+        return;
+      }
+    }
+
     let prepared: PreparedExec;
     try {
       prepared = await this.environment.prepare({
@@ -583,9 +641,17 @@ export class RuntimeHost {
         sessionId: run.sessionId,
         runId: run.runId,
         permission: run.permission,
+        ...(mcp && { loopbackPorts: [Number(new URL(mcp.url).port)] }),
+        audit: (e) => void this.audit.append(e),
       });
     } catch (e) {
       run.settle();
+      if (e instanceof RunUnavailableError) {
+        this.logger.warn('runtime unavailable for this run', { runId: run.runId, error: e.message });
+        const error: ErrorBody = { code: 'runtime_unavailable', message: e.message, ...(e.hint !== undefined && { details: { hint: e.hint } }) };
+        await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, error));
+        return;
+      }
       this.logger.error('could not prepare the run environment', { runId: run.runId, error: errMessage(e) });
       await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: 'could not prepare the run environment' }));
       return;
@@ -624,30 +690,6 @@ export class RuntimeHost {
         code: 'isolation_changed',
         message: `runtime "${run.runtime}" runs with ${prepared.isolation} state, not ${forecast} as announced`,
       });
-    }
-
-    let mcp: SiteMcpEndpoint | null = null;
-    if (caps.siteTools === 'mcp-http' && a.tools.length > 0) {
-      try {
-        const server = await startSiteMcpServer({
-          tools: a.tools,
-          call: (name, toolInput) => this.callSiteTool(run, name, toolInput),
-          signal: run.ac.signal,
-          logger: this.logger,
-        });
-        run.mcp = server;
-        mcp = { name: server.name, url: server.url, token: server.token };
-      } catch (e) {
-        run.settle();
-        this.logger.error('could not start the site MCP server', { runId: run.runId, error: errMessage(e) });
-        await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: 'could not start the site tool server' }));
-        return;
-      }
-      if (run.ended || run.cancelled) {
-        run.settle();
-        if (!run.ended) await this.finish(run, CANCELLED(run.runId));
-        return;
-      }
     }
 
     const nativeRef = this.state.session(run.sessionId)?.nativeRef;

@@ -606,6 +606,8 @@ export function liveAgentE2e(name: string, specifier: string, o: { id: string; o
           sites: [{ hubUrl: n.urls[0]!, token: h.machineToken, transport: 'http' }],
           runtimes: [source],
           grants: unrestrictedGrantGuard(),
+          // The live chat path without the OS sandbox (the sandboxed live runs are Task 12).
+          environment: defaultRunEnvironment({ home }),
           link: { backoff: { minMs: 20, maxMs: 200 }, flushDelayMs: 5 },
         });
         await agent.start();

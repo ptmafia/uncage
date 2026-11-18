@@ -20,7 +20,7 @@ import { unrestrictedGrantGuard, type GrantAction, type GrantGuard } from '../gr
 import { silentLogger, type AgentLogger } from '../logger.js';
 import type { OutgoingReport } from '../outbox.js';
 import { SiteState } from '../state.js';
-import type { RunEnvironment } from './environment.js';
+import { RunUnavailableError, type RunEnvironment } from './environment.js';
 import { MAX_TOOL_INPUT_BYTES, RuntimeHost, innerSandboxFor, withProxyEnv, type StartRunArgs } from './host.js';
 import { processCommand } from '../commands.js';
 import { RuntimeRegistry } from './registry.js';
@@ -178,7 +178,7 @@ describe('RuntimeHost', () => {
     expect(ev[0]?.payload).toEqual({ run: { id: 'r1', sessionId: 's1', prompt: 'top secret prompt' } });
     expect(ev[4]?.payload).toEqual({ runId: 'r1', durationMs: expect.any(Number) });
     expect(h.env.prepared).toEqual([
-      { site: 'site1', siteKey: 'key1', runtime: rt.meta, caps: TEST_CAPABILITIES, sessionId: 's1', runId: 'r1', permission: 'write', skills: ['greet'] },
+      { site: 'site1', siteKey: 'key1', runtime: rt.meta, caps: TEST_CAPABILITIES, sessionId: 's1', runId: 'r1', permission: 'write', skills: ['greet'], audit: expect.any(Function) },
     ]);
     expect(rt.inputs[0]).toEqual({
       sessionId: 's1',
@@ -1186,6 +1186,67 @@ describe('RuntimeHost', () => {
     expect(stub.cleanedUp).toEqual(['r1']);
   });
 
+  it('the environment can make a runtime unavailable for the site, with its hint', async () => {
+    const rt = scripted('locked', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const stub = await stubEnvironment();
+    const refreshed: Array<[string, string[]]> = [];
+    let why: { reason: string; hint?: string } | null = { reason: 'needs a login', hint: 'claude setup-token' };
+    const environment: RunEnvironment = {
+      ...stub,
+      sandboxKind: () => 'seatbelt',
+      refresh: async (site, metas) => void refreshed.push([site, metas.map((m) => m.id)]),
+      unavailable: () => why,
+    };
+    const h = await setup([rt], { environment });
+    await h.host.refreshEnvironment();
+    expect(refreshed).toEqual([['site1', ['locked']]]);
+    const message = 'runtime "locked": needs a login';
+    expect(h.host.describeRuntimes()).toEqual([
+      expect.objectContaining({ id: 'locked', available: false, reason: message, hint: 'claude setup-token', outerSandbox: 'seatbelt', innerSandbox: false }),
+    ]);
+    const error = { code: 'runtime_unavailable', message, details: { hint: 'claude setup-token' } };
+    expect(h.host.runtimeError('locked')).toEqual(error);
+    const base = { commandId: 'c', sessionId: 's', runId: 'r', prompt: 'p', permission: 'read' as const, tools: [], settings: {}, skills: [], runtime: 'locked' };
+    expect(h.host.startRun(base)).toEqual({ ok: false, error });
+    why = null;
+    expect(h.host.describeRuntimes()).toEqual([expect.objectContaining({ id: 'locked', available: true })]);
+  });
+
+  it('describeRuntimes reports the outer sandbox and whether the inner one nests', async () => {
+    const nests = scripted('nests', async function* () {}, { ...TEST_CAPABILITIES, enforcement: { ...TEST_CAPABILITIES.enforcement, innerSandbox: 'standalone-only' } });
+    const stub = await stubEnvironment();
+    for (const [kind, inner] of [['seatbelt', false], ['weak', true], ['none', true]] as const) {
+      const h = await setup([nests], { environment: { ...stub, sandboxKind: () => kind } });
+      expect(h.host.describeRuntimes()).toEqual([expect.objectContaining({ outerSandbox: kind, innerSandbox: inner })]);
+    }
+    // An environment that does not say: neither field.
+    const h = await setup([nests]);
+    expect(h.host.describeRuntimes()[0]).not.toHaveProperty('outerSandbox');
+  });
+
+  it('a prepare that finds the runtime unavailable fails the run runtime_unavailable with the hint', async () => {
+    const rt = scripted('locked', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const stub = await stubEnvironment();
+    const environment: RunEnvironment = {
+      ...stub,
+      prepare: async () => {
+        throw new RunUnavailableError('runtime "locked": the login expired', 'claude setup-token');
+      },
+    };
+    const h = await setup([rt], { environment });
+    await h.start({ runtime: 'locked' });
+    await h.ended();
+    expect(rt.inputs).toEqual([]);
+    expect(h.events().at(-1)?.payload).toEqual({
+      runId: 'r1',
+      error: { code: 'runtime_unavailable', message: 'runtime "locked": the login expired', details: { hint: 'claude setup-token' } },
+    });
+  });
+
   it('a prepared proxy reaches the run env with NO_PROXY for loopback', async () => {
     const rt = scripted('fake', async function* () {
       yield { type: 'run.ended', outcome: 'completed' };
@@ -1314,7 +1375,36 @@ describe('RuntimeHost', () => {
         runId: 'r1',
         error: { code: 'runtime_error', message: 'could not start the site tool server' },
       });
-      expect(h.env.cleanedUp).toEqual(['r1']);
+      // The server starts before the environment is prepared (ledger X11): nothing was prepared.
+      expect(h.env.prepared).toEqual([]);
+      expect(h.env.cleanedUp).toEqual([]);
+    });
+
+    it('the site MCP port reaches prepare as a loopback port; a failed prepare closes the server', async () => {
+      const rt = scripted('mcp', async function* () {
+        yield { type: 'run.ended', outcome: 'completed' };
+      }, MCP_CAPS);
+      const h = await setup([rt]);
+      await h.start({ tools: [tool('t')] });
+      await h.ended();
+      const ep = rt.inputs[0]!.siteTools.mcp!;
+      expect(h.env.prepared[0]?.loopbackPorts).toEqual([Number(new URL(ep.url).port)]);
+
+      const stub = await stubEnvironment();
+      const ports: number[] = [];
+      const environment: RunEnvironment = {
+        ...stub,
+        prepare: async (a) => {
+          ports.push(...(a.loopbackPorts ?? []));
+          throw new Error('boom');
+        },
+      };
+      const h2 = await setup([rt], { environment });
+      await h2.start({ tools: [tool('t')] });
+      await h2.ended();
+      expect(h2.types()).toEqual(['run.started', 'run.failed']);
+      expect(ports).toHaveLength(1);
+      await expect(fetch(`http://127.0.0.1:${ports[0]}/mcp`, { method: 'POST' })).rejects.toThrow();
     });
 
     it('cancel during an MCP site tool call answers an error and closes the server', async () => {

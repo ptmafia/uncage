@@ -317,6 +317,13 @@ export type RuntimeInfo = {
   reason?: string;
   hint?: string;
   isolation?: 'isolated' | 'shared';
+  /**
+   * The OS sandbox this site's runs are confined by on the agent's computer (`weak`: working
+   * directory and egress proxy only; `none`: no sandbox), and whether the runtime's own sandbox
+   * runs inside it (off when the two cannot nest).
+   */
+  outerSandbox?: 'seatbelt' | 'bwrap' | 'landlock' | 'weak' | 'none';
+  innerSandbox?: boolean;
   capabilities?: RuntimeCapabilities;
 };
 

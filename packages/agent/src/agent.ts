@@ -7,10 +7,11 @@ import { ensureDir } from './fsutil.js';
 import type { GrantGuard } from './grants.js';
 import { silentLogger, type AgentLogger } from './logger.js';
 import { agentDir, siteKey } from './paths.js';
-import { defaultRunEnvironment, type RunEnvironment } from './runtime/environment.js';
+import type { RunEnvironment } from './runtime/environment.js';
 import type { RuntimeSource } from './runtime/load.js';
 import { RuntimeRegistry } from './runtime/registry.js';
 import { removeSite } from './pairing/sites.js';
+import { sandboxedRunEnvironment } from './sandbox/environment.js';
 import type { SecretStore } from './secrets/index.js';
 import { SiteLink, type GrantPendingEvent, type SiteLinkOptions, type SiteOptions, type SiteStatus } from './site-link.js';
 import type { GrantStore } from './trust/grant-store.js';
@@ -39,7 +40,9 @@ export type AgentOptions = {
   onGrantPending?: (e: GrantPendingEvent) => void;
   /**
    * Where runs execute (workspace, scratch and state dirs, child environment, shell, sandbox).
-   * Default `defaultRunEnvironment({ home })`; phase 4 builds one from the grant and the sandbox.
+   * Default `sandboxedRunEnvironment`: the OS sandbox and egress proxy, built from each site's
+   * accepted grant in `grantStore` (without one, no site has a grant: shell `none`, only the site
+   * origin and model hosts reachable).
    */
   environment?: RunEnvironment;
   /** Default `os.hostname()`. */
@@ -146,7 +149,10 @@ export function createAgent(opts: AgentOptions): Agent {
   const logger = opts.logger ?? silentLogger;
   const home = opts.home ?? homedir();
   const registry = new RuntimeRegistry(opts.runtimes, logger);
-  const environment = opts.environment ?? defaultRunEnvironment({ home });
+  const store = opts.grantStore;
+  const environment =
+    opts.environment ??
+    sandboxedRunEnvironment({ home, grants: { manifest: async (site) => (store ? ((await store.get(site))?.manifest ?? null) : null) } });
   const hello = {
     agentVersion: opts.agentVersion ?? AGENT_VERSION,
     name: opts.name ?? hostname(),

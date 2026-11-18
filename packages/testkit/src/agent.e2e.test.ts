@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import {
   createAgent,
   importRuntime,
+  defaultRunEnvironment,
   readAudit,
   siteDir,
   siteKey,
@@ -81,6 +82,8 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
       sites: [{ hubUrl: n.urls[0]!, token: h.machineToken, transport }],
       runtimes: o.runtimes,
       grants: o.grants ?? unrestrictedGrantGuard(),
+      // Transport and lifecycle e2e: the fake backends run unconfined (the sandbox suites are Task 11/12).
+      environment: defaultRunEnvironment({ home }),
       logger,
       link: { backoff: { minMs: 20, maxMs: 200 }, flushDelayMs: 5 },
       ...(o.outbox && { outbox: o.outbox }),
@@ -397,8 +400,9 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
     expect(s.a.runtimes()).toEqual(expected);
     if (transport === 'http') {
       await vi.waitFor(() => expect(helloBodies.length).toBeGreaterThan(0), WAIT);
-      // The hello also says whether each loaded runtime's state is per site (no credential env here: shared).
-      expect(helloBodies[0]!.runtimes).toEqual([expected[0], { ...expected[1], isolation: 'shared' }]);
+      // The hello also says whether each loaded runtime's state is per site (no credential env here: shared)
+      // and what confines its runs (this suite runs unsandboxed, so the fake's inner sandbox stays on).
+      expect(helloBodies[0]!.runtimes).toEqual([expected[0], { ...expected[1], isolation: 'shared', outerSandbox: 'none', innerSandbox: true }]);
     }
 
     const broken = await s.createSession('broken');
