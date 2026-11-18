@@ -23,13 +23,23 @@ const fileSchema = z.object({
   sessions: z.record(z.string(), sessionRef),
 });
 
-/** Durable per-site agent state in `<dir>/state.json`: cursor, recent command ids, active runs, session refs. */
+type Snap = {
+  cursor: number;
+  recent: string[];
+  recentSet: Set<string>;
+  runs: Map<string, string>;
+  sessions: Map<string, SessionRef>;
+};
+
+/**
+ * Durable per-site agent state in `<dir>/state.json`: cursor, recent command ids, active runs, session refs.
+ *
+ * Every mutator applies lazily on a serialized queue, so callers MUST await a mutator before
+ * reading (`seen`, `commandCursor`, `activeRuns`, `session`) to observe its effect. After the await
+ * the change is on disk and in memory; if the write fails the promise rejects and nothing changed.
+ */
 export class SiteState {
-  private cursor = 0;
-  private recent: string[] = [];
-  private recentSet = new Set<string>();
-  private runs = new Map<string, string>();
-  private sessions = new Map<string, SessionRef>();
+  private snap: Snap = { cursor: 0, recent: [], recentSet: new Set(), runs: new Map(), sessions: new Map() };
   private chain: Promise<void> = Promise.resolve();
 
   private constructor(private readonly file: string) {}
@@ -57,84 +67,97 @@ export class SiteState {
       await rename(file, `${file}.corrupt-${Date.now()}`);
       return s;
     }
-    s.cursor = parsed.commandCursor;
-    s.recent = parsed.recentCommandIds;
-    s.recentSet = new Set(s.recent);
-    s.runs = new Map(Object.entries(parsed.activeRuns));
-    s.sessions = new Map(Object.entries(parsed.sessions));
+    s.snap = {
+      cursor: parsed.commandCursor,
+      recent: parsed.recentCommandIds,
+      recentSet: new Set(parsed.recentCommandIds),
+      runs: new Map(Object.entries(parsed.activeRuns)),
+      sessions: new Map(Object.entries(parsed.sessions)),
+    };
     return s;
   }
 
   /** Highest command seq processed. */
   get commandCursor(): number {
-    return this.cursor;
+    return this.snap.cursor;
   }
 
   /** Whether this command id was already processed (within the last 4096). */
   seen(commandId: string): boolean {
-    return this.recentSet.has(commandId);
+    return this.snap.recentSet.has(commandId);
   }
 
   /** Advance the cursor, record the command id and optionally an active run, in one atomic write. */
   commit(c: { seq: number; id: string; addRun?: { runId: string; sessionId: string } }): Promise<void> {
-    return this.write(() => {
-      this.cursor = c.seq;
-      if (!this.recentSet.has(c.id)) {
-        this.recent.push(c.id);
-        this.recentSet.add(c.id);
-        while (this.recent.length > MAX_RECENT_IDS) this.recentSet.delete(this.recent.shift() as string);
+    return this.write((d) => {
+      d.cursor = c.seq;
+      if (!d.recentSet.has(c.id)) {
+        d.recent.push(c.id);
+        d.recentSet.add(c.id);
+        while (d.recent.length > MAX_RECENT_IDS) d.recentSet.delete(d.recent.shift() as string);
       }
-      if (c.addRun) this.runs.set(c.addRun.runId, c.addRun.sessionId);
+      if (c.addRun) d.runs.set(c.addRun.runId, c.addRun.sessionId);
     });
   }
 
   /** Set the cursor (e.g. after the hub reports a reset). */
   resetCursor(seq: number): Promise<void> {
-    return this.write(() => {
-      this.cursor = seq;
+    return this.write((d) => {
+      d.cursor = seq;
     });
   }
 
   /** Runs started but not yet finished. */
   activeRuns(): Array<{ runId: string; sessionId: string }> {
-    return [...this.runs].map(([runId, sessionId]) => ({ runId, sessionId }));
+    return [...this.snap.runs].map(([runId, sessionId]) => ({ runId, sessionId }));
   }
 
   /** Forget a finished run. */
   removeRun(runId: string): Promise<void> {
-    return this.write(() => {
-      this.runs.delete(runId);
+    return this.write((d) => {
+      d.runs.delete(runId);
     });
   }
 
   /** The stored reference for a session. */
   session(id: string): SessionRef | undefined {
-    return this.sessions.get(id);
+    return this.snap.sessions.get(id);
   }
 
   /** Merge `patch` into a session ref; the least recently set session is evicted beyond 10 000. */
   setSession(id: string, patch: Partial<SessionRef>): Promise<void> {
-    return this.write(() => {
-      const prev = this.sessions.get(id);
-      this.sessions.delete(id);
-      const next = { ...prev, ...patch } as SessionRef;
-      this.sessions.set(id, next);
-      while (this.sessions.size > MAX_SESSIONS) this.sessions.delete(this.sessions.keys().next().value as string);
+    return this.write((d) => {
+      const prev = d.sessions.get(id);
+      d.sessions.delete(id);
+      const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+      d.sessions.set(id, { ...prev, ...defined } as SessionRef);
+      while (d.sessions.size > MAX_SESSIONS) d.sessions.delete(d.sessions.keys().next().value as string);
     });
   }
 
-  /** Apply a mutation and persist; writes are serialized, one in flight. */
-  private write(mutate: () => void): Promise<void> {
+  /**
+   * Copy-on-write: mutate a copy, persist it, and only then make it current. On failure memory
+   * stays unchanged and the returned promise rejects. Writes are serialized, one in flight.
+   */
+  private write(mutate: (draft: Snap) => void): Promise<void> {
     const run = this.chain.then(async () => {
-      mutate();
+      const d: Snap = {
+        cursor: this.snap.cursor,
+        recent: [...this.snap.recent],
+        recentSet: new Set(this.snap.recentSet),
+        runs: new Map(this.snap.runs),
+        sessions: new Map(this.snap.sessions),
+      };
+      mutate(d);
       const data = {
         v: 1,
-        commandCursor: this.cursor,
-        recentCommandIds: this.recent,
-        activeRuns: Object.fromEntries(this.runs),
-        sessions: Object.fromEntries(this.sessions),
+        commandCursor: d.cursor,
+        recentCommandIds: d.recent,
+        activeRuns: Object.fromEntries(d.runs),
+        sessions: Object.fromEntries(d.sessions),
       };
       await writeFileAtomic(this.file, JSON.stringify(data));
+      this.snap = d;
     });
     this.chain = run.catch(() => {});
     return run;

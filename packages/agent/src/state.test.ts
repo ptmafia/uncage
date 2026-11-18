@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, readdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -74,5 +74,32 @@ describe('SiteState', () => {
     expect(siteKey('http://localhost:3000/x')).toBe('localhost_3000');
     expect(siteKey('https://Example.COM')).toBe('example.com');
     expect(siteKey('http://[::1]:3000')).toBe('___1__3000');
+  });
+
+  it('a failed write leaves memory unchanged and later commits succeed', async () => {
+    const dir = await tmp();
+    const s = await SiteState.open(dir);
+    await s.commit({ seq: 1, id: 'a' });
+    await rm(join(dir, 'state.json'));
+    await mkdir(join(dir, 'state.json')); // rename onto a directory fails
+    await expect(s.commit({ seq: 2, id: 'b', addRun: { runId: 'r', sessionId: 's' } })).rejects.toThrow();
+    await expect(s.setSession('s', { runtime: 'x' })).rejects.toThrow();
+    expect(s.commandCursor).toBe(1);
+    expect(s.seen('b')).toBe(false);
+    expect(s.activeRuns()).toEqual([]);
+    expect(s.session('s')).toBeUndefined();
+    expect((await readdir(dir)).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+    await rm(join(dir, 'state.json'), { recursive: true });
+    await s.commit({ seq: 2, id: 'b' });
+    const r = await SiteState.open(dir);
+    expect(r.commandCursor).toBe(2);
+    expect(r.seen('a')).toBe(true);
+  });
+
+  it('setSession ignores undefined patch values', async () => {
+    const s = await SiteState.open(await tmp());
+    await s.setSession('s', { runtime: 'x', nativeRef: 'n' });
+    await s.setSession('s', { nativeRef: undefined });
+    expect(s.session('s')).toEqual({ runtime: 'x', nativeRef: 'n' });
   });
 });
