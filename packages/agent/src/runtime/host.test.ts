@@ -63,6 +63,7 @@ async function setup(
     drainMs?: number;
     environment?: RunEnvironment;
     logger?: AgentLogger;
+    origin?: string;
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'uncage-host-'));
@@ -83,6 +84,7 @@ async function setup(
   const host = new RuntimeHost({
     site: 'site1',
     siteKey: 'key1',
+    ...(o.origin !== undefined && { origin: o.origin }),
     registry,
     environment: o.environment ?? env,
     guard: o.guard ?? unrestrictedGrantGuard(),
@@ -174,7 +176,7 @@ describe('RuntimeHost', () => {
     expect(ev[0]?.payload).toEqual({ run: { id: 'r1', sessionId: 's1', prompt: 'top secret prompt' } });
     expect(ev[4]?.payload).toEqual({ runId: 'r1', durationMs: expect.any(Number) });
     expect(h.env.prepared).toEqual([
-      { site: 'site1', siteKey: 'key1', runtime: rt.meta, caps: TEST_CAPABILITIES, sessionId: 's1', runId: 'r1', permission: 'write' },
+      { site: 'site1', siteKey: 'key1', runtime: rt.meta, caps: TEST_CAPABILITIES, sessionId: 's1', runId: 'r1', permission: 'write', skills: ['greet'] },
     ]);
     expect(rt.inputs[0]).toEqual({
       sessionId: 's1',
@@ -540,6 +542,29 @@ describe('RuntimeHost', () => {
     expect(audits[0]).toMatchObject({ site: 'site1', sessionId: 's1', runId: 'r1', grantRef: null, detail: { runtime: 'fake' } });
   });
 
+  it('the guard sees the action target and the site origin; audit and prepare get no target, prepare gets origin and skill names', async () => {
+    const seen: unknown[] = [];
+    const guard: GrantGuard = { check: (_site, action, ctx) => (seen.push({ action, ctx }), { allow: true, grantRef: null }) };
+    const rt = scripted('fake', async function* (_i, ctx) {
+      await ctx.requestApproval({ kind: 'network', title: 'Fetch?', host: 'api.example.com', url: 'https://api.example.com/x', command: 'curl-secret' });
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const h = await setup([rt], { guard, origin: 'https://shop.example' });
+    await h.start({ permission: 'grant', skills: [{ name: 'greet', description: 'Greets', markdown: '# Greet' }] });
+    await h.ended();
+    expect(seen).toContainEqual({
+      action: expect.objectContaining({
+        kind: 'runtimeAction',
+        category: 'network',
+        target: { command: 'curl-secret', host: 'api.example.com', url: 'https://api.example.com/x' },
+      }),
+      ctx: { origin: 'https://shop.example' },
+    });
+    expect(h.env.prepared[0]).toMatchObject({ origin: 'https://shop.example', skills: ['greet'] });
+    const raw = JSON.stringify(await h.auditEntries());
+    for (const secret of ['curl-secret', 'api.example.com']) expect(raw).not.toContain(secret);
+  });
+
   it('approval in grant tier is auto-allowed, audited approval.auto, nothing reported', async () => {
     const answers: string[] = [];
     const rt = scripted('fake', async function* (_i, ctx) {
@@ -611,7 +636,7 @@ describe('RuntimeHost', () => {
       ]);
     }
     expect(answers).toEqual(['deny', 'deny']);
-    expect(seen).toContainEqual({ kind: 'runtimeAction', category: 'shell', sessionId: 's1', runId: 'r1', runtime: 'fake' });
+    expect(seen).toContainEqual({ kind: 'runtimeAction', category: 'shell', sessionId: 's1', runId: 'r1', runtime: 'fake', target: { command: 'rm -rf /' } });
   });
 
   it('a decide denied by the guard resolves deny and is audited deny', async () => {

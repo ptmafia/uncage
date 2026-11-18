@@ -5,8 +5,22 @@ export type GrantAction =
   | { kind: 'command'; op: string; sessionId?: string; runId?: string; runtime?: string; permission?: RunPermission }
   | { kind: 'siteTool'; name: string; sessionId: string; runId: string }
   | { kind: 'approval'; approvalId: string; decision: 'allow' | 'deny'; sessionId: string; runId: string }
-  /** A runtime asks to act (an approval request): `category` is what the action touches. */
-  | { kind: 'runtimeAction'; category: ToolKind; sessionId: string; runId: string; runtime: string };
+  /**
+   * A runtime asks to act (an approval request): `category` is what the action touches; `target`
+   * (when the runtime named it) what exactly, for a grant-backed guard to check against the grant's
+   * shell, files and network rules. Audit entries never carry `target`.
+   */
+  | {
+      kind: 'runtimeAction';
+      category: ToolKind;
+      sessionId: string;
+      runId: string;
+      runtime: string;
+      target?: { command?: string; path?: string; host?: string; url?: string };
+    };
+
+/** What the guard knows about the site besides its name: its origin (`https://shop.example`), when known. */
+export type GrantContext = { origin?: string };
 
 /** The guard's answer. `grantRef` names the grant that decided it (`null` when none applies). */
 export type GrantDecision =
@@ -15,7 +29,7 @@ export type GrantDecision =
 
 /** Decides whether an action is allowed for a site. Phase 4 supplies the real, grant-backed implementation. */
 export interface GrantGuard {
-  check(site: string, action: GrantAction): GrantDecision | Promise<GrantDecision>;
+  check(site: string, action: GrantAction, ctx?: GrantContext): GrantDecision | Promise<GrantDecision>;
   /** Apply a grant update pushed by the hub (shape owned by the implementation). */
   update?(site: string, args: unknown): Promise<void>;
 }

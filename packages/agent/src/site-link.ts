@@ -78,6 +78,16 @@ const shortError = (e: unknown): string => {
 };
 
 /** Resolves after `ms`, or as soon as `signal` aborts. */
+/** `{ origin }` of the site (its hub's URL origin: the hub runs inside the site), or `{}` when unparsable. */
+function originOf(hubUrl: string): { origin?: string } {
+  try {
+    const origin = new URL(hubUrl).origin;
+    return origin === 'null' ? {} : { origin };
+  } catch {
+    return {};
+  }
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
@@ -179,6 +189,7 @@ export class SiteLink {
     this.host = new RuntimeHost({
       site: this.key,
       siteKey: this.key,
+      ...originOf(this.o.site.hubUrl),
       registry: this.o.registry,
       environment: this.o.environment ?? defaultRunEnvironment({ home: this.o.home }),
       guard: this.o.guard,

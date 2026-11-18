@@ -9,11 +9,15 @@ import { runtimeStateDir, siteDir, workspaceDir } from '../paths.js';
 export type PrepareArgs = {
   site: string;
   siteKey: string;
+  /** The site's origin, when known (grants are keyed by it, §6.5). */
+  origin?: string;
   runtime: RuntimeMeta;
   caps: RuntimeCapabilities;
   sessionId: string;
   runId: string;
   permission: RunPermission;
+  /** Names of the skills the run was sent (phase 4 checks them against the grant's `skills`). */
+  skills?: string[];
 };
 
 /**

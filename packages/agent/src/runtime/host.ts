@@ -159,6 +159,8 @@ export class RuntimeHost {
   readonly site: string;
   /** The site's directory key (`siteKey(hubUrl)`). */
   readonly siteKey: string;
+  /** The site's origin (scheme, host, port), when known: grants are keyed by it (§6.5). */
+  readonly origin: string | undefined;
   private readonly registry: RuntimeRegistry;
   private readonly environment: RunEnvironment;
   private readonly guard: GrantGuard;
@@ -185,6 +187,7 @@ export class RuntimeHost {
   constructor(o: {
     site: string;
     siteKey: string;
+    origin?: string;
     registry: RuntimeRegistry;
     environment: RunEnvironment;
     guard: GrantGuard;
@@ -201,6 +204,7 @@ export class RuntimeHost {
   }) {
     this.site = o.site;
     this.siteKey = o.siteKey;
+    this.origin = o.origin;
     this.registry = o.registry;
     this.environment = o.environment;
     this.guard = o.guard;
@@ -250,7 +254,7 @@ export class RuntimeHost {
   ): Promise<GrantDecision> {
     let d: GrantDecision;
     try {
-      d = await this.guard.check(this.site, action);
+      d = await this.guard.check(this.site, action, this.origin !== undefined ? { origin: this.origin } : {});
     } catch (e) {
       this.logger.error('grant guard threw; denying', { error: errMessage(e) });
       d = { allow: false, grantRef: null, code: 'grant_denied', message: 'grant check failed' };
@@ -510,7 +514,9 @@ export class RuntimeHost {
       prepared = await this.environment.prepare({
         site: this.site,
         siteKey: this.siteKey,
+        ...(this.origin !== undefined && { origin: this.origin }),
         runtime: runtime.meta,
+        skills: a.skills.map((s) => s.name),
         caps,
         sessionId: run.sessionId,
         runId: run.runId,
@@ -779,7 +785,16 @@ export class RuntimeHost {
     if (run.ended || run.cancelled) throw abortError();
     const kind = String(req.kind).slice(0, 64);
     const ids = { sessionId: run.sessionId, runId: run.runId };
-    const d = await this.check({ kind: 'runtimeAction', category: req.kind, ...ids, runtime: run.runtime }, ids);
+    const target = {
+      ...(req.command !== undefined && { command: req.command }),
+      ...(req.path !== undefined && { path: req.path }),
+      ...(req.host !== undefined && { host: req.host }),
+      ...(req.url !== undefined && { url: req.url }),
+    };
+    const d = await this.check(
+      { kind: 'runtimeAction', category: req.kind, ...ids, runtime: run.runtime, ...(Object.keys(target).length > 0 && { target }) },
+      ids,
+    );
     if (!d.allow) return 'deny';
     if (run.ended || run.cancelled) throw abortError();
     if (run.permission === 'grant') {
@@ -794,6 +809,8 @@ export class RuntimeHost {
     const detail = {
       ...(req.command !== undefined && { command: req.command }),
       ...(req.path !== undefined && { path: req.path }),
+      ...(req.host !== undefined && { host: req.host }),
+      ...(req.url !== undefined && { url: req.url }),
       ...(req.description !== undefined && { description: req.description }),
     };
     const reported = this.report(run, 'approval.requested', { approval: { id, runId: run.runId, title: req.title, kind, detail } });
