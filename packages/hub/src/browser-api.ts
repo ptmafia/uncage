@@ -2,11 +2,13 @@ import {
   CreateSessionRequestSchema,
   DecisionRequestSchema,
   StartRunRequestSchema,
+  permissionWithin,
   type CancelRunResponse,
   type CreateSessionResponse,
   type DecisionResponse,
   type EventsResponse,
   type HubEvent,
+  type MachineView,
   type MachinesListResponse,
   type SessionsListResponse,
   type StartRunResponse,
@@ -14,15 +16,17 @@ import {
   type ToolDescriptor,
 } from '@uncage/protocol';
 import { z } from 'zod';
+import type { ServedManifest } from './agent-core.js';
 import { decide } from './approvals.js';
 import { publishHints } from './hints.js';
 import { waitForLog, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse, jsonResponse as json, readJson } from './http/errors.js';
-import type { RouteContext, Router } from './http/router.js';
+import type { Router } from './http/router.js';
 import type { Hint } from './ingest.js';
+import type { BrowserAuth } from './pairing.js';
 import type { HubLogger } from './logger.js';
 import { eventStream } from './sse.js';
-import { isTerminalRunState, type HubStore, type HubTx, type RunRecord, type SessionRecord } from './store/types.js';
+import { isTerminalRunState, type HubStore, type HubTx, type MachineRecord, type RunRecord, type SessionRecord } from './store/types.js';
 import type { SiteTool } from './tools.js';
 
 export type BrowserApiDeps = {
@@ -32,6 +36,8 @@ export type BrowserApiDeps = {
   bus: Bus;
   getUser: (req: Request) => Promise<{ id: string } | null>;
   tools: SiteTool[];
+  /** The served manifest: its `maxPermission` caps run permissions (display/precheck; the agent enforces, I4). */
+  served: () => Promise<ServedManifest>;
   longPollMs: number;
   streamMaxMs: number;
   pollIntervalMs: number;
@@ -106,7 +112,7 @@ async function ownSession(t: HubTx, userId: string, sessionId: string): Promise<
  * the body must be declared `application/json`, which a cross-site form cannot send without a CORS
  * preflight, and an `Origin` header, when present, must be the site's own.
  */
-function csrfRefusal(req: Request, publicOrigin: string): Response | null {
+export function csrfRefusal(req: Request, publicOrigin: string): Response | null {
   const mediaType = (req.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
   if (mediaType !== 'application/json') {
     return errorResponse(415, { code: 'invalid_request', message: 'Content-Type must be application/json' });
@@ -118,9 +124,37 @@ function csrfRefusal(req: Request, publicOrigin: string): Response | null {
   return null;
 }
 
+/** The browser route wrapper: POSTs pass `csrfRefusal`, every route needs `getUser`. */
+export function browserAuth(publicOrigin: string, getUser: (req: Request) => Promise<{ id: string } | null>): BrowserAuth {
+  return (fn) => async (ctx) => {
+    if (ctx.req.method === 'POST') {
+      const refused = csrfRefusal(ctx.req, publicOrigin);
+      if (refused) return refused;
+    }
+    const user = await getUser(ctx.req);
+    if (!user) return errorResponse(401, { code: 'unauthorized', message: 'Sign in required' });
+    return fn(ctx, user.id);
+  };
+}
+
+/** A machine as the browser sees it. */
+function machineView(m: MachineRecord, nowMs: number): MachineView {
+  return {
+    id: m.id,
+    name: m.name,
+    os: m.os,
+    lastSeenAt: m.lastSeenAt,
+    online: nowMs - Date.parse(m.lastSeenAt) <= ONLINE_WINDOW_MS,
+    createdAt: m.createdAt,
+    ip: m.connectIp ?? null,
+    connectedVia: m.connectedVia ?? null,
+    ...(m.grantState ? { grant: { state: m.grantState, version: m.grantVersion ?? null, hash: m.grantHash ?? null } } : {}),
+  };
+}
+
 /**
  * Registers the browser API (all routes need `getUser`):
- * `GET /api/machines`, `POST|GET /api/sessions`, `POST /api/sessions/:id/runs`,
+ * `GET /api/machines`, `POST /api/machines/:id/revoke`, `POST|GET /api/sessions`, `POST /api/sessions/:id/runs`,
  * `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`, `GET /api/sessions/:id/events` (SSE or JSON long-poll).
  *
  * Lock order in every transaction: the machine row (taken by `appendCommand`) before any session
@@ -133,17 +167,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
   const tools = deps.tools.map(toolDescriptor);
   const nowIso = () => deps.now().toISOString();
 
-  const authed =
-    (fn: (ctx: RouteContext, userId: string) => Promise<Response>) =>
-    async (ctx: RouteContext): Promise<Response> => {
-      if (ctx.req.method === 'POST') {
-        const refused = csrfRefusal(ctx.req, deps.publicOrigin);
-        if (refused) return refused;
-      }
-      const user = await deps.getUser(ctx.req);
-      if (!user) return errorResponse(401, { code: 'unauthorized', message: 'Sign in required' });
-      return fn(ctx, user.id);
-    };
+  const authed = browserAuth(deps.publicOrigin, deps.getUser);
 
   router.add(
     'GET',
@@ -152,16 +176,28 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
       const now = deps.now().getTime();
       const machines = await store.tx((t) => t.listMachines(userId));
       return json(200, {
-        machines: machines
-          .filter((m) => !m.revokedAt)
-          .map((m) => ({
-            id: m.id,
-            name: m.name,
-            os: m.os,
-            lastSeenAt: m.lastSeenAt,
-            online: now - Date.parse(m.lastSeenAt) <= ONLINE_WINDOW_MS,
-          })),
+        machines: machines.filter((m) => !m.revokedAt).map((m) => machineView(m, now)),
       } satisfies MachinesListResponse);
+    }),
+  );
+
+  router.add(
+    'POST',
+    '/api/machines/:id/revoke',
+    authed(async ({ params }, userId) => {
+      const hints = await store.tx(async (t) => {
+        // The machine row is locked first (lock order), so concurrent revokes see each other.
+        const machine = await t.lockMachine(params.id!);
+        if (!machine || machine.userId !== userId) throw notFound('Machine');
+        if (machine.revokedAt) return [] as Hint[];
+        // The revoke command reaches an agent waiting on its log at once; every later request with
+        // the token is refused 401 machine_revoked.
+        const cmd = await t.appendCommand(machine.id, { id: 'revoke', op: 'revoke', args: { reason: 'revoked from the site' }, at: nowIso() });
+        await t.updateMachine(machine.id, { revokedAt: nowIso() });
+        return [{ log: { kind: 'machine', id: machine.id }, seq: cmd.seq }] as Hint[];
+      });
+      await publishHints(bus, hints, logger);
+      return new Response(null, { status: 204 });
     }),
   );
 
@@ -233,7 +269,16 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
     '/api/sessions/:id/runs',
     authed(async ({ req, params }, userId) => {
       const body = parse(StartRunRequestSchema, await readJson(req, RUN_BODY_BYTES));
-      const permission = body.permission ?? 'write';
+      // Ledger X28: the default is the lower of `write` and the manifest's maximum; an explicit
+      // permission above the maximum is refused here (a precheck; the agent's grant decides, I4).
+      const { maxPermission } = (await deps.served()).manifest;
+      if (body.permission !== undefined && !permissionWithin(body.permission, maxPermission)) {
+        throw new HubHttpError(403, {
+          code: 'grant_denied',
+          message: `Permission ${body.permission} exceeds this site's maximum (${maxPermission})`,
+        });
+      }
+      const permission = body.permission ?? (permissionWithin('write', maxPermission) ? 'write' : maxPermission);
       const at = nowIso();
       const runId = randomId('run_');
       const { run, hints } = await store.tx(async (t) => {

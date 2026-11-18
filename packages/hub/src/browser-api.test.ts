@@ -1,4 +1,4 @@
-import { CommandArgsSchemas, type HubEvent } from '@uncage/protocol';
+import { CommandArgsSchemas, DEFAULT_MANIFEST, manifestHash, type HubEvent } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { registerBrowserRoutes } from './browser-api.js';
@@ -165,8 +165,9 @@ describe('GET /api/machines', () => {
       status: 200,
       json: {
         machines: [
-          { id: 'm1', name: 'laptop', os: 'linux', lastSeenAt: '2026-11-16T11:59:30.000Z', online: true },
-          { id: 'm2', name: 'desk', os: 'darwin', lastSeenAt: '2026-11-16T11:58:00.000Z', online: false },
+          // Machines stored without pairing data (pre-phase-4 rows) show null ip / connectedVia and no grant.
+          { id: 'm1', name: 'laptop', os: 'linux', lastSeenAt: '2026-11-16T11:59:30.000Z', online: true, createdAt: AT, ip: null, connectedVia: null },
+          { id: 'm2', name: 'desk', os: 'darwin', lastSeenAt: '2026-11-16T11:58:00.000Z', online: false, createdAt: AT, ip: null, connectedVia: null },
         ],
       },
     });
@@ -251,7 +252,8 @@ describe('POST /api/sessions/:id/runs', () => {
   it('startRun is idempotent by idempotencyKey', async () => {
     const tool = { name: 'lookup', description: 'Look up an order', input: z.object({ orderId: z.string() }), requiresConfirmation: true, handler: async () => null };
     await hub.close();
-    hub = make({ tools: [tool] });
+    // maxPermission 'grant': the default permission is then `write` (ledger X28).
+    hub = make({ tools: [tool], capabilities: { ...DEFAULT_MANIFEST, tools: ['lookup'], maxPermission: 'grant' } });
     const hints: number[] = [];
     bus.subscribe({ kind: 'machine', id: 'm1' }, (seq) => hints.push(seq));
 
@@ -557,7 +559,7 @@ describe('GET /api/sessions/:id/events', () => {
   it('sends a comment heartbeat while idle', async () => {
     const router = createRouter('/uncage');
     registerBrowserRoutes(router, {
-      store, bus, publicOrigin: 'https://site.test', getUser, tools: [], longPollMs: 50, streamMaxMs: 250, pollIntervalMs: 1000, heartbeatMs: 60, now: () => NOW, logger: silentLogger,
+      store, bus, publicOrigin: 'https://site.test', getUser, tools: [], served: async () => ({ manifest: DEFAULT_MANIFEST, hash: await manifestHash(DEFAULT_MANIFEST) }), longPollMs: 50, streamMaxMs: 250, pollIntervalMs: 1000, heartbeatMs: 60, now: () => NOW, logger: silentLogger,
     });
     const r = req('GET', '/api/sessions/s1/events', { headers: { accept: 'text/event-stream' } });
     const m = router.match(r);

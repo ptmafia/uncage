@@ -99,6 +99,16 @@ describe('toNodeHandler', () => {
     expect(nexted).toBe(1);
   });
 
+  it('passes the root /.well-known/uncage to the hub; a null answer goes to next()', async () => {
+    let nexted = 0;
+    const url = await serve(async (req) => (new URL(req.url).pathname === '/.well-known/uncage' && req.method === 'GET' ? Response.json({ hub: 'h' }) : null), () => void nexted++);
+    const res = await get(`${url}/.well-known/uncage`);
+    expect(await readAll(res)).toBe('{"hub":"h"}');
+    const post = await get(`${url}/.well-known/uncage`, { method: 'POST', body: 'x' });
+    expect(post.statusCode).toBe(299);
+    expect(nexted).toBe(1);
+  });
+
   it('leaves the body of a non-hub POST to next() middleware', async () => {
     let handled = 0;
     const handler = toNodeHandler({ handle: async () => (handled++, null), basePath: '/uncage' });

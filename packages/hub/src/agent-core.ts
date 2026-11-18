@@ -2,8 +2,11 @@ import {
   MAX_REPORTS,
   AgentHelloRequestSchema,
   AgentReportsRequestSchema,
+  GrantStatusSchema,
   PROTOCOL,
   negotiate,
+  type CapabilityManifest,
+  type GrantStatus,
   type AgentCommandsResponse,
   type AgentHelloResponse,
   type AgentReportsResponse,
@@ -11,11 +14,11 @@ import {
   type ProtocolRange,
 } from '@uncage/protocol';
 import { z } from 'zod';
-import { machineByToken } from './auth.js';
+import { resolveMachineToken, type MachineAuth } from './auth.js';
 import { waitForLog, type Bus } from './bus/index.js';
 import { HubHttpError } from './http/errors.js';
 import { publishHints } from './hints.js';
-import { ingest } from './ingest.js';
+import { ingest, type Hint } from './ingest.js';
 import type { HubLogger } from './logger.js';
 import type { HubStore, HubTx, MachineRecord } from './store/types.js';
 import type { ToolRunner } from './tools.js';
@@ -28,19 +31,40 @@ export type AgentApiDeps = {
   now: () => Date;
   logger: HubLogger;
   toolRunner: ToolRunner;
+  /** The manifest the hub serves and its hash (computed once). */
+  served: () => Promise<ServedManifest>;
   /** Aborted when the hub closes: open long-polls end at once. */
   closeSignal?: AbortSignal;
 };
+
+/** The site's capability manifest and its `manifestHash`. */
+export type ServedManifest = { manifest: CapabilityManifest; hash: string };
 
 /**
  * The agent operations, independent of transport (HTTP routes and the WebSocket channel both call
  * these). Request errors are thrown as `HubHttpError` carrying the HTTP status of the operation.
  */
 export type AgentCore = {
-  /** Resolves a machine token to a live machine (null = missing, unknown or revoked) and touches presence. */
-  authenticate(token: string | null): Promise<MachineRecord | null>;
-  /** `body` is the hello request body (validated here). 409 when no protocol version is shared. */
+  /**
+   * Resolves a machine token to a live machine and touches presence; otherwise the 401 body to refuse
+   * it with (`machine_revoked` for a revoked machine, else `unauthorized`).
+   */
+  authenticate(token: string | null): Promise<MachineAuth>;
+  /**
+   * `body` is the hello request body (validated here). 409 when no protocol version is shared. Records
+   * the agent's `grant` when present (see `grant`); the answer carries the served manifest's version and hash.
+   */
   hello(m: MachineRecord, body: unknown): Promise<AgentHelloResponse>;
+  /** The manifest the hub serves (`GET /agent/manifest`). */
+  manifest(): Promise<{ manifest: CapabilityManifest; manifestHash: string }>;
+  /**
+   * Records what the agent holds for this site (display only, I4). When its hash differs from the
+   * served manifest's, appends `grantUpdate { version, hash }` to the machine's command log, once per
+   * served hash (command id `grant:<hash>`, ledger X8).
+   */
+  grant(m: MachineRecord, body: unknown): Promise<void>;
+  /** The agent disconnects itself: the machine is revoked and its token stops working. */
+  revoke(m: MachineRecord): Promise<void>;
   /**
    * Commands after `after`, waiting up to `longPollMs`; `[]` on timeout, `signal` abort or hub close.
    * A `startRun` whose run is no longer `queued` is marked `stale: true` (see `markStale`).
@@ -75,6 +99,22 @@ async function markStale(t: HubTx, commands: Command[]): Promise<Command[]> {
   return out;
 }
 
+/** A reported grant; the hash is the agent's, bounded so it cannot bloat the machine row. */
+const ReportedGrantSchema = GrantStatusSchema.extend({ hash: z.string().max(128).nullable() });
+
+/** Records `grant` on the machine row and enqueues `grantUpdate` when it is not the served manifest. */
+async function recordGrant(t: HubTx, machineId: string, grant: GrantStatus, served: ServedManifest, at: string): Promise<Hint[]> {
+  await t.updateMachine(machineId, { grantState: grant.state, grantVersion: grant.version, grantHash: grant.hash });
+  if (grant.hash === served.hash) return [];
+  const cmd = await t.appendCommand(machineId, {
+    id: `grant:${served.hash}`,
+    op: 'grantUpdate',
+    args: { version: served.manifest.version, hash: served.hash },
+    at,
+  });
+  return [{ log: { kind: 'machine', id: machineId }, seq: cmd.seq }];
+}
+
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const r = schema.safeParse(value);
   if (!r.success) throw new HubHttpError(400, { code: 'invalid_request', message: z.prettifyError(r.error) });
@@ -88,11 +128,11 @@ export function createAgentCore(deps: AgentApiDeps): AgentCore {
 
   return {
     async authenticate(token) {
-      const machine = await machineByToken(token, store);
-      if (!machine) return null;
+      const auth = await resolveMachineToken(token, store);
+      if (!('machine' in auth)) return auth;
       // Presence first, in its own short tx (machine row only), so refused requests still count as seen.
-      await store.tx((t) => t.touchMachine(machine.id, nowIso(), TOUCH_INTERVAL_MS));
-      return machine;
+      await store.tx((t) => t.touchMachine(auth.machine.id, nowIso(), TOUCH_INTERVAL_MS));
+      return auth;
     },
 
     async hello(machine, body) {
@@ -106,19 +146,43 @@ export function createAgentCore(deps: AgentApiDeps): AgentCore {
           details: { hub: PROTOCOL, agent },
         });
       }
-      const out = await store.tx(async (t) => {
+      const grant = hello.grant === undefined ? undefined : parse(ReportedGrantSchema, hello.grant);
+      const served = await deps.served();
+      const { hints, ...out } = await store.tx(async (t) => {
         await t.updateMachine(machine.id, {
           protocol,
           agentVersion: field(hello.agentVersion),
           name: field(hello.name),
           os: field(hello.os),
         });
+        const hints = grant ? await recordGrant(t, machine.id, grant, served, nowIso()) : [];
         return {
+          hints,
           reportCursor: await t.getReportCursor(machine.id),
           commandCursorHint: await t.lastCommandSeq(machine.id),
         };
       });
-      return { protocol, ...out };
+      await publishHints(bus, hints, logger);
+      return { protocol, ...out, manifest: { version: served.manifest.version, hash: served.hash } };
+    },
+
+    async manifest() {
+      const served = await deps.served();
+      return { manifest: served.manifest, manifestHash: served.hash };
+    },
+
+    async grant(machine, body) {
+      const grant = parse(ReportedGrantSchema, body);
+      const served = await deps.served();
+      const hints = await store.tx((t) => recordGrant(t, machine.id, grant, served, nowIso()));
+      await publishHints(bus, hints, logger);
+    },
+
+    async revoke(machine) {
+      await store.tx(async (t) => {
+        const m = await t.lockMachine(machine.id);
+        if (m && !m.revokedAt) await t.updateMachine(machine.id, { revokedAt: nowIso() });
+      });
     },
 
     async commands(machine, after, signal) {

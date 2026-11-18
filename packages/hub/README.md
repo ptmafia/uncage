@@ -49,7 +49,9 @@ server.listen(3000);
 `toNodeHandler(hub, opts?)` returns `(req, res, next?)`. It streams responses chunk by chunk (SSE
 flushes per event) and aborts the request's signal when the client disconnects. Only paths outside
 `hub.basePath` go to `next()` when given, as Express/Connect middleware (else they answer 404); every
-path under `basePath` is the hub's, and one it does not know gets the hub's 404. It routes on
+path under `basePath` is the hub's, and one it does not know gets the hub's 404, except the two site
+pages the hub leaves to you (`<basePath>/pair`, `<basePath>/machines/:id/disconnect`), which go to
+`next()`. `GET /.well-known/uncage` is answered by the hub too. It routes on
 `req.originalUrl` when present, so a mount prefix is not a problem. Mount it before body parsers: the
 hub reads the raw body itself. If a parser (e.g. `express.json()`) already consumed it, the body is
 rebuilt from `req.body` as a fallback (parsed JSON is re-serialized). `opts.logger` (default: the
@@ -88,10 +90,46 @@ Request and response bodies are exported as Zod schemas and types from `@uncage/
 
 ## Browser API
 
-`GET /api/machines`, `POST|GET /api/sessions`, `POST /api/sessions/:id/runs`,
-`POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`, `GET /api/sessions/:id/events`.
-Every route calls `getUser`. POSTs must be `content-type: application/json`, and a present `Origin`
-must be the origin of `publicUrl`.
+`GET /api/machines`, `POST /api/machines/:id/revoke`, `POST|GET /api/sessions`,
+`POST /api/sessions/:id/runs`, `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`,
+`GET /api/sessions/:id/events`, and the pairing routes below. Every route calls `getUser`. POSTs must
+be `content-type: application/json`, and a present `Origin` must be the origin of `publicUrl`.
+
+A run's permission defaults to the lower of `write` and the manifest's `maxPermission`; an explicit
+permission above `maxPermission` is refused 403 `grant_denied`. This is a precheck only: the agent
+checks every run against the grant its user confirmed on that computer.
+
+## Capabilities, pairing and revoke
+
+`createHub({ capabilities })` declares what the site may do on a user's computer (spec §6.1). The
+default is `DEFAULT_MANIFEST` (read-only, no shell, no network beyond the site) with `tools` set to
+the names of your site tools. Agents get it at pairing and from `GET <base>/agent/manifest`, show it
+to the user, and enforce only what was confirmed locally. Hello answers the served `{ version, hash }`;
+when an agent reports a grant with another hash (`hello.grant` or `POST <base>/agent/grant`), the hub
+queues one `grantUpdate` command per manifest hash. `GET /api/machines` shows each machine's
+reported grant, how it paired (`connectedVia`) and its source IP.
+
+Pairing is started by a signed-in user and completed on the computer (spec §6.5):
+
+- **Loopback.** `uncage connect https://your.site` opens your pair page (`pairPageUrl`, default
+  `<origin><basePath>/pair`) with `challenge`, `callback` (`http://127.0.0.1:<port>/cb` only) and
+  `state`. The page calls `GET <base>/api/pair?…` (origin and manifest to show) and, on the user's
+  click, `POST <base>/api/pair/approve`, then navigates to the returned `redirect`. The agent
+  exchanges the one-time code with its PKCE verifier at `POST <base>/agent/pair/exchange`.
+- **Headless.** `POST <base>/api/pair/tickets` returns a single-use ticket (10 minutes, bound to the
+  user) and the command `uncage connect <origin> --ticket uct_…`, with the warning to show next to it.
+  The computer redeems it at `POST <base>/agent/pair/ticket`.
+
+Codes, tickets and machine tokens are 256-bit random values stored only as SHA-256 hashes. After
+either exchange `onMachineConnected({ userId, machine: { id, name, os, ip }, via, at, disconnectUrl })`
+runs in the background: notify the user there. `clientIp(req)` supplies the IP (the hub never reads
+`X-Forwarded-For` by itself); when it returns one, the two exchange routes allow 10 attempts per
+minute per IP. `GET /.well-known/uncage` (at the site root, and under `basePath`) answers
+`{ hub, pairPage }`.
+
+`POST <base>/api/machines/:id/revoke` (the owner) and `POST <base>/agent/revoke` (the agent itself)
+revoke a machine: a `revoke` command reaches a waiting agent, and its token is then refused 401
+`machine_revoked` (the WebSocket closes 4401).
 
 ## Site tools
 

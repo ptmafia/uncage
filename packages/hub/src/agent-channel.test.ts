@@ -1,4 +1,4 @@
-import { AGENT_WS_CLOSE, PROTOCOL } from '@uncage/protocol';
+import { AGENT_WS_CLOSE, DEFAULT_MANIFEST, PROTOCOL, manifestHash } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAX_CHANNEL_INFLIGHT, type AgentChannel } from './agent-channel.js';
 import { memoryBus, type Bus } from './bus/index.js';
@@ -80,7 +80,7 @@ describe('hub.agentChannel', () => {
       }),
     ))!;
     const http = (await res.json()) as Record<string, unknown>;
-    expect(http).toEqual({ protocol: [1, 0], reportCursor: 3, commandCursorHint: 1 });
+    expect(http).toEqual({ protocol: [1, 0], reportCursor: 3, commandCursorHint: 1, manifest: { version: 1, hash: await manifestHash(DEFAULT_MANIFEST) } });
     expect(welcome).toEqual({ v: [1, 0], t: 'welcome', id: 'h1', ...http });
     expect(await store.tx((t) => t.getMachine('m1'))).toMatchObject({ name: 'laptop', os: 'linux', agentVersion: '1.2.3' });
   });
@@ -181,7 +181,7 @@ describe('hub.agentChannel', () => {
     await hello(ch);
     await store.tx((t) => t.updateMachine('m1', { revokedAt: NOW.toISOString() }));
     const r = await send(ch, { v: V, t: 'pull', id: 'p1', after: 0 });
-    expect(r).toMatchObject({ t: 'error', id: 'p1', status: 401, error: { code: 'unauthorized' } });
+    expect(r).toMatchObject({ t: 'error', id: 'p1', status: 401, error: { code: 'machine_revoked' } });
     expect(await closedWithin(ch)).toMatchObject({ code: AGENT_WS_CLOSE.revoked });
   });
 

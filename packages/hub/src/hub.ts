@@ -1,14 +1,19 @@
+import { CapabilityManifestSchema, DEFAULT_MANIFEST, manifestHash, type CapabilityManifest } from '@uncage/protocol';
+import { z } from 'zod';
 import { registerAgentRoutes } from './agent-api.js';
 import { createAgentChannel, type AgentChannel } from './agent-channel.js';
-import { createAgentCore, type AgentCore } from './agent-core.js';
-import { bearerToken } from './auth.js';
-import { registerBrowserRoutes } from './browser-api.js';
+import { createAgentCore, type AgentCore, type ServedManifest } from './agent-core.js';
+import { UNAUTHORIZED, bearerToken } from './auth.js';
+import { browserAuth, registerBrowserRoutes } from './browser-api.js';
 import { memoryBus, pollBus, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse } from './http/errors.js';
 import { createRouter } from './http/router.js';
 import { silentLogger, type HubLogger } from './logger.js';
+import { discoveryResponse, registerPairingRoutes, type MachineConnectedEvent } from './pairing.js';
 import type { HubStore } from './store/types.js';
 import { createToolRunner, type SiteTool } from './tools.js';
+
+export type { MachineConnectedEvent } from './pairing.js';
 
 export type HubOptions = {
   /**
@@ -41,6 +46,32 @@ export type HubOptions = {
   waitUntil?: (p: Promise<unknown>) => void;
   /** Receives what the hub tolerated (skipped agent reports, failed bus hints). Default: silent. */
   logger?: HubLogger;
+  /**
+   * What this site may do on a connected computer (spec §6.1); agents confirm it locally and enforce
+   * it (I4). Default: `DEFAULT_MANIFEST` with `tools` = the names of `tools`. Raising `version` (or
+   * changing anything) makes every agent ask its user again.
+   */
+  capabilities?: CapabilityManifest;
+  /**
+   * The site page where a signed-in user approves a loopback pairing (it calls `GET /api/pair` and
+   * `POST /api/pair/approve`). Default `<publicUrl origin><basePath>/pair`: the hub leaves that path
+   * (and `<basePath>/machines/:id/disconnect`) to the site, so `handle` returns null for them.
+   */
+  pairPageUrl?: string;
+  /** Link in the post-connect notice. Default `<pairPageUrl origin><basePath>/machines/<id>/disconnect`. */
+  disconnectUrl?: (machineId: string) => string;
+  /**
+   * Called (in the background) after a computer paired with a user's account, by loopback or ticket:
+   * notify the user ("a computer just connected to your account; not you? disconnect"). Failures are
+   * logged and do not fail the pairing.
+   */
+  onMachineConnected?: (e: MachineConnectedEvent) => void | Promise<void>;
+  /**
+   * The client IP of a request (shown on the machine and in the notice, and the key of the pairing
+   * exchange rate limit). Default: unknown (`null`): the hub never trusts `X-Forwarded-For` itself;
+   * return it from here only when your proxy sets it.
+   */
+  clientIp?: (req: Request) => string | null;
 };
 
 export type Hub = {
@@ -56,7 +87,7 @@ export type Hub = {
    * token; 503 (`retry-after: 1`) while the hub is closing. Does not check the request path.
    */
   agentChannel(req: Request): Promise<AgentChannel | Response>;
-  /** Resolves when all background work started so far (site tool calls) has settled. */
+  /** Resolves when all background work started so far (site tool calls, connection notices) has settled. */
   idle(): Promise<void>;
   /**
    * Ends open long-polls, SSE streams and agent channels (`1001`), waits (up to 5 s in all) for agent
@@ -81,9 +112,37 @@ export function hubTimings(opts: Pick<HubOptions, 'longPollMs' | 'streamMaxMs' |
   };
 }
 
+/** The validated manifest to serve; the hash covers the value exactly as given (ledger X24). */
+function servedManifest(opts: HubOptions): () => Promise<ServedManifest> {
+  const manifest: CapabilityManifest = opts.capabilities
+    ? structuredClone(opts.capabilities)
+    : { ...DEFAULT_MANIFEST, tools: (opts.tools ?? []).map((t) => t.name) };
+  const r = CapabilityManifestSchema.safeParse(manifest);
+  if (!r.success) throw new Error(`createHub: invalid capabilities: ${z.prettifyError(r.error)}`);
+  let served: Promise<ServedManifest> | undefined;
+  return () => (served ??= manifestHash(manifest).then((hash) => ({ manifest, hash })));
+}
+
+const split = (p: string): string[] => p.split('/').filter(Boolean);
+
 export function createHub(opts: HubOptions): Hub {
   const basePath = (opts.basePath ?? '/uncage').replace(/\/+$/, '');
   const { store } = opts;
+  const served = servedManifest(opts);
+  const publicOrigin = new URL(opts.publicUrl).origin;
+  const hubUrl = `${publicOrigin}${basePath}`;
+  const pairPageUrl = opts.pairPageUrl ?? `${publicOrigin}${basePath}/pair`;
+  const pairPageOrigin = new URL(pairPageUrl).origin;
+  const disconnectUrl = opts.disconnectUrl ?? ((id: string) => `${pairPageOrigin}${basePath}/machines/${encodeURIComponent(id)}/disconnect`);
+  const discovery = { hub: hubUrl, pairPage: pairPageUrl };
+  const baseParts = split(basePath);
+  /** `<basePath>/pair` and `<basePath>/machines/:id/disconnect` are the site's pages (ledger X26). */
+  const isSitePage = (pathname: string): boolean => {
+    const parts = split(pathname);
+    if (baseParts.some((s, i) => parts[i] !== s)) return false;
+    const rest = parts.slice(baseParts.length);
+    return (rest.length === 1 && rest[0] === 'pair') || (rest.length === 3 && rest[0] === 'machines' && rest[2] === 'disconnect');
+  };
 
   let bus: Bus;
   let ownsBus = false;
@@ -126,7 +185,29 @@ export function createHub(opts: HubOptions): Hub {
     p.then(done, done);
     return p;
   };
-  const core = createAgentCore({ store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, closeSignal: closing.signal });
+  // Background work besides tool calls (connection notices): idle() and close() wait for it.
+  const background = new Set<Promise<unknown>>();
+  const notify = (e: MachineConnectedEvent) => {
+    const hook = opts.onMachineConnected;
+    if (!hook) return;
+    const p = (async () => hook(e))().catch((error: unknown) =>
+      logger.warn('uncage hub: onMachineConnected failed', { machineId: e.machine.id, error: String(error) }),
+    );
+    background.add(p);
+    void p.then(() => background.delete(p));
+    track(p);
+    opts.waitUntil?.(p);
+  };
+  const clientIp = (req: Request): string | null => {
+    try {
+      return opts.clientIp?.(req) || null;
+    } catch (e) {
+      logger.warn('uncage hub: clientIp failed', { error: String(e) });
+      return null;
+    }
+  };
+
+  const core = createAgentCore({ store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, served, closeSignal: closing.signal });
   /** A hello or reports that arrives once close() has begun is refused (503): it would not be waited for. */
   const open = () => {
     if (closing.signal.aborted) throw new HubHttpError(503, { code: 'internal', message: 'The hub is closing; retry shortly' });
@@ -136,14 +217,24 @@ export function createHub(opts: HubOptions): Hub {
     hello: async (m, body) => (open(), track(core.hello(m, body))),
     commands: (m, after, signal) => track(core.commands(m, after, signal)),
     reports: async (m, body) => (open(), track(core.reports(m, body))),
+    manifest: () => core.manifest(),
+    grant: async (m, body) => (open(), track(core.grant(m, body))),
+    revoke: (m) => track(core.revoke(m)),
   };
   registerAgentRoutes(router, agentCore);
+  router.add('GET', '/.well-known/uncage', async () => discoveryResponse(discovery));
+  registerPairingRoutes(
+    router,
+    { store, publicOrigin, hubUrl, served, clientIp, disconnectUrl, notify, now },
+    browserAuth(publicOrigin, opts.getUser),
+  );
   registerBrowserRoutes(router, {
     store,
-    publicOrigin: new URL(opts.publicUrl).origin,
+    publicOrigin,
     bus,
     getUser: opts.getUser,
     tools: opts.tools ?? [],
+    served,
     longPollMs,
     streamMaxMs,
     pollIntervalMs,
@@ -157,6 +248,10 @@ export function createHub(opts: HubOptions): Hub {
     basePath,
     logger,
     async handle(req) {
+      const { pathname } = new URL(req.url);
+      // Discovery lives at the site root too, whatever the basePath.
+      if (pathname === '/.well-known/uncage' && req.method === 'GET') return discoveryResponse(discovery);
+      if (isSitePage(pathname)) return null;
       const m = router.match(req);
       if (!m.inBase) return null;
       if (!m.handler) {
@@ -180,14 +275,18 @@ export function createHub(opts: HubOptions): Hub {
       };
       if (closing.signal.aborted) return retry();
       const token = bearerToken(req);
-      const machine = await agentCore.authenticate(token);
-      if (!machine || !token) return errorResponse(401, { code: 'unauthorized', message: 'Missing or invalid machine token' });
+      const auth = await agentCore.authenticate(token);
+      if (!('machine' in auth) || !token) return errorResponse(401, 'refused' in auth ? auth.refused : UNAUTHORIZED);
+      const { machine } = auth;
       if (closing.signal.aborted) return retry();
       const channel = createAgentChannel({ core: agentCore, machineId: machine.id, token, machine, closeSignal: closing.signal, logger });
       track(channel.closed);
       return channel;
     },
-    idle: () => toolRunner.idle(),
+    async idle() {
+      await Promise.allSettled([...background]);
+      await toolRunner.idle();
+    },
     async close() {
       closing.abort();
       let timer: ReturnType<typeof setTimeout> | undefined;

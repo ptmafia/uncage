@@ -109,8 +109,9 @@ export type NodeHandlerOptions = {
  * Adapts the hub's Fetch handler to Node: builds a `Request` (streamed body; its `signal` aborts when
  * the client disconnects) and streams the `Response` back chunk by chunk, so SSE flushes per event.
  * A path outside `basePath` goes to `next()` when given (Express/Connect middleware), else answers
- * 404; its request body is left unread for the next handler. Paths under `basePath` are always the
- * hub's (an unknown one answers the hub's 404). Mount it before body parsers: a body a parser already
+ * 404; its request body is left unread for the next handler. Paths under `basePath` are the hub's (an
+ * unknown one answers the hub's 404), except the site pages the hub leaves alone (`handle` returns
+ * null: they go to `next()` too). `/.well-known/uncage` is offered to the hub as well. Mount it before body parsers: a body a parser already
  * consumed is rebuilt from `req.body` as a fallback (parsed JSON is re-serialized).
  */
 export function toNodeHandler(
@@ -122,6 +123,8 @@ export function toNodeHandler(
     void handle(hub, req, res, logger, next);
   };
 }
+
+const WELL_KNOWN = '/.well-known/uncage';
 
 const notOurs = (res: ServerResponse, next?: () => void) => {
   if (next) next();
@@ -143,7 +146,8 @@ async function handle(
   } catch {
     pathname = '';
   }
-  if (!inBase(pathname, hub.basePath)) {
+  // The hub also answers site discovery at the root (`GET /.well-known/uncage`), whatever its basePath.
+  if (!inBase(pathname, hub.basePath) && pathname !== WELL_KNOWN) {
     notOurs(res, next);
     return;
   }

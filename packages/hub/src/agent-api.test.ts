@@ -1,4 +1,4 @@
-import { PROTOCOL } from '@uncage/protocol';
+import { DEFAULT_MANIFEST, PROTOCOL, manifestHash } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryBus, type Bus } from './bus/index.js';
 import { createHub, type Hub, type HubOptions } from './hub.js';
@@ -56,7 +56,8 @@ describe('POST /agent/hello', () => {
       await t.advanceReportCursor('m1', 0, 7);
     });
     const ok = await call('POST', '/agent/hello', helloBody({ min: [1, 0], max: [1, 5] }));
-    expect(ok).toEqual({ status: 200, json: { protocol: [1, 0], reportCursor: 7, commandCursorHint: 1 } });
+    const manifest = { version: DEFAULT_MANIFEST.version, hash: await manifestHash(DEFAULT_MANIFEST) };
+    expect(ok).toEqual({ status: 200, json: { protocol: [1, 0], reportCursor: 7, commandCursorHint: 1, manifest } });
     const m = await store.tx((t) => t.getMachine('m1'));
     expect(m).toMatchObject({ name: 'laptop', os: 'linux', agentVersion: '1.2.3', protocol: [1, 0], lastSeenAt: NOW.toISOString() });
 
@@ -315,7 +316,8 @@ describe('machine auth', () => {
     ] as const) {
       const r = await call(method, path, body);
       expect(r.status).toBe(401);
-      expect(r.json.code).toBe('unauthorized');
+      // Ledger X10: only a revoked machine is told `machine_revoked` (the agent then drops the site).
+      expect(r.json.code).toBe('machine_revoked');
     }
     expect(await store.tx((t) => t.getReportCursor('m1'))).toBe(0);
   });

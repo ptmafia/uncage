@@ -151,11 +151,12 @@ export function createAgentChannel(opts: AgentChannelOptions): AgentChannel {
   async function dispatch(frame: AgentFrame): Promise<Reply> {
     const fresh = frame.t === 'hello' ? connectAuth : null;
     connectAuth = null;
-    const machine = fresh ?? (await core.authenticate(token));
-    if (!machine) {
+    const auth = fresh ? { machine: fresh } : await core.authenticate(token);
+    if (!('machine' in auth)) {
       end(AGENT_WS_CLOSE.revoked, 'machine token revoked');
-      return error(401, { code: 'unauthorized', message: 'Missing or invalid machine token' }, frame.id);
+      return error(401, auth.refused, frame.id);
     }
+    const { machine } = auth;
     switch (frame.t) {
       case 'hello': {
         try {

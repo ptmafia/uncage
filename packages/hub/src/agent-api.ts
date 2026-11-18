@@ -9,6 +9,8 @@ export { MAX_HELLO_FIELD_CHARS, type AgentApiDeps } from './agent-core.js';
 
 /** Largest accepted hello body (HTTP). */
 export const MAX_HELLO_BODY_BYTES = 64 * 1024;
+/** Largest accepted `POST /agent/grant` body. */
+const GRANT_BODY_BYTES = 4 * 1024;
 
 /** `GET /agent/commands?after=` must be a non-negative safe integer written in plain digits. */
 function parseAfter(url: URL): number {
@@ -21,16 +23,18 @@ function parseAfter(url: URL): number {
 }
 
 /**
- * Registers `POST /agent/hello`, `GET /agent/commands` and `POST /agent/reports` (machine token auth):
- * thin HTTP wrappers over the agent core that add body-size limits and query parsing.
+ * Registers `POST /agent/hello`, `GET /agent/commands`, `POST /agent/reports`, `GET /agent/manifest`,
+ * `POST /agent/grant` and `POST /agent/revoke` (machine token auth): thin HTTP wrappers over the agent
+ * core that add body-size limits and query parsing. A revoked machine's token is refused 401
+ * `machine_revoked`; a missing or unknown one 401 `unauthorized`.
  */
 export function registerAgentRoutes(router: Router, core: AgentCore): void {
   const authed =
     (fn: (ctx: RouteContext, machine: MachineRecord) => Promise<Response>) =>
     async (ctx: RouteContext): Promise<Response> => {
-      const machine = await core.authenticate(bearerToken(ctx.req));
-      if (!machine) return errorResponse(401, { code: 'unauthorized', message: 'Missing or invalid machine token' });
-      return fn(ctx, machine);
+      const auth = await core.authenticate(bearerToken(ctx.req));
+      if (!('machine' in auth)) return errorResponse(401, auth.refused);
+      return fn(ctx, auth.machine);
     };
 
   router.add(
@@ -49,5 +53,29 @@ export function registerAgentRoutes(router: Router, core: AgentCore): void {
     'POST',
     '/agent/reports',
     authed(async ({ req }, machine) => json(200, await core.reports(machine, await readJson(req, MAX_REPORTS_BODY_BYTES)))),
+  );
+
+  router.add(
+    'GET',
+    '/agent/manifest',
+    authed(async () => json(200, await core.manifest())),
+  );
+
+  router.add(
+    'POST',
+    '/agent/grant',
+    authed(async ({ req }, machine) => {
+      await core.grant(machine, await readJson(req, GRANT_BODY_BYTES));
+      return new Response(null, { status: 204 });
+    }),
+  );
+
+  router.add(
+    'POST',
+    '/agent/revoke',
+    authed(async (_ctx, machine) => {
+      await core.revoke(machine);
+      return new Response(null, { status: 204 });
+    }),
   );
 }

@@ -9,6 +9,7 @@ export {
   type HubTx,
   type MachinePatch,
   type MachineRecord,
+  type PairCodeRecord,
   type RunRecord,
   type RunState,
   type SessionPatch,
@@ -16,12 +17,13 @@ export {
   type SessionStatus,
   type SqlClient,
   type SqlPool,
+  type TicketTake,
   type ToolCallOutcome,
   type ToolCallRecord,
   type ToolCallState,
 } from './store/types.js';
 export { memoryBus, pollBus, postgresBus, waitForLog, type Bus, type LogRef, type PgListen } from './bus/index.js';
-export { createHub, type Hub, type HubOptions } from './hub.js';
+export { createHub, type Hub, type HubOptions, type MachineConnectedEvent } from './hub.js';
 export type { AgentChannel } from './agent-channel.js';
 export type { AgentCore } from './agent-core.js';
 export type { HubLogger } from './logger.js';
