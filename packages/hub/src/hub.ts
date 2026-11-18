@@ -1,4 +1,7 @@
 import { registerAgentRoutes } from './agent-api.js';
+import { createAgentChannel, type AgentChannel } from './agent-channel.js';
+import { createAgentCore } from './agent-core.js';
+import { bearerToken } from './auth.js';
 import { registerBrowserRoutes } from './browser-api.js';
 import { memoryBus, pollBus, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse } from './http/errors.js';
@@ -41,11 +44,19 @@ export type HubOptions = {
 };
 
 export type Hub = {
+  /** The normalized base path every hub route lives under, e.g. `/uncage` (no trailing slash). */
+  basePath: string;
   /** null = not a hub route. */
   handle(req: Request): Promise<Response | null>;
+  /**
+   * Opens an agent channel (the WebSocket transport's frame handler) for the machine whose token is
+   * in `Authorization: Bearer`. Answers a `Response` instead: 401 for a missing, unknown or revoked
+   * token; 503 (`retry-after: 1`) while the hub is closing. Does not check the request path.
+   */
+  agentChannel(req: Request): Promise<AgentChannel | Response>;
   /** Resolves when all background work started so far (site tool calls) has settled. */
   idle(): Promise<void>;
-  /** Ends open long-polls and SSE streams, waits (up to 5 s) for background work, then stops the hub's own bus. */
+  /** Ends open long-polls, SSE streams and agent channels (`1001`), waits (up to 5 s) for background work, then stops the hub's own bus. */
   close(): Promise<void>;
 };
 
@@ -101,7 +112,8 @@ export function createHub(opts: HubOptions): Hub {
   });
 
   const router = createRouter(basePath);
-  registerAgentRoutes(router, { store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, closeSignal: closing.signal });
+  const agentCore = createAgentCore({ store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, closeSignal: closing.signal });
+  registerAgentRoutes(router, agentCore);
   registerBrowserRoutes(router, {
     store,
     publicOrigin: new URL(opts.publicUrl).origin,
@@ -118,6 +130,7 @@ export function createHub(opts: HubOptions): Hub {
   });
 
   return {
+    basePath,
     async handle(req) {
       const m = router.match(req);
       if (!m.inBase) return null;
@@ -133,6 +146,19 @@ export function createHub(opts: HubOptions): Hub {
         logger.warn('uncage hub: request failed', { method: req.method, url: req.url, error: String(e) });
         return errorResponse(500, { code: 'internal', message: 'Internal error' });
       }
+    },
+    async agentChannel(req) {
+      const retry = () => {
+        const res = errorResponse(503, { code: 'internal', message: 'The hub is closing; retry shortly' });
+        res.headers.set('retry-after', '1');
+        return res;
+      };
+      if (closing.signal.aborted) return retry();
+      const token = bearerToken(req);
+      const machine = await agentCore.authenticate(token);
+      if (!machine || !token) return errorResponse(401, { code: 'unauthorized', message: 'Missing or invalid machine token' });
+      if (closing.signal.aborted) return retry();
+      return createAgentChannel({ core: agentCore, machineId: machine.id, token, closeSignal: closing.signal, logger });
     },
     idle: () => toolRunner.idle(),
     async close() {
