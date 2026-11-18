@@ -220,7 +220,7 @@ export const StartRunRequestSchema = z.looseObject({
   attachments: z.array(z.string().min(1)).max(MAX_RUN_ATTACHMENTS).optional(),
 });
 export type StartRunRequest = { prompt: string; permission?: RunPermission; idempotencyKey: string; attachments?: string[] };
-/** `PATCH /api/sessions/:id/settings` body; `null` clears a setting. */
+/** `POST /api/sessions/:id/settings` body; `null` clears a setting. */
 export const UpdateSettingsRequestSchema = z.looseObject({
   settings: z.looseObject({
     model: z.string().nullable().optional(),

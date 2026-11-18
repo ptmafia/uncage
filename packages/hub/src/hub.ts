@@ -1,20 +1,21 @@
 import { CapabilityManifestSchema, DEFAULT_MANIFEST, MAX_FILE_BYTES_DEFAULT, manifestHash, type CapabilityManifest } from '@uncage/protocol';
 import { z } from 'zod';
-import { registerAgentRoutes } from './agent-api.js';
+import { agentAuth, registerAgentRoutes } from './agent-api.js';
 import { createAgentChannel, type AgentChannel } from './agent-channel.js';
 import { createAgentCore, type AgentCore, type ServedManifest } from './agent-core.js';
 import { UNAUTHORIZED, bearerToken } from './auth.js';
-import { browserAuth, registerBrowserRoutes } from './browser-api.js';
+import { browserAuth, registerBrowserRoutes, uploadCsrfRefusal } from './browser-api.js';
+import { registerFileRoutes } from './files.js';
 import { memoryBus, pollBus, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse } from './http/errors.js';
 import { createRouter } from './http/router.js';
 import { silentLogger, type HubLogger } from './logger.js';
-import { discoveryResponse, registerPairingRoutes, type MachineConnectedEvent } from './pairing.js';
+import { discoveryResponse, registerPairingRoutes, type HubUser, type MachineConnectedEvent } from './pairing.js';
 import type { BlobStore } from './store/blob.js';
 import type { HubStore } from './store/types.js';
 import { createToolRunner, type SiteTool } from './tools.js';
 
-export type { MachineConnectedEvent } from './pairing.js';
+export type { HubUser, MachineConnectedEvent } from './pairing.js';
 
 export type HubOptions = {
   /**
@@ -25,7 +26,11 @@ export type HubOptions = {
   basePath?: string;
   store: HubStore;
   bus?: Bus | 'poll';
-  getUser: (req: Request) => Promise<{ id: string } | null>;
+  /**
+   * The signed-in user of a browser request, or null. `label` (an email or display name) is shown on
+   * the pairing page so the user sees which account a computer joins; it is sanitized before use.
+   */
+  getUser: (req: Request) => Promise<HubUser | null>;
   /** Site tools offered to every run. Names must be unique. */
   tools?: SiteTool[];
   /** Longest wait of one long-poll request (agent commands, JSON events). Default 25 s. */
@@ -73,9 +78,13 @@ export type HubOptions = {
    * return it from here only when your proxy sets it.
    */
   clientIp?: (req: Request) => string | null;
-  /** Where file bytes live. Default: `store.blobs` (Postgres `bytea`); pass `createS3BlobStore(...)` for S3/R2. */
+  /**
+   * Where file bytes live. Default: the store's own blob table (Postgres `bytea`, written inside the
+   * metadata transaction); pass `createS3BlobStore(...)` for S3/R2 (bytes are written before the
+   * metadata transaction and unused chunk blobs deleted after it).
+   */
   blobs?: BlobStore;
-  /** Per-file size limit in bytes. Default 25 MiB (`MAX_FILE_BYTES_DEFAULT`). */
+  /** Per-file size limit in bytes (uploads over it are refused 413 `file_too_large`). Default 25 MiB (`MAX_FILE_BYTES_DEFAULT`). */
   maxFileBytes?: number;
 };
 
@@ -142,7 +151,7 @@ const split = (p: string): string[] => p.split('/').filter(Boolean);
 export function createHub(opts: HubOptions): Hub {
   const basePath = (opts.basePath ?? '/uncage').replace(/\/+$/, '');
   const { store } = opts;
-  fileOptions(opts);
+  const { blobs, maxFileBytes } = fileOptions(opts);
   const served = servedManifest(opts);
   const publicOrigin = new URL(opts.publicUrl).origin;
   const hubUrl = `${publicOrigin}${basePath}`;
@@ -242,6 +251,15 @@ export function createHub(opts: HubOptions): Hub {
     router,
     { store, publicOrigin, hubUrl, served, clientIp, disconnectUrl, notify, now },
     browserAuth(publicOrigin, opts.getUser),
+  );
+  registerFileRoutes(
+    router,
+    { store, blobs, external: blobs !== store.blobs, maxFileBytes, now, logger },
+    {
+      upload: browserAuth(publicOrigin, opts.getUser, uploadCsrfRefusal),
+      browser: browserAuth(publicOrigin, opts.getUser),
+      agent: agentAuth(agentCore),
+    },
   );
   registerBrowserRoutes(router, {
     store,

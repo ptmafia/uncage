@@ -4,6 +4,7 @@ import {
   AgentReportsRequestSchema,
   GrantStatusSchema,
   PROTOCOL,
+  RuntimeViewSchema,
   negotiate,
   type CapabilityManifest,
   type GrantStatus,
@@ -12,6 +13,7 @@ import {
   type AgentReportsResponse,
   type Command,
   type ProtocolRange,
+  type RuntimeView,
 } from '@uncage/protocol';
 import { z } from 'zod';
 import { resolveMachineToken, type MachineAuth } from './auth.js';
@@ -21,6 +23,7 @@ import { publishHints } from './hints.js';
 import { ingest, type Hint } from './ingest.js';
 import type { HubLogger } from './logger.js';
 import type { HubStore, HubTx, MachineRecord } from './store/types.js';
+import { displayText } from './text.js';
 import type { ToolRunner } from './tools.js';
 
 export type AgentApiDeps = {
@@ -60,7 +63,7 @@ export type AgentCore = {
   /**
    * Records what the agent holds for this site (display only, I4). When its hash differs from the
    * served manifest's, appends `grantUpdate { version, hash }` to the machine's command log, once per
-   * served hash (command id `grant:<hash>`, ledger X8).
+   * (reported, served) pair in a row (command id `grant:<reportedHash>:<servedHash>`, ledger X8, B10).
    */
   grant(m: MachineRecord, body: unknown): Promise<void>;
   /** The agent disconnects itself: the machine is revoked and its token stops working. */
@@ -79,9 +82,20 @@ const TOUCH_INTERVAL_MS = 30_000;
 /** Most commands returned by one poll; the agent asks again with the new cursor. */
 const COMMAND_BATCH = 100;
 
-/** The most characters kept of a hello's `agentVersion`, `name` and `os`. */
+/** The most characters kept of a hello's `agentVersion` (`name` and `os` keep `MAX_DISPLAY_CHARS`, 128). */
 export const MAX_HELLO_FIELD_CHARS = 256;
-const field = (s: string) => s.slice(0, MAX_HELLO_FIELD_CHARS);
+/** The most runtimes kept from one hello. */
+export const MAX_HELLO_RUNTIMES = 32;
+
+/** The runtimes a hello reports, each read tolerantly (I5): an entry that cannot be read is dropped. */
+function helloRuntimes(raw: unknown[]): RuntimeView[] {
+  const out: RuntimeView[] = [];
+  for (const r of raw.slice(0, MAX_HELLO_RUNTIMES)) {
+    const parsed = RuntimeViewSchema.safeParse(r);
+    if (parsed.success) out.push(parsed.data as RuntimeView);
+  }
+  return out;
+}
 
 /**
  * Marks each `startRun` whose run is no longer `queued` when the command is read `stale: true`: the
@@ -117,12 +131,23 @@ function reportedGrant(raw: unknown, logger: HubLogger, machineId: string): Reco
   return null;
 }
 
-/** Records `grant` on the machine row and enqueues `grantUpdate` when it is not the served manifest. */
+/**
+ * Records `grant` on the machine row and enqueues `grantUpdate` when it is not the served manifest.
+ * The command id names the pair `grant:<reportedHash>:<servedHash>` (`none` for no hash), so repeating
+ * the same report adds nothing; when the newest grantUpdate is for another pair (a rolling deploy
+ * flipping A→B→A→B), the pair is issued again with a `:<seq>` suffix (ledger B10).
+ */
 async function recordGrant(t: HubTx, machineId: string, grant: RecordedGrant, served: ServedManifest, at: string): Promise<Hint[]> {
+  // The UPDATE takes the machine row lock first: concurrent reports of one machine serialize here.
   await t.updateMachine(machineId, { grantState: grant.state, grantVersion: grant.version, grantHash: grant.hash });
   if (grant.hash === served.hash) return [];
+  const pairId = `grant:${grant.hash ?? 'none'}:${served.hash}`;
+  const last = await t.lastCommandOf(machineId, 'grantUpdate');
+  const isPair = (id: string) => id === pairId || (id.startsWith(`${pairId}:`) && /^\d+$/.test(id.slice(pairId.length + 1)));
+  if (last && isPair(last.id)) return [];
+  const id = (await t.getCommand(machineId, pairId)) ? `${pairId}:${(await t.lastCommandSeq(machineId)) + 1}` : pairId;
   const cmd = await t.appendCommand(machineId, {
-    id: `grant:${served.hash}`,
+    id,
     op: 'grantUpdate',
     args: { version: served.manifest.version, hash: served.hash },
     at,
@@ -166,9 +191,12 @@ export function createAgentCore(deps: AgentApiDeps): AgentCore {
       const { hints, ...out } = await store.tx(async (t) => {
         await t.updateMachine(machine.id, {
           protocol,
-          agentVersion: field(hello.agentVersion),
-          name: field(hello.name),
-          os: field(hello.os),
+          agentVersion: displayText(hello.agentVersion, MAX_HELLO_FIELD_CHARS),
+          // Sanitized like at pairing (A15): no control or bidi characters, at most 128.
+          name: displayText(hello.name),
+          os: displayText(hello.os),
+          runtimes: helloRuntimes(hello.runtimes),
+          runtimesReportedAt: nowIso(),
         });
         const hints = grant ? await recordGrant(t, machine.id, grant, served, nowIso()) : [];
         return {

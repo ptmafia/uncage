@@ -17,7 +17,7 @@ import { pgliteHubStore } from '@uncage/hub/node';
 const store = await pgliteHubStore({ dataDir: './.uncage-hub' }); // single node, embedded Postgres
 const hub = createHub({
   publicUrl: 'https://app.example.com',
-  getUser: async (req) => sessionUser(req), // your auth: { id } or null
+  getUser: async (req) => sessionUser(req), // your auth: { id, label? } or null
   store,
 });
 
@@ -80,6 +80,8 @@ answered 503 (the agent retries).
 
 - **Session event log** (agent → hub → browser): the hub assigns each event's `seq`; browsers read
   `GET <base>/api/sessions/:id/events?after=` as SSE (`Last-Event-ID` resumes) or JSON long-poll.
+  A long-poll may pass `wait=<0..25>` seconds to wait less than the hub's `longPollMs` (which stays
+  the upper bound); any other value is 400. Clients without streaming bodies use this.
 - **Machine command log** (hub → agent): `GET <base>/agent/commands?after=` (long-poll).
 - **Agent reports** (agent → hub): `POST <base>/agent/reports { from, reports }`, each report numbered
   by the agent; the hub applies each once and answers its cursor. A report it cannot apply is
@@ -91,13 +93,52 @@ Request and response bodies are exported as Zod schemas and types from `@uncage/
 ## Browser API
 
 `GET /api/machines`, `POST /api/machines/:id/revoke`, `POST|GET /api/sessions`,
-`POST /api/sessions/:id/runs`, `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`,
-`GET /api/sessions/:id/events`, and the pairing routes below. Every route calls `getUser`. POSTs must
-be `content-type: application/json`, and a present `Origin` must be the origin of `publicUrl`.
+`POST /api/sessions/:id/runs`, `POST /api/sessions/:id/settings`, `POST /api/sessions/:id/files`,
+`GET /api/files/:id`, `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`,
+`GET /api/sessions/:id/events`, `GET /api/site`, and the pairing routes below. Every route calls
+`getUser`; another user's session, file, run, approval or machine is 404, like a missing one. POSTs
+must be `content-type: application/json` (uploads: `x-uncage-upload: 1` instead), and a present
+`Origin` must be the origin of `publicUrl`.
 
 A run's permission defaults to the lower of `write` and the manifest's `maxPermission`; an explicit
 permission above `maxPermission` is refused 403 `grant_denied`. This is a precheck only: the agent
-checks every run against the grant its user confirmed on that computer.
+checks every run against the grant its user confirmed on that computer. `GET /api/site` answers
+`{ origin, manifest, manifestHash }` so a composer can cap its permission tiers.
+
+`GET /api/machines` includes each machine's `runtimes` (what its agent reported at hello: availability
+with `reason`/`hint`, sandbox, capabilities) and `runtimesReportedAt`; both are absent for an agent
+that never reported them. `POST /api/sessions/:id/settings { settings: { model?, effort? } }` merges
+into the session's settings (`null` clears a key), appends `session.updated` and an `updateSettings`
+command, and answers `{ session }`. A `model` outside the runtime's list is refused 400 when the
+agent declared the list authoritative; an `effort` outside a non-empty `efforts` list likewise.
+Without a report the hub accepts and the agent decides.
+
+### Files and attachments
+
+- **Upload.** `POST /api/sessions/:id/files` with the raw file as the body: `content-type` is its media
+  type, `x-uncage-filename` its URI-encoded name, `x-uncage-upload: 1` the CSRF guard, and an optional
+  `idempotency-key` (replaying the key answers 200 with the same file). 201 `{ file }`. The body is
+  counted as it streams; over `maxFileBytes` (default 25 MiB) is 413 `file_too_large`. The stored name
+  is the last path segment with control and bidi characters removed, at most 255 UTF-8 bytes.
+- **Download.** `GET /api/files/:id` sends `content-disposition: attachment`,
+  `x-content-type-options: nosniff` and `content-security-policy: sandbox`; `?inline=1` shows PNG,
+  JPEG, GIF and WebP inline (other types still download).
+- **Attach.** `POST /api/sessions/:id/runs { attachments: [fileId…] }` takes up to 20 distinct ids of
+  ready files of that session (anything else is 400); the `startRun` command and `run.queued` carry
+  them as `AttachmentRef { fileId, name, mediaType, bytes, sha256 }`.
+- **Agent.** `POST /agent/files` announces a file (`fileId`, `sessionId`, optional `runId`, size, SHA-256,
+  1 MiB chunk count; idempotent on `fileId`, a `fileId` already used otherwise is 409);
+  `PUT /agent/files/:id/chunks/:index` stores one chunk (replays and any order are fine);
+  `POST /agent/files/:id/complete` checks every chunk, the size and the SHA-256 (400 otherwise, and
+  nothing becomes readable), then marks the file ready. `GET /agent/files/:id` serves only files
+  attached to a run of a session on the calling machine. Agents on the WebSocket transport use these
+  HTTP routes for file bytes too.
+
+Bytes live in a content-addressed `BlobStore`: by default a `bytea` table in the hub's database,
+written in the same transaction as the file row. `createHub({ blobs: createS3BlobStore(...) })` (from
+`@uncage/hub/s3`) keeps them in S3/R2/MinIO instead: bytes are written before the metadata
+transaction (an orphan after a failed one is harmless) and chunk blobs are deleted after
+`complete`. A blob is deleted only when no file or chunk still names its hash.
 
 ## Capabilities, pairing and revoke
 
@@ -106,7 +147,8 @@ default is `DEFAULT_MANIFEST` (read-only, no shell, no network beyond the site) 
 the names of your site tools. Agents get it at pairing and from `GET <base>/agent/manifest`, show it
 to the user, and enforce only what was confirmed locally. Hello answers the served `{ version, hash }`;
 when an agent reports a grant with another hash (`hello.grant` or `POST <base>/agent/grant`), the hub
-queues one `grantUpdate` command per manifest hash. `GET /api/machines` shows each machine's
+queues one `grantUpdate` command per (reported, served) hash pair, and again when a rolling deploy
+flips the served manifest back and forth. `GET /api/machines` shows each machine's
 reported grant, how it paired (`connectedVia`) and its source IP.
 
 Pairing is started by a signed-in user and completed on the computer (spec §6.5):
@@ -131,7 +173,12 @@ The pair page and the disconnect page are yours: `hub.handle` returns `null` for
 `<basePath>/pair` and `<basePath>/machines/:id/disconnect` so they can live at the defaults
 (`disconnectUrl(machineId)` changes the notice link). On the pair page, show which account is
 signed in next to the manifest summary, so a user signed in to the wrong account notices before
-connecting. In the notice, escape `machine.name` and `machine.os`: they come from the computer.
+connecting: `GET /api/pair` answers `account: { id, label? }`, where `label` is the one your
+`getUser` returned (control and bidi characters removed). The hub strips control and bidi
+characters from `machine.name` and `machine.os` and keeps at most 128 characters, before storing them
+and before `onMachineConnected`; still escape them in HTML, they come from the computer. The PKCE
+verifier must be 43-128 unreserved characters (RFC 7636); a malformed one is 400 and does not spend
+the code.
 A pairing code is valid for 2 minutes and is spent by any exchange attempt, right or wrong. The
 hub does not decide which account a computer belongs to beyond that: the agent refuses a second
 account for a site it is already paired with (`already_bound`).

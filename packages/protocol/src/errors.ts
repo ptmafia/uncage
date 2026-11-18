@@ -27,6 +27,8 @@ export const ERROR_CODES = [
   'pair_rejected',
   /** 401 for the token of a revoked machine (ledger X10): the agent drops the site's grant and token. */
   'machine_revoked',
+  /** 413: a file is over the hub's `maxFileBytes` (phase 5). */
+  'file_too_large',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

@@ -1,8 +1,12 @@
 import {
   CreateSessionRequestSchema,
   DecisionRequestSchema,
+  ID_PATTERN,
+  MAX_RUN_ATTACHMENTS,
   StartRunRequestSchema,
+  UpdateSettingsRequestSchema,
   permissionWithin,
+  type AttachmentRef,
   type CancelRunResponse,
   type CreateSessionResponse,
   type DecisionResponse,
@@ -13,7 +17,9 @@ import {
   type SessionsListResponse,
   type StartRunResponse,
   type RunView,
+  type SiteInfoResponse,
   type ToolDescriptor,
+  type UpdateSettingsResponse,
 } from '@uncage/protocol';
 import { z } from 'zod';
 import type { ServedManifest } from './agent-core.js';
@@ -23,7 +29,7 @@ import { waitForLog, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse, jsonResponse as json, readJson } from './http/errors.js';
 import type { Router } from './http/router.js';
 import type { Hint } from './ingest.js';
-import type { BrowserAuth } from './pairing.js';
+import type { BrowserAuth, HubUser } from './pairing.js';
 import type { HubLogger } from './logger.js';
 import { eventStream } from './sse.js';
 import { isTerminalRunState, type HubStore, type HubTx, type MachineRecord, type RunRecord, type SessionRecord } from './store/types.js';
@@ -34,7 +40,7 @@ export type BrowserApiDeps = {
   /** Origin of the site's `publicUrl`; a browser POST with another `Origin` is refused (CSRF). */
   publicOrigin: string;
   bus: Bus;
-  getUser: (req: Request) => Promise<{ id: string } | null>;
+  getUser: (req: Request) => Promise<HubUser | null>;
   tools: SiteTool[];
   /** The served manifest: its `maxPermission` caps run permissions (display/precheck; the agent enforces, I4). */
   served: () => Promise<ServedManifest>;
@@ -56,6 +62,9 @@ export const EVENT_BATCH = 500;
 const SESSION_BODY_BYTES = 64 * 1024;
 const RUN_BODY_BYTES = 1024 * 1024;
 const DECISION_BODY_BYTES = 4 * 1024;
+const SETTINGS_BODY_BYTES = 16 * 1024;
+/** Largest `wait=` (seconds) a JSON long-poll may ask for. */
+export const MAX_WAIT_SECONDS = 25;
 
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
@@ -66,8 +75,8 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 
 const notFound = (what: string) => new HubHttpError(404, { code: 'not_found', message: `${what} not found` });
 
-/** `run_` / `ses_` + 128 random bits as base62-ish alphanumerics (Web Crypto). */
-function randomId(prefix: string): string {
+/** `run_` / `ses_` / `file_` + 22 random base62-ish alphanumerics (Web Crypto). */
+export function randomId(prefix: string): string {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
   const bytes = crypto.getRandomValues(new Uint8Array(22));
   return prefix + Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
@@ -100,8 +109,66 @@ function runView(run: RunRecord): RunView {
   return view as RunView;
 }
 
+/** `wait=` seconds of a JSON long-poll: 0-25 in plain digits, null when absent. */
+function parseWait(raw: string | null): number | null {
+  if (raw === null || raw.trim() === '') return null;
+  const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!(n <= MAX_WAIT_SECONDS)) {
+    throw new HubHttpError(400, { code: 'invalid_request', message: `\`wait\` must be an integer from 0 to ${MAX_WAIT_SECONDS}` });
+  }
+  return n;
+}
+
+/** The parts of a runtime's capabilities the settings route checks; anything unreadable is ignored (I5). */
+const SettingsCapsSchema = z.looseObject({
+  models: z.array(z.looseObject({ id: z.string() })).optional().catch(undefined),
+  modelsAuthoritative: z.boolean().optional().catch(undefined),
+  efforts: z.array(z.string()).optional().catch(undefined),
+});
+
+/**
+ * Refuses a `model` / `effort` the session's runtime does not offer, judged by the capabilities its
+ * machine last reported: models only when the list is authoritative, efforts when the list is not
+ * empty. Without a report (an older agent) everything is accepted; the agent decides.
+ */
+function checkSettings(machine: MachineRecord, runtime: string, settings: Record<string, unknown>): void {
+  const reported = machine.runtimes?.find((r) => r.id === runtime)?.capabilities;
+  const caps = reported ? SettingsCapsSchema.safeParse(reported) : null;
+  if (!caps?.success) return;
+  const { models, modelsAuthoritative, efforts } = caps.data;
+  const model = settings.model;
+  if (typeof model === 'string' && modelsAuthoritative === true && models && !models.some((m) => m.id === model)) {
+    throw new HubHttpError(400, { code: 'invalid_request', message: `Model ${model} is not offered by runtime ${runtime}`, details: { models: models.map((m) => m.id) } });
+  }
+  const effort = settings.effort;
+  if (typeof effort === 'string' && efforts && efforts.length > 0 && !efforts.includes(effort)) {
+    throw new HubHttpError(400, { code: 'invalid_request', message: `Effort ${effort} is not offered by runtime ${runtime}`, details: { efforts } });
+  }
+}
+
+/** Run attachment ids: well-formed, distinct, at most `MAX_RUN_ATTACHMENTS` (400 otherwise). */
+function checkAttachmentIds(ids: string[]): void {
+  const bad = (message: string) => new HubHttpError(400, { code: 'invalid_request', message });
+  if (ids.length > MAX_RUN_ATTACHMENTS) throw bad(`At most ${MAX_RUN_ATTACHMENTS} attachments per run`);
+  if (!ids.every((id) => ID_PATTERN.test(id))) throw bad('An attachment id is malformed');
+  if (new Set(ids).size !== ids.length) throw bad('An attachment is listed twice');
+}
+
+/** The ready files of this session the ids name, as `AttachmentRef`s (400 for any other id). */
+async function attachmentRefs(t: HubTx, sessionId: string, ids: string[]): Promise<AttachmentRef[]> {
+  const refs: AttachmentRef[] = [];
+  for (const id of ids) {
+    const f = await t.getFile(id);
+    if (!f || f.sessionId !== sessionId || f.state !== 'ready') {
+      throw new HubHttpError(400, { code: 'invalid_request', message: `Attachment ${id} is not a ready file of this session` });
+    }
+    refs.push({ fileId: f.id, name: f.name, mediaType: f.mediaType, bytes: f.bytes, sha256: f.sha256 });
+  }
+  return refs;
+}
+
 /** The user's session, else 404 (another user's session is indistinguishable from a missing one). */
-async function ownSession(t: HubTx, userId: string, sessionId: string): Promise<SessionRecord> {
+export async function ownSession(t: HubTx, userId: string, sessionId: string): Promise<SessionRecord> {
   const s = await t.getSession(sessionId);
   if (!s || s.userId !== userId) throw notFound('Session');
   return s;
@@ -124,16 +191,39 @@ export function csrfRefusal(req: Request, publicOrigin: string): Response | null
   return null;
 }
 
-/** The browser route wrapper: POSTs pass `csrfRefusal`, every route needs `getUser`. */
-export function browserAuth(publicOrigin: string, getUser: (req: Request) => Promise<{ id: string } | null>): BrowserAuth {
+/**
+ * CSRF guard for raw-body uploads (`POST /api/sessions/:id/files`): the body is the file, so instead of
+ * a JSON content type the request must carry `x-uncage-upload: 1` (a custom header a cross-site form
+ * cannot send without a CORS preflight); an `Origin`, when present, must be the site's own.
+ */
+export function uploadCsrfRefusal(req: Request, publicOrigin: string): Response | null {
+  if (req.headers.get('x-uncage-upload') !== '1') {
+    return errorResponse(415, { code: 'invalid_request', message: 'Uploads must send the header x-uncage-upload: 1' });
+  }
+  const origin = req.headers.get('origin');
+  if (origin !== null && origin !== publicOrigin) {
+    return errorResponse(403, { code: 'unauthorized', message: 'Cross-origin request refused' });
+  }
+  return null;
+}
+
+/**
+ * The browser route wrapper: POSTs pass `refusal` (default `csrfRefusal`), every route needs
+ * `getUser`. The handler gets the user's id and the user (with `label` when the site gave one).
+ */
+export function browserAuth(
+  publicOrigin: string,
+  getUser: (req: Request) => Promise<HubUser | null>,
+  refusal: (req: Request, publicOrigin: string) => Response | null = csrfRefusal,
+): BrowserAuth {
   return (fn) => async (ctx) => {
     if (ctx.req.method === 'POST') {
-      const refused = csrfRefusal(ctx.req, publicOrigin);
+      const refused = refusal(ctx.req, publicOrigin);
       if (refused) return refused;
     }
     const user = await getUser(ctx.req);
     if (!user) return errorResponse(401, { code: 'unauthorized', message: 'Sign in required' });
-    return fn(ctx, user.id);
+    return fn(ctx, user.id, user);
   };
 }
 
@@ -149,13 +239,16 @@ function machineView(m: MachineRecord, nowMs: number): MachineView {
     ip: m.connectIp ?? null,
     connectedVia: m.connectedVia ?? null,
     ...(m.grantState ? { grant: { state: m.grantState, version: m.grantVersion ?? null, hash: m.grantHash ?? null } } : {}),
+    ...(m.runtimes ? { runtimes: m.runtimes } : {}),
+    ...(m.runtimesReportedAt ? { runtimesReportedAt: m.runtimesReportedAt } : {}),
   };
 }
 
 /**
  * Registers the browser API (all routes need `getUser`):
  * `GET /api/machines`, `POST /api/machines/:id/revoke`, `POST|GET /api/sessions`, `POST /api/sessions/:id/runs`,
- * `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`, `GET /api/sessions/:id/events` (SSE or JSON long-poll).
+ * `POST /api/sessions/:id/settings`, `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`,
+ * `GET /api/sessions/:id/events` (SSE or JSON long-poll, `wait=` seconds), `GET /api/site`.
  *
  * Lock order in every transaction: the machine row (taken by `appendCommand`) before any session
  * row (taken by `insertSession` / `appendEvent`), the same order agent report ingest uses, so the
@@ -279,22 +372,37 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         });
       }
       const permission = body.permission ?? (permissionWithin('write', maxPermission) ? 'write' : maxPermission);
+      const attachmentIds = body.attachments ?? [];
+      checkAttachmentIds(attachmentIds);
       const at = nowIso();
       const runId = randomId('run_');
       const { run, hints } = await store.tx(async (t) => {
         const session = await ownSession(t, userId, params.id!);
+        // Plain reads (no locks): only ready files of this session may be attached.
+        const attachments = await attachmentRefs(t, session.id, attachmentIds);
         // Lock order: machine row first (appendCommand), then the run. The command id makes the
         // request idempotent: a replay gets the stored command back and answers the run it names.
         const cmd = await t.appendCommand(session.machineId, {
           id: `run:${session.id}:${body.idempotencyKey}`,
           op: 'startRun',
-          args: { sessionId: session.id, runId, prompt: body.prompt, permission, tools, runtime: session.runtime, settings: session.settings },
+          args: {
+            sessionId: session.id,
+            runId,
+            prompt: body.prompt,
+            permission,
+            tools,
+            runtime: session.runtime,
+            settings: session.settings,
+            ...(attachments.length > 0 ? { attachments } : {}),
+          },
           at,
         });
-        const storedRunId = (cmd.args as { runId?: unknown } | null)?.runId;
+        const stored = cmd.args as { runId?: unknown; prompt?: unknown; attachments?: Array<{ fileId?: unknown }> } | null;
+        const storedRunId = stored?.runId;
         if (storedRunId !== runId) {
-          if ((cmd.args as { prompt?: unknown } | null)?.prompt !== body.prompt) {
-            throw new HubHttpError(409, { code: 'invalid_request', message: 'idempotencyKey was already used with a different prompt' });
+          const storedIds = (stored?.attachments ?? []).map((a) => a.fileId);
+          if (stored?.prompt !== body.prompt || JSON.stringify(storedIds) !== JSON.stringify(attachmentIds)) {
+            throw new HubHttpError(409, { code: 'invalid_request', message: 'idempotencyKey was already used with a different prompt or attachments' });
           }
           const existing = typeof storedRunId === 'string' ? await t.getRun(storedRunId) : null;
           if (!existing) throw new Error(`startRun replay: command ${cmd.id} names no stored run`);
@@ -319,6 +427,8 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         }
         const record: RunRecord = { id: runId, sessionId: session.id, state: 'queued', createdAt: at, tools: tools.map((d) => d.name) };
         await t.insertRun(record);
+        // The agent may download exactly these files (GET /agent/files/:id).
+        await t.attachRunFiles(runId, attachmentIds);
         // Lock order: the session row (appendEvent) after the machine row (appendCommand above).
         const ev = await t.appendEvent({
           sessionId: session.id,
@@ -326,7 +436,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
           type: 'run.queued',
           v: machine.protocol,
           at,
-          payload: { run: { id: runId, state: 'queued' }, prompt: body.prompt, permission },
+          payload: { run: { id: runId, state: 'queued' }, prompt: body.prompt, permission, ...(attachments.length > 0 ? { attachments } : {}) },
         });
         const hints: Hint[] = [
           { log: { kind: 'machine', id: session.machineId }, seq: cmd.seq },
@@ -336,6 +446,58 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
       });
       await publishHints(bus, hints, logger);
       return json(202, { run: runView(run) } satisfies StartRunResponse);
+    }),
+  );
+
+  router.add(
+    'POST',
+    '/api/sessions/:id/settings',
+    authed(async ({ req, params }, userId) => {
+      const body = parse(UpdateSettingsRequestSchema, await readJson(req, SETTINGS_BODY_BYTES));
+      const at = nowIso();
+      const { session, hints } = await store.tx(async (t) => {
+        const found = await ownSession(t, userId, params.id!);
+        // Lock order: the machine row first, then the session row (updateSession / appendEvent).
+        const machine = await t.lockMachine(found.machineId);
+        if (!machine || machine.revokedAt) throw notFound('Session');
+        const current = (await t.getSession(found.id))!;
+        checkSettings(machine, current.runtime, body.settings);
+        const settings: Record<string, unknown> = { ...current.settings };
+        for (const [k, v] of Object.entries(body.settings)) {
+          if (v === null) delete settings[k];
+          else if (v !== undefined) settings[k] = v;
+        }
+        const cmd = await t.appendCommand(machine.id, {
+          id: randomId('settings_'),
+          op: 'updateSettings',
+          args: { sessionId: current.id, settings },
+          at,
+        });
+        await t.updateSession(current.id, { settings });
+        const ev = await t.appendEvent({
+          sessionId: current.id,
+          type: 'session.updated',
+          v: machine.protocol,
+          at,
+          payload: { session: { id: current.id, ...(current.title !== undefined ? { title: current.title } : {}), settings } },
+        });
+        const hints: Hint[] = [
+          { log: { kind: 'machine', id: machine.id }, seq: cmd.seq },
+          { log: { kind: 'session', id: current.id }, seq: ev.seq },
+        ];
+        return { session: { ...current, settings, lastSeq: ev.seq }, hints };
+      });
+      await publishHints(bus, hints, logger);
+      return json(200, { session } satisfies UpdateSettingsResponse);
+    }),
+  );
+
+  router.add(
+    'GET',
+    '/api/site',
+    authed(async () => {
+      const served = await deps.served();
+      return json(200, { origin: deps.publicOrigin, manifest: served.manifest, manifestHash: served.hash } satisfies SiteInfoResponse);
     }),
   );
 
@@ -422,6 +584,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
       const session = await store.tx((t) => ownSession(t, userId, params.id!));
       const after =
         parseCursor(req.headers.get('last-event-id'), 'Last-Event-ID') ?? parseCursor(url.searchParams.get('after'), 'after') ?? 0;
+      const wait = parseWait(url.searchParams.get('wait'));
       const log = { kind: 'session', id: session.id } as const;
       const signal = deps.closeSignal ? AbortSignal.any([req.signal, deps.closeSignal]) : req.signal;
       const read = (a: number): Promise<HubEvent[]> => store.tx((t) => t.readEvents(session.id, a, EVENT_BATCH));
@@ -452,7 +615,8 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         log,
         after,
         read,
-        timeoutMs: deps.longPollMs,
+        // `wait` (seconds) caps this request's wait; the hub's longPollMs stays the upper bound.
+        timeoutMs: wait === null ? deps.longPollMs : Math.min(wait * 1000, deps.longPollMs),
         pollIntervalMs: deps.pollIntervalMs,
         signal,
       });

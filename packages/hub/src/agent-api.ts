@@ -28,14 +28,18 @@ function parseAfter(url: URL): number {
  * core that add body-size limits and query parsing. A revoked machine's token is refused 401
  * `machine_revoked`; a missing or unknown one 401 `unauthorized`.
  */
-export function registerAgentRoutes(router: Router, core: AgentCore): void {
-  const authed =
-    (fn: (ctx: RouteContext, machine: MachineRecord) => Promise<Response>) =>
+/** Wraps an agent route: the machine of `Authorization: Bearer`, else 401 (`machine_revoked` / `unauthorized`). */
+export function agentAuth(core: Pick<AgentCore, 'authenticate'>) {
+  return (fn: (ctx: RouteContext, machine: MachineRecord) => Promise<Response>) =>
     async (ctx: RouteContext): Promise<Response> => {
       const auth = await core.authenticate(bearerToken(ctx.req));
       if (!('machine' in auth)) return errorResponse(401, auth.refused);
       return fn(ctx, auth.machine);
     };
+}
+
+export function registerAgentRoutes(router: Router, core: AgentCore): void {
+  const authed = agentAuth(core);
 
   router.add(
     'POST',

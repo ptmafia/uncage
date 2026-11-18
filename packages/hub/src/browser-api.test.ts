@@ -95,7 +95,7 @@ const delta = (seq: number) => ({ seq, at: AT, kind: 'event', sessionId: 's1', t
 
 describe('auth', () => {
   it('every browser route needs a user', async () => {
-    for (const [m, p] of [['GET', '/api/machines'], ['GET', '/api/sessions'], ['POST', '/api/sessions'], ['POST', '/api/sessions/s1/runs'], ['POST', '/api/runs/r1/cancel'], ['GET', '/api/sessions/s1/events']] as const) {
+    for (const [m, p] of [['GET', '/api/machines'], ['GET', '/api/sessions'], ['POST', '/api/sessions'], ['POST', '/api/sessions/s1/runs'], ['POST', '/api/runs/r1/cancel'], ['GET', '/api/sessions/s1/events'], ['POST', '/api/sessions/s1/settings'], ['GET', '/api/site'], ['GET', '/api/files/f1']] as const) {
       const r = await call(m, p, { user: null, body: m === 'POST' ? {} : undefined });
       expect(r.status, `${m} ${p}`).toBe(401);
       expect(r.json.code).toBe('unauthorized');
@@ -572,3 +572,102 @@ describe('GET /api/sessions/:id/events', () => {
   });
 });
 
+
+describe('phase 5 browser routes', () => {
+  const caps = (over: Record<string, unknown> = {}) => ({
+    models: [{ id: 'opus', label: 'Opus' }, { id: 'sonnet', label: 'Sonnet' }],
+    modelsAuthoritative: true,
+    efforts: ['low', 'high'],
+    ...over,
+  });
+  const setRuntimes = (machineId: string, runtimes: unknown[]) =>
+    store.tx((t) => t.updateMachine(machineId, { runtimes: runtimes as never, runtimesReportedAt: AT }));
+
+  it('settings rejects a model outside an authoritative list and appends updateSettings', async () => {
+    await setRuntimes('m1', [{ id: 'claude', available: true, capabilities: caps() }]);
+    const bad = await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: 'gpt' } } });
+    expect([bad.status, bad.json.code]).toEqual([400, 'invalid_request']);
+    const badEffort = await call('POST', '/api/sessions/s1/settings', { body: { settings: { effort: 'max' } } });
+    expect(badEffort.status).toBe(400);
+    expect(await commands()).toEqual([]);
+
+    const ok = await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: 'opus', effort: 'high' } } });
+    expect(ok.status).toBe(200);
+    expect(ok.json.session).toMatchObject({ id: 's1', settings: { model: 'opus', effort: 'high' } });
+    // null clears; other keys merge.
+    const cleared = await call('POST', '/api/sessions/s1/settings', { body: { settings: { effort: null } } });
+    expect(cleared.json.session?.settings).toEqual({ model: 'opus' });
+    const cmds = await commands();
+    expect(cmds.map((c) => [c.op, c.args])).toEqual([
+      ['updateSettings', { sessionId: 's1', settings: { model: 'opus', effort: 'high' } }],
+      ['updateSettings', { sessionId: 's1', settings: { model: 'opus' } }],
+    ]);
+    for (const c of cmds) expect(CommandArgsSchemas.updateSettings.safeParse(c.args).success).toBe(true);
+    const updated = (await events('s1')).filter((e) => e.type === 'session.updated');
+    expect(updated.map((e) => (e.payload as { session: unknown }).session)).toEqual([
+      { id: 's1', settings: { model: 'opus', effort: 'high' } },
+      { id: 's1', settings: { model: 'opus' } },
+    ]);
+    // The next run carries the merged settings.
+    await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'x', idempotencyKey: 'k1' } });
+    const start = (await commands()).find((c) => c.op === 'startRun')!;
+    expect((start.args as { settings: unknown }).settings).toEqual({ model: 'opus' });
+  });
+
+  it('settings are accepted without stored capabilities or with a non-authoritative list', async () => {
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: 'anything' } } })).status).toBe(200);
+    await setRuntimes('m1', [{ id: 'claude', available: true, capabilities: caps({ modelsAuthoritative: false, efforts: [] }) }]);
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: 'custom', effort: 'max' } } })).status).toBe(200);
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: 3 } } })).status).toBe(400);
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: 'x' } }, headers: { 'content-type': 'text/plain' } })).status).toBe(415);
+    expect((await call('POST', '/api/sessions/nope/settings', { body: { settings: {} } })).status).toBe(404);
+  });
+
+  it('wait=1 returns an empty batch after ~1 s', async () => {
+    await hub.close();
+    hub = make({ longPollMs: 25_000 });
+    const t0 = Date.now();
+    const r = await call('GET', '/api/sessions/s1/events?after=0&wait=1');
+    const took = Date.now() - t0;
+    expect(r).toEqual({ status: 200, json: { events: [] } });
+    expect(took).toBeGreaterThanOrEqual(900);
+    expect(took).toBeLessThan(3000);
+    const t1 = Date.now();
+    expect((await call('GET', '/api/sessions/s1/events?after=0&wait=0')).json.events).toEqual([]);
+    expect(Date.now() - t1).toBeLessThan(500);
+    for (const q of ['wait=26', 'wait=-1', 'wait=x', 'wait=1.5']) {
+      expect((await call('GET', `/api/sessions/s1/events?after=0&${q}`)).status, q).toBe(400);
+    }
+  });
+
+  it('hello runtimes are stored and appear on GET /api/machines', async () => {
+    const runtimes = [
+      { id: 'claude', available: true, version: '2.1', outerSandbox: 'weak', capabilities: caps() },
+      { id: 'codex', available: false, reason: 'not installed', hint: 'npm i -g @openai/codex' },
+    ];
+    const hello = (await hub.handle(
+      new Request('https://site.test/uncage/agent/hello', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ protocol: { min: [1, 0], max: [1, 0] }, agentVersion: '1.0.0', name: 'laptop', os: 'linux', runtimes: [...runtimes, 'garbage', { id: 3 }] }),
+      }),
+    ))!;
+    expect(hello.status).toBe(200);
+    const r = await call('GET', '/api/machines');
+    const m1 = (r.json.machines as Array<Record<string, unknown>>).find((m) => m.id === 'm1')!;
+    expect(m1.runtimes).toEqual(runtimes);
+    expect(m1.runtimesReportedAt).toBe(NOW.toISOString());
+    // A machine whose agent never reported runtimes has none on the wire.
+    const m2 = (r.json.machines as Array<Record<string, unknown>>).find((m) => m.id === 'm2')!;
+    expect('runtimes' in m2).toBe(false);
+  });
+
+  it('site info returns the served manifest', async () => {
+    const r = await call('GET', '/api/site');
+    expect(r).toEqual({
+      status: 200,
+      json: { origin: 'https://site.test', manifest: { ...DEFAULT_MANIFEST, tools: [] }, manifestHash: await manifestHash({ ...DEFAULT_MANIFEST, tools: [] }) },
+    });
+    expect((await call('GET', '/api/site', { user: null })).status).toBe(401);
+  });
+});
