@@ -1,5 +1,6 @@
 import type { RuntimeEvent } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
+import error401 from './fixtures/error-401.json' with { type: 'json' };
 import { createMapper, isAuthError, isResumeNotFound } from './map.js';
 
 const T = { threadId: 'thr_1', turnId: 'turn_1' };
@@ -130,6 +131,26 @@ describe('createMapper', () => {
     expect(fail('unauthorized')).toMatchObject({ type: 'run.ended', outcome: 'failed', error: { code: 'auth_required', message: 'nope' } });
     expect(fail({ responseStreamConnectionFailed: { httpStatusCode: 401 } })).toMatchObject({ error: { code: 'auth_required' } });
     expect(fail('usageLimitExceeded')).toMatchObject({ error: { code: 'runtime_error' }, extensions: { codexErrorInfo: 'usageLimitExceeded' } });
+  });
+
+  it('an auth error notification (seen live: 401 with willRetry) ends the run auth_required at once; other errors wait for the turn', () => {
+    const map = createMapper();
+    map.turnId = 'turn_1';
+    const [ended, ...rest] = feed(map, [error401.method, error401.params]);
+    expect(rest).toEqual([]);
+    expect(ended).toMatchObject({
+      type: 'run.ended',
+      outcome: 'failed',
+      // The notice ("Reconnecting... 2/5") is not the reason; the details are.
+      error: { code: 'auth_required', message: error401.params.error.additionalDetails },
+      extensions: { codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 401 } } },
+    });
+    const other = { ...error401.params, error: { ...error401.params.error, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } } } };
+    expect(feed(createMapper(), ['error', other])).toEqual([]);
+    expect(feed(createMapper(), ['error', { ...error401.params, threadId: 'thr_other' }]).length).toBe(1);
+    const known = createMapper();
+    known.threadId = 'thr_1';
+    expect(feed(known, ['error', { ...error401.params, threadId: 'thr_other' }])).toEqual([]);
   });
 
   it('turn interrupted: nothing after our cancel, runtime_error otherwise; open messages are completed', () => {

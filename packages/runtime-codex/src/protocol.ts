@@ -37,6 +37,7 @@ export const NOTIFY = {
   commandOutputDelta: 'item/commandExecution/outputDelta',
   tokenUsageUpdated: 'thread/tokenUsage/updated',
   turnCompleted: 'turn/completed',
+  error: 'error',
 } as const;
 
 /** ServerRequest.ts: every server → client request of 0.170.0. */
@@ -199,6 +200,8 @@ export type ItemCompletedNotification = { item: ThreadItem | OtherItem; threadId
 export type AgentMessageDeltaNotification = { threadId: string; turnId: string; itemId: string; delta: string };
 /** v2/CommandExecutionOutputDeltaNotification.ts */
 export type CommandExecutionOutputDeltaNotification = { threadId: string; turnId: string; itemId: string; delta: string };
+/** v2/ErrorNotification.ts: a turn error; `willRetry` true while Codex retries the request itself. */
+export type ErrorNotification = { error: TurnError; willRetry: boolean; threadId: string; turnId: string };
 /** v2/TurnCompletedNotification.ts */
 export type TurnCompletedNotification = { threadId: string; turn: Turn };
 /** v2/TokenUsageBreakdown.ts */

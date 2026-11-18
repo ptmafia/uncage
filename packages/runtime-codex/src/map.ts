@@ -4,6 +4,7 @@ import {
   type AgentMessageDeltaNotification,
   type CodexErrorInfo,
   type CommandExecutionOutputDeltaNotification,
+  type ErrorNotification,
   type ItemCompletedNotification,
   type ItemStartedNotification,
   type OtherItem,
@@ -251,6 +252,17 @@ export function createMapper(o: MapperOptions = {}): CodexMapper {
         case NOTIFY.tokenUsageUpdated: {
           usage = (params as ThreadTokenUsageUpdatedNotification).tokenUsage;
           return [];
+        }
+        case NOTIFY.error: {
+          // A missing or rejected login never heals by retrying, but Codex retries it (live, 0.170.0:
+          // ten 401s over ~20 s before the turn fails): end the run at the first one.
+          const { error, turnId } = params as ErrorNotification;
+          if (!isAuthError(error?.codexErrorInfo) || (mapper.turnId !== undefined && turnId !== mapper.turnId)) {
+            count(unmapped.notifications, method);
+            return [];
+          }
+          // Its `message` is a retry notice ("Reconnecting... 2/5"); `additionalDetails` says why.
+          return ended({ id: turnId, status: 'failed', error: { ...error, message: error.additionalDetails || error.message } });
         }
         case NOTIFY.turnCompleted: {
           const { turn } = params as TurnCompletedNotification;
