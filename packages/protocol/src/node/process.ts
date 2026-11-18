@@ -1,22 +1,38 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import type { RunExec, SpawnSpec } from '../runtime.js';
-import { systemTool } from './exe.js';
+import { isCmdLine, systemTool } from './exe.js';
+
+/** On abort: how long a backend gets after the interrupt (and SIGTERM) before SIGKILL. */
+export const KILL_GRACE_MS = 3_000;
+/** After a run's terminal event: how long a backend may linger before its tree is killed. */
+export const LINGER_KILL_MS = 10_000;
 
 /**
  * Starts a run's backend: `wrap(spec)` when a wrapper (the OS sandbox) is set, else `spec`, with
  * exactly `env` (never merged with `process.env`), no shell, no console window, and on POSIX in its
- * own process group so `killTree` reaches its children.
+ * own process group so `killTree` reaches its children. A Windows `cmd.exe /d /s /c "<line>"` spec
+ * (see `cmdLine`) is passed verbatim, so Node does not quote the already-quoted command line again.
  */
 export function spawnRun(spec: SpawnSpec, o: { cwd: string; env: Record<string, string>; wrap: RunExec['wrap']; stdio?: 'pipe' }): ChildProcess {
   const cmd = o.wrap ? o.wrap(spec) : spec;
-  return spawn(cmd.file, cmd.args, {
+  return spawn(cmd.file, cmd.args, spawnRunOptions(cmd, o));
+}
+
+/** The `spawn` options `spawnRun` uses for `cmd` (exported for tests). */
+export function spawnRunOptions(
+  cmd: SpawnSpec,
+  o: { cwd: string; env: Record<string, string>; stdio?: 'pipe' },
+  platform: NodeJS.Platform = process.platform,
+): SpawnOptions {
+  return {
     cwd: o.cwd,
     env: o.env,
     stdio: o.stdio ?? 'pipe',
     windowsHide: true,
-    detached: process.platform !== 'win32',
+    detached: platform !== 'win32',
     shell: false,
-  });
+    ...(platform === 'win32' && isCmdLine(cmd.file, cmd.args) && { windowsVerbatimArguments: true }),
+  };
 }
 
 /** The OS calls `killTree` makes; replaced in tests to exercise the Windows path anywhere. */
@@ -98,4 +114,62 @@ export function killTreeWith(child: ChildProcess, graceMs: number, ops: KillOps)
  */
 export function killTree(child: ChildProcess, graceMs: number): Promise<void> {
   return killTreeWith(child, graceMs, defaultOps);
+}
+
+const groupAliveWith = (ops: KillOps, pgid: number): boolean => {
+  try {
+    ops.killGroup(pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * `reapGroup` with injectable OS calls: after a group leader exited, what it left running in its
+ * POSIX process group (a backgrounded shell command, a dev server, a bridge) gets SIGTERM, then
+ * SIGKILL after `graceMs` if the group still has members. A live group keeps its id from being
+ * reused, so nothing is sent once the group is empty. No-op on Windows, where `killTree`'s
+ * `taskkill /T` ends the tree only while the leader runs.
+ */
+export function reapGroupWith(child: ChildProcess, graceMs: number, ops: KillOps): void {
+  const pgid = child.pid;
+  if (ops.platform === 'win32' || pgid === undefined || !groupAliveWith(ops, pgid)) return;
+  try {
+    ops.killGroup(pgid, 'SIGTERM');
+  } catch {
+    return;
+  }
+  const timer = setTimeout(() => {
+    if (!groupAliveWith(ops, pgid)) return;
+    try {
+      ops.killGroup(pgid, 'SIGKILL');
+    } catch {
+      /* emptied meanwhile */
+    }
+  }, graceMs);
+  timer.unref();
+}
+
+/** Reap what an exited group leader left in its process group (see `reapGroupWith`). */
+export function reapGroup(child: ChildProcess, graceMs: number = KILL_GRACE_MS): void {
+  reapGroupWith(child, graceMs, defaultOps);
+}
+
+/**
+ * Kills `child`'s tree (`killTree`, grace `KILL_GRACE_MS`) after `ms` unless it exits first; the
+ * timer never keeps the process alive. Once the child exited, by itself or killed, whatever it left
+ * in its process group is reaped (`reapGroup`). A child that already exited is reaped at once.
+ */
+export function killTreeAfter(child: ChildProcess, ms: number): void {
+  if (exited(child)) {
+    reapGroup(child);
+    return;
+  }
+  const timer = setTimeout(() => void killTree(child, KILL_GRACE_MS), ms);
+  timer.unref();
+  child.once('exit', () => {
+    clearTimeout(timer);
+    reapGroup(child);
+  });
 }

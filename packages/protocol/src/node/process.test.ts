@@ -5,8 +5,8 @@ import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SpawnSpec } from '../runtime.js';
-import { killTree, spawnRun } from './index.js';
-import { killTreeWith, type KillOps } from './process.js';
+import { killTree, killTreeAfter, spawnRun } from './index.js';
+import { killTreeWith, reapGroupWith, spawnRunOptions, type KillOps } from './process.js';
 
 const tmp = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'uncage-proc-')));
 const alive = (pid: number): boolean => {
@@ -72,6 +72,24 @@ describe.skipIf(process.platform === 'win32')('killTree (POSIX)', () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(250);
     expect(child.signalCode).toBe('SIGKILL');
     await vi.waitFor(() => expect(alive(grandchild)).toBe(false), { timeout: 2000, interval: 50 });
+  }, 10_000);
+
+  it('killTreeAfter reaps what a leader that exited by itself left in its group', async () => {
+    // The leader backgrounds a grandchild in its own group and exits at once.
+    const child = spawnRun({ file: '/bin/sh', args: ['-c', 'sleep 60 & echo $!'] }, { cwd: tmp(), env: { PATH: '/usr/bin:/bin' }, wrap: null });
+    const grandchild = await new Promise<number>((resolve) => child.stdout!.once('data', (d: Buffer) => resolve(Number(d.toString().trim()))));
+    killTreeAfter(child, 60_000);
+    await vi.waitFor(() => expect(alive(grandchild)).toBe(false), { timeout: 5000, interval: 50 });
+    expect(child.exitCode).toBe(0);
+  }, 10_000);
+
+  it('killTreeAfter on an already-exited leader reaps its group at once', async () => {
+    const child = spawnRun({ file: '/bin/sh', args: ['-c', 'sleep 60 & echo $!'] }, { cwd: tmp(), env: { PATH: '/usr/bin:/bin' }, wrap: null });
+    const grandchild = await new Promise<number>((resolve) => child.stdout!.once('data', (d: Buffer) => resolve(Number(d.toString().trim()))));
+    await new Promise((r) => (child.exitCode !== null ? r(null) : child.once('exit', r)));
+    expect(alive(grandchild)).toBe(true);
+    killTreeAfter(child, 60_000);
+    await vi.waitFor(() => expect(alive(grandchild)).toBe(false), { timeout: 5000, interval: 50 });
   }, 10_000);
 
   it('resolves at once for a child that already exited', async () => {
@@ -145,5 +163,51 @@ describe('killTree never signals a gone PID', () => {
       await vi.advanceTimersByTimeAsync(5000);
       expect(sent.filter((s) => s === 'SIGKILL')).toHaveLength(straggler ? 1 : 0);
     }
+  });
+});
+
+describe('reapGroup', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('posix: SIGTERM to a live group, SIGKILL after the grace only if members remain; nothing to an empty group', async () => {
+    vi.useFakeTimers();
+    for (const survivors of [false, true]) {
+      const child = fakeChild();
+      child.exit();
+      let members = true;
+      const sent: Array<NodeJS.Signals | 0> = [];
+      const killGroup: KillOps['killGroup'] = (_pgid, sig) => {
+        if (sig === 0 && !members) throw new Error('ESRCH');
+        sent.push(sig);
+        if (sig === 'SIGTERM' && !survivors) members = false;
+      };
+      reapGroupWith(child, 1000, { platform: 'linux', killGroup, taskkill: vi.fn() });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent.filter((x) => x !== 0)).toEqual(survivors ? ['SIGTERM', 'SIGKILL'] : ['SIGTERM']);
+    }
+    const empty = vi.fn((_p: number, sig: NodeJS.Signals | 0) => {
+      if (sig === 0) throw new Error('ESRCH');
+    });
+    reapGroupWith(fakeChild(), 1000, { platform: 'linux', killGroup: empty, taskkill: vi.fn() });
+    expect(empty.mock.calls.map((c) => c[1])).toEqual([0]);
+  });
+
+  it('win32: never signals (taskkill /T covers the tree only while the leader runs)', () => {
+    const killGroup = vi.fn();
+    const taskkill = vi.fn();
+    reapGroupWith(fakeChild(), 1000, { platform: 'win32', killGroup, taskkill });
+    expect(killGroup).not.toHaveBeenCalled();
+    expect(taskkill).not.toHaveBeenCalled();
+  });
+});
+
+describe('spawnRunOptions', () => {
+  const o = { cwd: '/w', env: { A: '1' } };
+  it('a cmd.exe command line is passed verbatim on Windows; nothing else is', () => {
+    const line = { file: 'C:\\Windows\\System32\\cmd.exe', args: ['/d', '/s', '/c', '""C:\\a b\\x.cmd" "app-server""'] };
+    expect(spawnRunOptions(line, o, 'win32')).toMatchObject({ windowsVerbatimArguments: true, detached: false, shell: false, windowsHide: true, env: { A: '1' } });
+    expect(spawnRunOptions({ file: 'C:\\x.exe', args: ['a'] }, o, 'win32')).not.toHaveProperty('windowsVerbatimArguments');
+    expect(spawnRunOptions(line, o, 'linux')).not.toHaveProperty('windowsVerbatimArguments');
+    expect(spawnRunOptions({ file: '/bin/x', args: [] }, o, 'linux')).toMatchObject({ detached: true });
   });
 });

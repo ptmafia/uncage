@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { cmdLine, findCommand, isCmdLine, isSystemTool, parseNpmCmdShim, resolveCommand, safeExecFile, systemCmd, systemTool, UnsafeCommandError } from './exe.js';
+import { cmdLine, findCommand, isCmdLine, isSystemTool, parseNpmCmdShim, resolveCommand, safeExecFile, systemCmd, systemTool, UnsafeCommandError, withArgs } from './exe.js';
 
 // CI runs this file on ubuntu, macos and windows (the platform is injected where it matters).
 
@@ -184,5 +184,28 @@ describe('resolveCommand', () => {
       expect(await safeExecFile('icacls', ['a'], { platform: 'darwin' })).toEqual({ file: 'icacls', args: ['a'] });
       expect(await safeExecFile('C:\\x\\y.exe', [], { ...win, env })).toEqual({ file: 'C:\\x\\y.exe', args: [] });
     });
+  });
+});
+
+describe('withArgs', () => {
+  it('appends to a plain spec; puts arguments inside a cmd.exe command line', () => {
+    expect(withArgs({ file: '/usr/bin/codex', args: [] }, ['app-server'])).toEqual({ file: '/usr/bin/codex', args: ['app-server'] });
+    const cmd = 'C:\\Windows\\System32\\cmd.exe';
+    const spec = { file: cmd, args: ['/d', '/s', '/c', `"${cmdLine(['C:\\Program Files\\codex\\codex.cmd'])}"`] };
+    const out = withArgs(spec, ['app-server', '--listen']);
+    expect(out.args).toEqual(['/d', '/s', '/c', '""C:\\Program Files\\codex\\codex.cmd" "app-server" "--listen""']);
+    expect(isCmdLine(out.file, out.args)).toBe(true);
+    expect(withArgs(spec, [])).toBe(spec);
+    expect(() => withArgs(spec, ['100%'])).toThrow(UnsafeCommandError);
+  });
+
+  it('matches resolveCommand given the arguments up front', async () => {
+    const d = await tmp();
+    await writeFile(join(d, 'tool.cmd'), '@echo hi\r\n');
+    const env = { PATH: d, PATHEXT: '.COM;.EXE;.BAT;.CMD', SystemRoot: 'C:\\Windows' };
+    const bare = await resolveCommand('tool', [], { platform: 'win32', env });
+    const full = await resolveCommand('tool', ['app-server'], { platform: 'win32', env });
+    expect(bare?.via).toBe('cmd');
+    expect(withArgs({ file: bare!.file, args: bare!.args }, ['app-server'])).toEqual({ file: full!.file, args: full!.args });
   });
 });

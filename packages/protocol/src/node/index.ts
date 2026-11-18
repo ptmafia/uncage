@@ -6,7 +6,7 @@
  * @module node
  */
 export { materializeSkills } from './skills.js';
-export { killTree, spawnRun } from './process.js';
+export { KILL_GRACE_MS, LINGER_KILL_MS, killTree, killTreeAfter, reapGroup, spawnRun } from './process.js';
 export {
   cmdLine,
   findCommand,
@@ -19,6 +19,7 @@ export {
   systemTool,
   type SystemToolName,
   UnsafeCommandError,
+  withArgs,
   type ResolvedCommand,
   type ResolveOptions,
 } from './exe.js';
