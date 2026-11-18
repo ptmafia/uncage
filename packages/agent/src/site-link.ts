@@ -12,7 +12,7 @@ import { defaultRunEnvironment, type RunEnvironment } from './runtime/environmen
 import { RuntimeHost, type ReportSink } from './runtime/host.js';
 import type { RuntimeRegistry } from './runtime/registry.js';
 import { SiteState } from './state.js';
-import type { GrantStore } from './trust/grant-store.js';
+import { fileStamp, type GrantStore } from './trust/grant-store.js';
 import { errorFromStatus, resolveToken, tryJson, unavailable } from './transport/types.js';
 import {
   TransportError,
@@ -193,6 +193,8 @@ export class SiteLink {
   private readonly wakers = new Set<() => void>();
   /** Failed connection attempts since the last progress (a pull answered or a batch acked). */
   private attempt = 0;
+  /** The grant and pending files' stamps when the guard and environment last read them (review B3). */
+  private grantStamp: string | null = null;
   /** The first successful hello has decided whether this process starts with a replay floor. */
   private floorChecked = false;
 
@@ -373,6 +375,7 @@ export class SiteLink {
     const { logger } = this.o;
     while (!this.halted) {
       try {
+        this.grantStamp = await this.grantFilesStamp();
         const grant = await this.grantStatus();
         await this.host.refreshEnvironment();
         const res = await this.transport.hello({
@@ -567,6 +570,26 @@ export class SiteLink {
     if (failure) throw failure.e;
   }
 
+  /** The stamps of this site's grant and pending manifest files (null without a grant store). */
+  private async grantFilesStamp(): Promise<string | null> {
+    const g = this.o.grants;
+    if (!g) return null;
+    return `${await fileStamp(g.grantPath(this.key))}|${await fileStamp(g.pendingPath(this.key))}`;
+  }
+
+  /**
+   * A grant accepted (or a manifest stored) by another process (`uncage sites accept`) changes the
+   * files without a `grantUpdate` or a new hello: once per command poll, when the files changed, the
+   * guard and the run environment re-read them (ledger "Ruling (final B3)").
+   */
+  private async rereadChangedGrant(): Promise<void> {
+    const stamp = await this.grantFilesStamp().catch(() => null);
+    if (stamp === null || stamp === this.grantStamp) return;
+    this.grantStamp = stamp;
+    await this.o.guard.refresh?.(this.key);
+    await this.host.refreshEnvironment();
+  }
+
   private async pullLoop(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
       let commands;
@@ -577,6 +600,7 @@ export class SiteLink {
         throw e;
       }
       this.attempt = 0;
+      await this.rereadChangedGrant();
       for (const cmd of commands) {
         if (signal.aborted) return;
         if (cmd.seq <= this.state.commandCursor) continue;

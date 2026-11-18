@@ -6,12 +6,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAgent } from '../agent.js';
 import { readAudit } from '../audit.js';
 import { siteDir, workspaceDir } from '../paths.js';
+import { defaultRunEnvironment, type RunEnvironment } from '../runtime/environment.js';
 import { RuntimeRegistry } from '../runtime/registry.js';
 import { scriptedRuntime } from '../runtime/test-support.js';
 import { keychainToken, tokenAccount, type SecretStore } from '../secrets/index.js';
 import { SiteLink, type GrantPendingEvent } from '../site-link.js';
 import type { GrantText } from '../trust/confirm-text.js';
-import type { GrantStore } from '../trust/grant-store.js';
+import { GrantStore } from '../trust/grant-store.js';
+import { loadSigningKey } from '../trust/signing.js';
 import { createGrantGuard } from '../trust/guard.js';
 import type { ConnectOptions } from './connect.js';
 import { acceptSite, listSites, loadSiteOptions, removeSite, revokeSite, sitesFile } from './sites.js';
@@ -56,7 +58,11 @@ async function connected(capabilities: CapabilityManifest = V1, confirm: Connect
 }
 
 /** A site link as the agent builds it from the registry: keychain token, real guard, grant store. */
-async function startLink(h: PairingHub, a: Home, o: { onGrantPending?: (e: GrantPendingEvent) => void; token?: ReturnType<typeof keychainToken> } = {}) {
+async function startLink(
+  h: PairingHub,
+  a: Home,
+  o: { onGrantPending?: (e: GrantPendingEvent) => void; token?: ReturnType<typeof keychainToken>; environment?: RunEnvironment } = {},
+) {
   const [site] = await loadSiteOptions(a.home, a.secrets);
   const token = o.token ?? (site!.token as ReturnType<typeof keychainToken>);
   const guard = createGrantGuard({ store: a.grants, siteKeyOf: (s) => s, workspaceOf: (s) => workspaceDir(a.home, s) });
@@ -77,6 +83,7 @@ async function startLink(h: PairingHub, a: Home, o: { onGrantPending?: (e: Grant
     grants: a.grants,
     onRevoked: (siteKey) => (removed = removeSite({ home: a.home, siteKey, secrets: a.secrets, grants: a.grants })),
     ...(o.onGrantPending && { onGrantPending: o.onGrantPending }),
+    ...(o.environment && { environment: o.environment }),
     hello: { agentVersion: '1.0.0-test', name: 'box', os: 'linux' },
     logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
     fetch: h.fetch,
@@ -434,5 +441,35 @@ describe('bearer requests (review A6/B9)', () => {
     const paths = new Set(sent.map((x) => x.path));
     for (const p of ['POST /uncage/agent/hello', 'GET /uncage/agent/manifest', 'POST /uncage/agent/grant', 'POST /uncage/agent/revoke']) expect([...paths]).toContain(p);
     expect(sent.filter((x) => x.redirect !== 'error')).toEqual([]);
+  });
+});
+
+describe('a grant accepted by another process (review B3)', () => {
+  it('the running link re-reads it within one command poll: guard and run environment', async () => {
+    const { h, a, r } = await connected(V1);
+    await h.reconfigure(V2);
+    // The run environment's per-site answers come from the accepted grant, as in the sandboxed one.
+    let shell: 'none' | 'workspace' = 'none';
+    const refreshed: string[] = [];
+    const environment: RunEnvironment = {
+      ...defaultRunEnvironment({ home: a.home }),
+      siteShell: () => shell,
+      refresh: async (site) => {
+        refreshed.push(site);
+        shell = (await a.grants.get(site))?.manifest.shell ?? 'none';
+      },
+    };
+    const { link } = await startLink(h, a, { environment });
+    await expect.poll(async () => (await h.machines())[0]?.grant?.state, poll).toBe('pending');
+    await expect.poll(() => link.status().state, poll).toBe('online');
+    expect(shell).toBe('none');
+    // `uncage sites accept` in another process: same files, its own GrantStore, no grantUpdate.
+    const other = new GrantStore({ home: a.home, key: await loadSigningKey(a.secrets) });
+    expect(await acceptSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: other, acceptHash: await manifestHash(V2), runtimes: TEST_RUNTIMES, sandbox: 'weak', fetch: h.fetch })).toBe('accepted');
+    const before = refreshed.length;
+    // The hub's long poll is 200 ms here: picked up well within a couple of cycles.
+    await expect.poll(() => shell, { timeout: 2000, interval: 20 }).toBe('workspace');
+    expect(refreshed.length).toBeGreaterThan(before);
+    expect(link.status().state).toBe('online');
   });
 });

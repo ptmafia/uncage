@@ -300,7 +300,9 @@ that cannot be shown falls back and is never a decline.
   (`~/.uncage/runtime-state/<key>`) are removed; the site's folder is kept.
 
 A grant accepted while a run is in progress applies to the guard at once; the run keeps the network
-allowlist and sandbox it was prepared with until it ends.
+allowlist and sandbox it was prepared with until it ends. A grant accepted by another process (the
+CLI while the agent runs) is picked up by the running agent's guard and run environment within one
+command poll.
 
 ## Pairing
 
