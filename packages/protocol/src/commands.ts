@@ -22,6 +22,9 @@ export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
     prompt: z.string(),
     permission: z.enum(RUN_PERMISSIONS),
     tools: z.array(ToolDescriptorSchema),
+    /** The session's runtime and settings, so the agent needs no session lookup (the hub always sends both). */
+    runtime: z.string().optional(),
+    settings: z.record(z.string(), z.unknown()).optional(),
   }),
   cancelRun: z.looseObject({ runId: z.string() }),
   decide: z.looseObject({ approvalId: z.string(), decision: z.enum(['allow', 'deny']) }),

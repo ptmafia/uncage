@@ -49,6 +49,16 @@ describe('createHub', () => {
     await store.close();
   });
 
+  it('405 lists the allowed methods', async () => {
+    const store = await pgliteHubStore({});
+    const hub = createHub({ ...base, store });
+    const res = (await hub.handle(new Request('https://site.test/uncage/agent/hello', { method: 'PUT' })))!;
+    expect(res.status).toBe(405);
+    expect(res.headers.get('allow')).toBe('POST');
+    await hub.close();
+    await store.close();
+  });
+
   it('answers 400 for malformed percent-encoding in a parameter', async () => {
     const store = await pgliteHubStore({});
     const hub = createHub({ ...base, store });

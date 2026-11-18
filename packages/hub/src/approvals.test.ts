@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { memoryBus } from './bus/index.js';
 import { createHub, type Hub, type HubOptions } from './hub.js';
 import { pgliteHubStore } from './node/index.js';
-import type { HubStore } from './store/types.js';
+import type { HubStore, HubTx } from './store/types.js';
 import { insertMachineWithToken } from './test-helpers.js';
 
 const AT = '2026-11-16T00:00:00.000Z';
@@ -134,5 +134,26 @@ describe('approvals', () => {
 
   it('a revoked machine’s approval is 404', async () => {
     expect((await decide(hubs[0]!, 'a2', { decision: 'allow' })).status).toBe(404);
+  });
+});
+
+describe('decide race', () => {
+  it('a decision that lost the race answers approval_already_decided even when the run ended', async () => {
+    const { decide: decideTx } = await import('./approvals.js');
+    const base0 = { id: 'a1', sessionId: 's1', runId: 'r1', machineId: 'm1', title: 't', createdAt: AT };
+    const decided = { ...base0, decision: 'deny' as const, decidedBy: 'u2', decidedAt: AT };
+    let locked = false;
+    const t = {
+      findApprovalsById: async () => [base0],
+      getSession: async () => ({ id: 's1', userId: 'u1', machineId: 'm1', runtime: 'x', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT }),
+      lockMachine: async () => {
+        locked = true;
+        return { id: 'm1', protocol: [1, 0] };
+      },
+      getApproval: async () => (locked ? decided : base0),
+      getRun: async () => ({ id: 'r1', sessionId: 's1', state: 'completed', createdAt: AT, tools: [] }),
+      decideApproval: async () => 'lost',
+    } as unknown as HubTx;
+    expect((await decideTx(t, 'a1', 'allow', 'u1', NOW)).outcome).toBe('lost');
   });
 });

@@ -1,4 +1,6 @@
 import {
+  MAX_REPORTS,
+  MAX_REPORTS_BODY_BYTES,
   AgentHelloRequestSchema,
   AgentReportsRequestSchema,
   PROTOCOL,
@@ -35,9 +37,6 @@ export type AgentApiDeps = {
 const TOUCH_INTERVAL_MS = 30_000;
 /** Most commands returned by one poll; the agent asks again with the new cursor. */
 const COMMAND_BATCH = 100;
-/** Most reports accepted in one POST, and the largest accepted body. */
-export const MAX_REPORTS = 1000;
-export const MAX_REPORTS_BODY_BYTES = 4 * 1024 * 1024;
 
 /** Largest accepted hello body, and the most characters kept of its `agentVersion`, `name` and `os`. */
 export const MAX_HELLO_BODY_BYTES = 64 * 1024;

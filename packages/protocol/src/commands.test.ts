@@ -43,3 +43,13 @@ describe('CommandArgsSchemas.startRun', () => {
     }
   });
 });
+
+describe('CommandArgsSchemas.startRun runtime and settings', () => {
+  it('accepts optional runtime and settings and rejects wrong types', () => {
+    const ok = { ...startRun, runtime: 'fake', settings: { model: 'x' } };
+    expect(CommandArgsSchemas.startRun.safeParse(ok).data).toEqual(ok);
+    expect(CommandArgsSchemas.startRun.safeParse(startRun).success).toBe(true);
+    expect(CommandArgsSchemas.startRun.safeParse({ ...startRun, runtime: 1 }).success).toBe(false);
+    expect(CommandArgsSchemas.startRun.safeParse({ ...startRun, settings: 'x' }).success).toBe(false);
+  });
+});

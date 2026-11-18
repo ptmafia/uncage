@@ -9,6 +9,9 @@ export const ERROR_CODES = [
   'run_not_active',
   'session_busy',
   'tool_not_offered',
+  'grant_denied',
+  'grant_pending',
+  'runtime_unavailable',
   'rate_limited',
   'internal',
 ] as const;

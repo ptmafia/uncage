@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { HubHttpError } from './http/errors.js';
-import { ingest, ingestReports } from './ingest.js';
+import { ingest, ingestReports, isTransientDbError } from './ingest.js';
 import { pgliteHubStore } from './node/index.js';
 import type { HubStore, HubTx, MachineRecord } from './store/types.js';
 
@@ -34,6 +34,44 @@ afterEach(() => store.close());
 
 const run = (from: number, reports: unknown[]) => store.tx((t) => ingestReports(t, machine, from, reports));
 const events = (sessionId = 's1') => store.tx((t) => t.readEvents(sessionId, 0, 1000));
+
+describe('transient database errors', () => {
+  const failing = (code: string): HubStore => ({
+    ...store,
+    tx: (fn) =>
+      store.tx((t) => {
+        let first = true;
+        const wrapped: HubTx = Object.create(t) as HubTx;
+        wrapped.appendEvent = (e) => {
+          if (first) {
+            first = false;
+            throw Object.assign(new Error('boom'), { code });
+          }
+          return t.appendEvent(e);
+        };
+        return fn(wrapped);
+      }),
+  });
+
+  it('a transient database error fails the whole batch', async () => {
+    await expect(ingest(failing('40P01'), machine, 0, [ev(1), ev(2)])).rejects.toThrow('boom');
+    expect(await store.tx((t) => t.getReportCursor('m1'))).toBe(0);
+    expect(await events()).toHaveLength(0);
+  });
+
+  it('a non-transient database error skips that report only', async () => {
+    const r = await ingest(failing('23505'), machine, 0, [ev(1), ev(2)]);
+    expect(r).toMatchObject({ cursor: 2, skipped: 1 });
+    expect(await events()).toHaveLength(1);
+  });
+
+  it('classifies transient codes', () => {
+    for (const c of ['40001', '08006', '57014', '55P03']) expect(isTransientDbError({ code: c })).toBe(true);
+    for (const c of ['23505', '42P01']) expect(isTransientDbError({ code: c })).toBe(false);
+    expect(isTransientDbError(new Error('x'))).toBe(false);
+    expect(isTransientDbError(null)).toBe(false);
+  });
+});
 
 describe('ingestReports', () => {
   it('ingest ignores already-accepted reports', async () => {
@@ -168,6 +206,17 @@ describe('ingestReports', () => {
     expect(await store.tx((t) => t.getApproval('m2', 'taken'))).toMatchObject({ sessionId: 's2', machineId: 'm2', title: 'theirs' });
     expect(await store.tx((t) => t.getApproval('m1', 'taken'))).toMatchObject({ sessionId: 's1', machineId: 'm1', title: 'mine' });
     expect((await events()).map((e) => e.type)).toEqual(['approval.requested']);
+  });
+
+  it('approval.requested takes one run id for the row and the envelope', async () => {
+    await run(0, [ev(1, 'approval.requested', { approval: { id: 'a1', runId: 'r1' } })]);
+    expect((await events())[0]).toMatchObject({ type: 'approval.requested', runId: 'r1' });
+    expect(await store.tx((t) => t.getApproval('m1', 'a1'))).toMatchObject({ runId: 'r1' });
+    // an envelope run id of another session's run is skipped, never replaced by the payload's
+    const r = await run(1, [ev(2, 'approval.requested', { approval: { id: 'a2', runId: 'r1' } }, { runId: 'r2' })]);
+    expect(r.skipped).toBe(1);
+    expect(await store.tx((t) => t.getApproval('m1', 'a2'))).toBeNull();
+    expect(await events()).toHaveLength(1);
   });
 
   it('toolCall inserts a pending tool call when the run was offered the tool', async () => {

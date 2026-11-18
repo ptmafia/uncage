@@ -243,11 +243,14 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         const cmd = await t.appendCommand(session.machineId, {
           id: `run:${session.id}:${body.idempotencyKey}`,
           op: 'startRun',
-          args: { sessionId: session.id, runId, prompt: body.prompt, permission, tools },
+          args: { sessionId: session.id, runId, prompt: body.prompt, permission, tools, runtime: session.runtime, settings: session.settings },
           at,
         });
         const storedRunId = (cmd.args as { runId?: unknown } | null)?.runId;
         if (storedRunId !== runId) {
+          if ((cmd.args as { prompt?: unknown } | null)?.prompt !== body.prompt) {
+            throw new HubHttpError(409, { code: 'invalid_request', message: 'idempotencyKey was already used with a different prompt' });
+          }
           const existing = typeof storedRunId === 'string' ? await t.getRun(storedRunId) : null;
           if (!existing) throw new Error(`startRun replay: command ${cmd.id} names no stored run`);
           return { run: existing, hints: [] as Hint[] };

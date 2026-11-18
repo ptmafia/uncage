@@ -123,7 +123,7 @@ export function createHub(opts: HubOptions): Hub {
       if (!m.inBase) return null;
       if (!m.handler) {
         return m.pathMatched
-          ? errorResponse(405, { code: 'invalid_request', message: 'Method not allowed' })
+          ? withAllow(errorResponse(405, { code: 'invalid_request', message: 'Method not allowed' }), m.allow)
           : errorResponse(404, { code: 'not_found', message: 'Not found' });
       }
       try {
@@ -143,4 +143,9 @@ export function createHub(opts: HubOptions): Hub {
       if (ownsBus) await bus.close();
     },
   };
+}
+
+function withAllow(res: Response, allow: string[] | undefined): Response {
+  if (allow && allow.length > 0) res.headers.set('allow', allow.join(', '));
+  return res;
 }

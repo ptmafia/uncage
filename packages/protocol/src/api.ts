@@ -11,6 +11,11 @@ import { ProtocolRangeSchema, VersionSchema, type ProtocolRange, type ProtocolVe
 
 const Seq = z.number().int().nonnegative();
 
+/** Most reports the hub accepts in one POST or frame. */
+export const MAX_REPORTS = 1000;
+/** Largest report body (bytes) the hub accepts. */
+export const MAX_REPORTS_BODY_BYTES = 4 * 1024 * 1024;
+
 /* ------------------------------------------------------------------ agent API (machine token) */
 
 /** `POST /agent/hello` body. The hub keeps at most 256 characters of `agentVersion`, `name` and `os`. */

@@ -140,6 +140,12 @@ export async function ingest(
   return { cursor, skipped: 0, hints: [], toolCalls: [] };
 }
 
+/** SQLSTATE class 40 (rollback), 08 (connection), 57 (operator intervention) or 55P03 (lock not available). */
+export function isTransientDbError(e: unknown): boolean {
+  const code = isRecord(e) ? e.code : undefined;
+  return typeof code === 'string' && (/^(40|08|57)/.test(code) || code === '55P03');
+}
+
 /**
  * Applies one report inside a savepoint: a database error while applying it (a value the store
  * refuses, a constraint) undoes only that report's writes, and the report is skipped like any other
@@ -151,6 +157,9 @@ async function applyIsolated(ctx: Ctx, raw: unknown): Promise<void> {
   try {
     await ctx.t.savepoint(() => applyReport(ctx, raw));
   } catch (e) {
+    // A transient error (deadlock, connection loss, lock timeout) says nothing about the report: fail the
+    // batch so the agent resends it, rather than skipping a report that would apply on retry.
+    if (isTransientDbError(e)) throw e;
     ctx.hints = hints;
     ctx.toolCalls.length = toolCalls;
     skip(ctx, raw, `failed to apply: ${e instanceof Error ? e.message : String(e)}`);
@@ -238,6 +247,10 @@ function runIdOf(r: EventReport): string | undefined {
   return str(r.payload.runId) ?? (isRecord(r.payload.run) ? str(r.payload.run.id) : undefined);
 }
 
+function approvalPayloadRunId(payload: unknown): string | undefined {
+  return isRecord(payload) && isRecord(payload.approval) ? str(payload.approval.runId) : undefined;
+}
+
 async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void> {
   if (!EVENT_TYPE_PATTERN.test(r.type)) return skip(ctx, raw, `event type ${JSON.stringify(r.type.slice(0, 200))} does not match EVENT_TYPE_PATTERN`);
   // The hub authors these itself while changing its own state (I1); an agent may not.
@@ -247,8 +260,9 @@ async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void>
   const move = RUN_TRANSITIONS[r.type];
   // Run lifecycle events carry their run id in the envelope even when the agent put it only in the payload.
   // Any other event keeps its run id only when that run belongs to the session (else it is stored without one).
-  let runId = move ? runIdOf(r) : r.runId;
-  if (!move && runId !== undefined && !(await sessionRun(ctx, session, runId))) runId = undefined;
+  // An approval's run id is resolved once: the envelope's wins, else the payload's; the row and the event share it.
+  let runId = move ? runIdOf(r) : r.type === 'approval.requested' ? (r.runId ?? approvalPayloadRunId(r.payload)) : r.runId;
+  if (!move && r.type !== 'approval.requested' && runId !== undefined && !(await sessionRun(ctx, session, runId))) runId = undefined;
   const envelope = {
     sessionId: session.id,
     ...(runId !== undefined ? { runId } : {}),
@@ -271,9 +285,8 @@ async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void>
     }
     if (r.type === 'approval.requested') {
       const a = (r.payload as { approval: Record<string, unknown> & { id: string } }).approval;
-      const approvalRunId = r.runId ?? str(a.runId);
-      const run = await sessionRun(ctx, session, approvalRunId);
-      if (!run) return skip(ctx, raw, `approval.requested: run ${approvalRunId ?? '(none)'} is not in session ${session.id}`);
+      const run = await sessionRun(ctx, session, runId);
+      if (!run) return skip(ctx, raw, `approval.requested: run ${runId ?? '(none)'} is not in session ${session.id}`);
       const inserted = await ctx.t.insertApproval({
         id: a.id,
         sessionId: session.id,

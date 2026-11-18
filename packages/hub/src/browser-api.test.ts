@@ -275,6 +275,8 @@ describe('POST /api/sessions/:id/runs', () => {
       runId: a.json.run!.id,
       prompt: 'hi',
       permission: 'read',
+      runtime: 'claude',
+      settings: {},
       tools: [{ name: 'lookup', description: 'Look up an order', inputSchema: z.toJSONSchema(tool.input, { io: 'input' }), requiresConfirmation: true }],
     });
     expect(args.tools[0]!.inputSchema).toMatchObject({ type: 'object', properties: { orderId: { type: 'string' } }, required: ['orderId'] });
@@ -282,6 +284,27 @@ describe('POST /api/sessions/:id/runs', () => {
     expect((cmds[1]!.args as { permission: string }).permission).toBe('write');
     expect(hints.at(-1)).toBe(2);
     expect(await store.tx((t) => t.getRun(other.json.run!.id))).toMatchObject({ state: 'queued' });
+  });
+
+  it('an idempotency key replayed with a different prompt is 409', async () => {
+    const a = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', idempotencyKey: 'kp' } });
+    expect(a.status).toBe(202);
+    const diff = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'other', idempotencyKey: 'kp' } });
+    expect(diff.status).toBe(409);
+    expect(diff.json.code).toBe('invalid_request');
+    const same = await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', idempotencyKey: 'kp' } });
+    expect(same.status).toBe(202);
+    expect(same.json.run!.id).toBe(a.json.run!.id);
+  });
+
+  it('startRun carries runtime and settings', async () => {
+    await store.tx((t) =>
+      t.insertSession({ id: 's9', userId: 'u1', machineId: 'm1', runtime: 'fake', status: 'ready', settings: { model: 'm' }, lastSeq: 0, createdAt: AT }),
+    );
+    expect((await call('POST', '/api/sessions/s9/runs', { body: { prompt: 'hi', idempotencyKey: 'k' } })).status).toBe(202);
+    expect((await commands())[0]!.args).toMatchObject({ runtime: 'fake', settings: { model: 'm' } });
+    expect((await call('POST', '/api/sessions/s1/runs', { body: { prompt: 'hi', idempotencyKey: 'k' } })).status).toBe(202);
+    expect((await commands()).at(-1)!.args).toMatchObject({ runtime: 'claude', settings: {} });
   });
 
   it('refuses a second run while one is active with 409 session_busy; a retry of the active one is 202', async () => {

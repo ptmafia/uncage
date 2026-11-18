@@ -37,9 +37,11 @@ export async function decide(
   if (!machine || machine.revokedAt) return { outcome: 'missing' };
   // Read under the machine lock (ingest moves runs while holding it). A decision for a run that has
   // ended could never be acted on: it is refused and not recorded.
-  const run = await t.getRun(found.runId);
-  if (found.decision === undefined && (!run || isTerminalRunState(run.state))) {
-    return { outcome: 'run_not_active', approval: found, runState: run?.state ?? 'missing' };
+  // The decision is re-read here: a racing decider may have won since the unlocked read above.
+  const current = (await t.getApproval(found.machineId, approvalId)) ?? found;
+  const run = await t.getRun(current.runId);
+  if (current.decision === undefined && (!run || isTerminalRunState(run.state))) {
+    return { outcome: 'run_not_active', approval: current, runState: run?.state ?? 'missing' };
   }
 
   const at = now.toISOString();

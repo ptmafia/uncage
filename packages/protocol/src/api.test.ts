@@ -54,3 +54,11 @@ describe('wire schemas', () => {
     expect(CreateSessionRequestSchema.safeParse({ machineId: '', runtime: 'x' }).success).toBe(false);
   });
 });
+
+describe('report limits', () => {
+  it('exports the batch limits', async () => {
+    const { MAX_REPORTS, MAX_REPORTS_BODY_BYTES } = await import('./api.js');
+    expect(MAX_REPORTS).toBe(1000);
+    expect(MAX_REPORTS_BODY_BYTES).toBe(4 * 1024 * 1024);
+  });
+});
