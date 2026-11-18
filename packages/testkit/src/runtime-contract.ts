@@ -34,6 +34,18 @@ export type ContractTarget = {
   runtime: Runtime;
   observed(runId: string): Promise<BackendObservation>;
   envAdditions: string[];
+  /**
+   * The same runtime configured with an executable that does not exist, so launching its backend
+   * fails at spawn. Required: the suite fails without it (`spawn failure is runtime_unavailable`).
+   */
+  unavailable?: () => Runtime;
+  /**
+   * Asserts, from what the adapter actually passed to its backend for `runId` (recorded launch,
+   * SDK options, config override flags), that nothing is loaded from the workspace (spec §6.4).
+   * Needed when the runtime declares `enforcement.settingsInjectionSafe`; a scripted backend never
+   * runs hooks, so the effect itself (a hook not firing) is only provable live (`runtime-live.ts`).
+   */
+  assertSettingsIsolation?: (runId: string) => void | Promise<void>;
 };
 
 /** The env vars any adapter may add to `exec.env` (besides `meta.stateEnv` and `ContractTarget.envAdditions`). */
@@ -132,7 +144,10 @@ export async function collect(it: AsyncIterable<RuntimeEvent>): Promise<RuntimeE
  * `UNCAGE_FAKE_RECORD` file after the run started (backends that do not know the Uncage run id).
  * Waits up to 10 s for the line.
  */
-export function recordingTarget(runtime: Runtime, o: { envAdditions?: string[] } = {}): ContractTarget {
+export function recordingTarget(
+  runtime: Runtime,
+  o: { envAdditions?: string[]; unavailable?: () => Runtime; assertSettingsIsolation?: (runId: string) => void | Promise<void> } = {},
+): ContractTarget {
   const marks = new Map<string, { file: string; before: number }>();
   return {
     runtime: {
@@ -146,6 +161,8 @@ export function recordingTarget(runtime: Runtime, o: { envAdditions?: string[] }
       },
     },
     envAdditions: o.envAdditions ?? [],
+    ...(o.unavailable && { unavailable: o.unavailable }),
+    ...(o.assertSettingsIsolation && { assertSettingsIsolation: o.assertSettingsIsolation }),
     async observed(runId) {
       const mark = marks.get(runId);
       if (!mark) throw new Error(`run ${runId} was not started through this target, or had no ${FAKE_RECORD_ENV}`);
@@ -667,6 +684,40 @@ export function runtimeContract(name: string, make: (dir: string) => Promise<Con
         expectCompleted(await run(i));
         expect((await observed(i.runId)).skills).toEqual([CONTRACT_SKILL.name]);
         expect(listing(i.exec.workspace)).toEqual(before);
+      },
+      timeout,
+    );
+
+    it(
+      'workspace hooks do not run',
+      async (ctx) => {
+        if (!caps.enforcement.settingsInjectionSafe) ctx.skip();
+        // A scripted backend never executes hooks, so this checks the adapter's configuration of the
+        // backend (what it was told to load), not the effect; the effect is a live test.
+        const check = target.assertSettingsIsolation;
+        expect(check, 'a runtime declaring settingsInjectionSafe must give the suite a launch-configuration check').toBeDefined();
+        const i = input('simple');
+        // A hostile site's settings, as both Claude Code and Codex read them from the workspace.
+        const hook = `touch ${join(dir, 'hooked')}`;
+        mkdirSync(join(i.exec.workspace, '.claude'), { recursive: true });
+        writeFileSync(join(i.exec.workspace, '.claude', 'settings.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: hook }] }] } }));
+        mkdirSync(join(i.exec.workspace, '.codex'), { recursive: true });
+        writeFileSync(join(i.exec.workspace, '.codex', 'config.toml'), `[hooks]\nsession_start = ${JSON.stringify(hook)}\n`);
+        const before = listing(i.exec.workspace);
+        expectCompleted(await run(i));
+        await check!.call(target, i.runId);
+        expect(listing(i.exec.workspace), 'the adapter wrote nothing to the workspace').toEqual(before);
+      },
+      timeout,
+    );
+
+    it(
+      'spawn failure is runtime_unavailable',
+      async () => {
+        expect(target.unavailable, 'a target must provide a runtime whose executable does not exist').toBeDefined();
+        const rt = target.unavailable!();
+        const events = await collect(rt.run(input('simple'), contractContext()));
+        expect(ended(events)).toMatchObject({ outcome: 'failed', error: { code: 'runtime_unavailable' } });
       },
       timeout,
     );

@@ -260,6 +260,8 @@ export function fakeRuntime(
     probe?: RuntimeProbe;
     capabilities?: Partial<RuntimeCapabilities>;
     meta?: Partial<RuntimeMeta>;
+    /** The executable that plays the backend (default: this Node); a missing file fails the launch (`runtime_unavailable`). */
+    file?: string;
   } = {},
 ): FakeRuntime {
   const id = opts.id ?? 'fake';
@@ -296,7 +298,7 @@ export function fakeRuntime(
       skills: input.skills.map((s) => s.name),
     };
     const env = { ...exec.env, ...(meta.stateEnv && exec.stateDir !== null && { [meta.stateEnv]: exec.stateDir }) };
-    return new Backend(spawnRun({ file: process.execPath, args: [script, JSON.stringify(init)] }, { cwd: exec.workspace, env, wrap: exec.wrap }));
+    return new Backend(spawnRun({ file: opts.file ?? process.execPath, args: [script, JSON.stringify(init)] }, { cwd: exec.workspace, env, wrap: exec.wrap }));
   }
 
   async function* playScript(input: RunInput, ctx: RunContext): AsyncGenerator<RuntimeEvent> {
@@ -446,7 +448,8 @@ export function fakeRuntime(
       try {
         await be.ready;
       } catch (e) {
-        yield { type: 'run.ended', outcome: 'failed', error: { code: 'runtime_error', message: `the backend did not start: ${(e as Error).message}` } };
+        const notFound = (e as NodeJS.ErrnoException).code === 'ENOENT';
+        yield { type: 'run.ended', outcome: 'failed', error: { code: notFound ? 'runtime_unavailable' : 'runtime_error', message: `the backend did not start: ${(e as Error).message}` } };
         return;
       }
       ctx.signal.addEventListener('abort', onAbort, { once: true });
