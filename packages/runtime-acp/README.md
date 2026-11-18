@@ -35,7 +35,7 @@ The default export `acpRuntime(options)` takes a preset (`{ preset, ...overrides
 | `id` | `acp-<name>` (`/^acp-[a-z][a-z0-9-]{0,31}$/`) |
 | `displayName` | shown to users |
 | `command` | an argv whose first entry is found on `PATH` (without a shell), or a `SpawnSpec` |
-| `env` | added to the agent's env; declared env additions |
+| `env` | added to the agent's env; declared env additions. `exec.env` wins for `PATH`, `HOME`, `NODE_EXTRA_CA_CERTS` and every proxy variable (any case) |
 | `preset` | the preset whose facts (state env, credentials, model hosts, session `_meta`) apply; none = a custom agent |
 | `mcp` | how site tools reach the agent: `auto` (default; HTTP when the agent supports it, else the stdio bridge), `http`, `stdio`, `off` |
 
