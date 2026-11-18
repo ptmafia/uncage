@@ -28,16 +28,34 @@ export {
   type GrantDecision,
   type GrantGuard,
 } from './grants.js';
+// Phase-2 internal runtime interface: UNSTABLE. Phase 3 replaces every export in this block with
+// the neutral `Runtime` contract in @uncage/protocol. Exported only for @uncage/testkit.
 export {
+  /** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
   importRuntime,
+  /** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
   type HostedRuntime,
+  /** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
   type HostedRuntimeProbe,
+  /** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
   type HostRunInput,
+  /** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
   type HostRunContext,
+  /** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
   type HostRuntimeEvent,
+  /** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
   type SiteToolOutcome,
+  /** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
   type RuntimeSource,
+  /** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
   type RuntimeInfo,
 } from './runtime/types.js';
+/** Phase-2 internal runtime interface (unstable): replaced by the protocol `Runtime` contract in phase 3. */
 export { RuntimeRegistry } from './runtime/registry.js';
-export { RuntimeHost, type ReportSink, type StartRunArgs, type AuditDetail } from './runtime/host.js';
+export {
+  /** Phase-2 internal runtime interface (unstable): its runtime seam is replaced by the protocol `Runtime` contract in phase 3. */
+  RuntimeHost,
+  type ReportSink,
+  type StartRunArgs,
+  type AuditDetail,
+} from './runtime/host.js';

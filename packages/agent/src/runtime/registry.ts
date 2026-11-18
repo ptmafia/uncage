@@ -17,6 +17,9 @@ function within<T>(p: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
+ * Phase-2 internal runtime interface (unstable; its runtime seam is replaced by the protocol
+ * `Runtime` contract in phase 3).
+ *
  * The runtimes this agent can host. Each source is loaded and probed in isolation (§7.3): a throw
  * from `load` or `probe`, a timeout, or `available: false` marks only that runtime unavailable,
  * with a `reason`. A second source with an id already seen is unavailable and never loaded.

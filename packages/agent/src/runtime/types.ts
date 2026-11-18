@@ -1,12 +1,12 @@
 import type { ErrorBody, RunPermission, ToolDescriptor } from '@uncage/protocol';
 
-// Internal runtime seam of the agent. Phase 3 replaces these types with the neutral `Runtime`
+// Phase-2 internal runtime seam of the agent (UNSTABLE public surface). Phase 3 replaces these types with the neutral `Runtime`
 // contract in @uncage/protocol; nothing outside `src/runtime/` should define its own copy.
 
-/** Result of probing a runtime (e.g. is the CLI installed). */
+/** Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). Result of probing a runtime (e.g. is the CLI installed). */
 export type HostedRuntimeProbe = { available: boolean; version?: string; reason?: string };
 
-/** What a runtime receives to execute one run. */
+/** Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). What a runtime receives to execute one run. */
 export type HostRunInput = {
   sessionId: string;
   runId: string;
@@ -18,17 +18,17 @@ export type HostRunInput = {
   nativeRef?: string;
 };
 
-/** Outcome of a site tool call, as answered by the site. */
+/** Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). Outcome of a site tool call, as answered by the site. */
 export type SiteToolOutcome = { ok: true; result: unknown } | { ok: false; error: ErrorBody };
 
-/** Host services available to a running runtime. Both waits reject with an `AbortError` once the run is cancelled or over. */
+/** Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). Host services available to a running runtime. Both waits reject with an `AbortError` once the run is cancelled or over. */
 export type HostRunContext = {
   signal: AbortSignal;
   requestApproval(req: { title: string; detail?: unknown }): Promise<'allow' | 'deny'>;
   callSiteTool(name: string, input: unknown): Promise<SiteToolOutcome>;
 };
 
-/** Events a runtime yields. The host forwards the payloads as-is; the runtime owns their shapes. */
+/** Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). Events a runtime yields. The host forwards the payloads as-is; the runtime owns their shapes. */
 export type HostRuntimeEvent =
   | {
       type:
@@ -46,7 +46,7 @@ export type HostRuntimeEvent =
   | { type: 'run.failed'; error: ErrorBody };
 
 /**
- * A local coding agent the host can drive. A normal end of the `run` iterable means the run
+ * Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). A local coding agent the host can drive. A normal end of the `run` iterable means the run
  * completed; a throw means `run.failed` with code `runtime_error`.
  */
 export interface HostedRuntime {
@@ -55,10 +55,10 @@ export interface HostedRuntime {
   run(input: HostRunInput, ctx: HostRunContext): AsyncIterable<HostRuntimeEvent>;
 }
 
-/** Lazily loads a runtime, so a broken or missing one costs nothing until (and unless) it is loaded. */
+/** Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). Lazily loads a runtime, so a broken or missing one costs nothing until (and unless) it is loaded. */
 export type RuntimeSource = { id: string; load(): Promise<HostedRuntime> };
 
-/** What the agent tells the hub about a runtime. */
+/** Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). What the agent tells the hub about a runtime. */
 export type RuntimeInfo = { id: string; available: boolean; version?: string; reason?: string };
 
 const isRuntime = (v: unknown): v is HostedRuntime =>
@@ -68,7 +68,7 @@ const isRuntime = (v: unknown): v is HostedRuntime =>
   typeof (v as HostedRuntime).probe === 'function';
 
 /**
- * A source that loads a runtime with `import(specifier)`. The named export (default `default`) is
+ * Phase-2 internal runtime interface (unstable; replaced by the protocol `Runtime` contract in phase 3). A source that loads a runtime with `import(specifier)`. The named export (default `default`) is
  * either a `HostedRuntime` or a zero-argument, possibly async, factory returning one. Pass an
  * absolute specifier (package name or file URL): relative ones resolve against this module.
  */

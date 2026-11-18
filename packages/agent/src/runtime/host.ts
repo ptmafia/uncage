@@ -79,6 +79,9 @@ function byteLength(v: unknown): number {
 }
 
 /**
+ * Phase-2 internal runtime interface (unstable; its runtime seam is replaced by the protocol
+ * `Runtime` contract in phase 3).
+ *
  * Drives runtimes for one site: starts runs, maps their events to reports, brokers approvals and
  * site tool calls, and passes every runtime action through the `GrantGuard` with one audit entry.
  *
@@ -181,6 +184,9 @@ export class RuntimeHost {
       const info = this.registry.describe().find((r) => r.id === a.runtime);
       const why = info ? (info.reason ?? 'unavailable') : 'not installed on this machine';
       return { ok: false, error: { code: 'runtime_unavailable', message: `runtime "${a.runtime}": ${why}` } };
+    }
+    if (this.runs.has(a.runId)) {
+      return { ok: false, error: { code: 'invalid_request', message: `run ${a.runId} is already active` } };
     }
     for (const r of this.runs.values()) {
       if (r.sessionId === a.sessionId) {
@@ -318,12 +324,14 @@ export class RuntimeHost {
     try {
       iterator = runtime.run(input, ctx)[Symbol.asyncIterator]();
       for (;;) {
+        if (run.ended) break;
         const step = await Promise.race([iterator.next(), run.abandoned.then((): typeof CUT => CUT)]);
         if (step === CUT || run.ended) break;
         if (step.done) break;
         const terminal = await this.onEvent(run, step.value);
         if (terminal) {
-          await this.finish(run, terminal);
+          // A failure reported in response to a cancel is still a cancellation.
+          await this.finish(run, run.cancelled ? { type: 'run.cancelled', payload: { runId: run.runId } } : terminal);
           break;
         }
       }
@@ -413,7 +421,7 @@ export class RuntimeHost {
       this.approvals.set(id, { resolve, reject, run });
       run.approvals.add(id);
     });
-    void this.emit({
+    const reported = this.emit({
       kind: 'event',
       sessionId: run.sessionId,
       runId: run.runId,
@@ -422,6 +430,13 @@ export class RuntimeHost {
         approval: { id, runId: run.runId, title: req.title, ...(req.detail !== undefined && { detail: req.detail }) },
       },
       at: this.now().toISOString(),
+    });
+    void reported.then((ok) => {
+      const w = this.approvals.get(id);
+      if (ok || !w) return;
+      this.approvals.delete(id);
+      run.approvals.delete(id);
+      w.reject(new Error('could not report the approval request'));
     });
     return p;
   }
@@ -442,7 +457,7 @@ export class RuntimeHost {
       this.toolCalls.set(toolCallId, { resolve, reject, run });
       run.toolCalls.add(toolCallId);
     });
-    void this.emit({
+    const reported = this.emit({
       kind: 'toolCall',
       toolCallId,
       sessionId: run.sessionId,
@@ -450,6 +465,13 @@ export class RuntimeHost {
       name,
       input,
       at: this.now().toISOString(),
+    });
+    void reported.then((ok) => {
+      const w = this.toolCalls.get(toolCallId);
+      if (ok || !w) return;
+      this.toolCalls.delete(toolCallId);
+      run.toolCalls.delete(toolCallId);
+      w.resolve({ ok: false, error: { code: 'internal', message: 'could not report the tool call' } });
     });
     return p;
   }
@@ -497,18 +519,19 @@ export class RuntimeHost {
     return run.done;
   }
 
-  /** Enqueue a report after every earlier one; a sink failure is logged, never thrown. */
-  private emit(r: OutgoingReport): Promise<void> {
+  /** Enqueue a report after every earlier one; resolves `false` (logged, never thrown) if the sink failed. */
+  private emit(r: OutgoingReport): Promise<boolean> {
     const next = this.emitChain.then(() => this.sink.enqueue(r));
     this.emitChain = next.catch(() => {});
     return next.then(
-      () => undefined,
+      () => true,
       (e: unknown) => {
         this.logger.error('could not enqueue report', {
           kind: r.kind,
           type: r.kind === 'event' ? r.type : undefined,
           error: e instanceof Error ? e.message : String(e),
         });
+        return false;
       },
     );
   }

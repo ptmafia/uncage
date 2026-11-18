@@ -42,7 +42,13 @@ async function setup(runtimes: HostedRuntime[], o: { guard?: GrantGuard; cancelG
   const registry = new RuntimeRegistry(runtimes.map((rt) => ({ id: rt.id, load: async () => rt })));
   await registry.load();
   const reports: OutgoingReport[] = [];
-  const sink = { enqueue: async (r: OutgoingReport) => reports.push(r) };
+  // Serializes like the real outbox does, so an unserializable report fails to enqueue.
+  const sink = {
+    enqueue: async (r: OutgoingReport) => {
+      JSON.stringify(r);
+      return reports.push(r);
+    },
+  };
   const host = new RuntimeHost({
     site: 'site1',
     registry,
@@ -204,6 +210,81 @@ describe('RuntimeHost', () => {
     late.open();
     await new Promise((r) => setTimeout(r, 20));
     expect(h.types('rs')).toEqual(['run.started', 'message.started', 'run.cancelled']);
+  });
+
+  it('a runtime that answers a cancel with run.failed or a throw is reported run.cancelled', async () => {
+    const failing = scripted('failing', async function* (_i, ctx) {
+      yield { type: 'message.started', payload: { messageId: 'm', role: 'assistant' } };
+      await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+      yield { type: 'run.failed', error: { code: 'aborted', message: 'stopped by user' } };
+    });
+    const throwing = scripted('throwing', async function* (_i, ctx) {
+      yield { type: 'message.started', payload: { messageId: 'm', role: 'assistant' } };
+      await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+      throw new Error('aborted');
+    });
+    const h = await setup([failing, throwing], { cancelGraceMs: 10_000 });
+    for (const [runtime, runId, sessionId] of [['failing', 'rf', 'sf'], ['throwing', 'rt', 'st']] as const) {
+      await h.start({ runtime, runId, sessionId });
+      await vi.waitFor(() => expect(h.types(runId)).toContain('message.started'));
+      h.host.cancelRun(runId);
+      await h.ended(runId);
+      expect(h.types(runId)).toEqual(['run.started', 'message.started', 'run.cancelled']);
+    }
+  });
+
+  it('cancel then stopAll reports a single terminal event', async () => {
+    const rt = scripted('fake', async function* () {
+      yield { type: 'message.started', payload: { messageId: 'm', role: 'assistant' } };
+      await new Promise(() => {}); // ignores the abort entirely
+    });
+    const h = await setup([rt], { cancelGraceMs: 10_000 });
+    await h.start();
+    await vi.waitFor(() => expect(h.types()).toContain('message.started'));
+    h.host.cancelRun('r1');
+    await h.host.stopAll('machine_revoked');
+    await h.ended();
+    await new Promise((r) => setTimeout(r, 20));
+    const terminals = h.types().filter((t) => /^run\.(completed|failed|cancelled|incomplete)$/.test(t));
+    expect(terminals).toHaveLength(1);
+  });
+
+  it('a toolCall or approval that cannot be enqueued does not leave the runtime waiting', async () => {
+    const outcomes: unknown[] = [];
+    const rt = scripted('fake', async function* (_i, ctx) {
+      outcomes.push(await ctx.callSiteTool('t', { n: 1n }));
+      outcomes.push(await ctx.requestApproval({ title: 'x', detail: { n: 2n } }).catch((e: Error) => `rejected:${e.message}`));
+    });
+    const h = await setup([rt]);
+    await h.start({ tools: [tool('t')] });
+    await h.ended();
+    expect(outcomes).toEqual([
+      { ok: false, error: { code: 'internal', message: expect.any(String) } },
+      expect.stringMatching(/^rejected:/),
+    ]);
+    expect(h.types().at(-1)).toBe('run.completed');
+  });
+
+  it('a runId that is already active is refused invalid_request', async () => {
+    const hold = gate();
+    const rt = scripted('fake', async function* () {
+      await hold.p;
+    });
+    const h = await setup([rt]);
+    await h.start();
+    const r = h.host.startRun({
+      commandId: 'c9',
+      sessionId: 'other',
+      runId: 'r1',
+      prompt: 'p',
+      permission: 'read',
+      tools: [],
+      runtime: 'fake',
+      settings: {},
+    });
+    expect(r).toEqual({ ok: false, error: { code: 'invalid_request', message: expect.any(String) } });
+    hold.open();
+    await h.ended();
   });
 
   it('approval round-trip: approval.requested then decide resolves the runtime', async () => {
