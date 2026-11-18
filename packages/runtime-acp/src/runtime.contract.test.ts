@@ -192,7 +192,9 @@ describe('acp runtime', () => {
     expect(sentParams('session/new')[0]!._meta).toEqual(CLAUDE_ACP_SESSION_META);
     expect(CLAUDE_ACP_SESSION_META.claudeCode.options).toMatchObject({
       settingSources: [],
-      settings: { permissions: { ask: expect.arrayContaining(['Bash', 'Monitor', 'WebFetch', 'WebSearch']) } },
+      // Seen live (Task 9): without these the user's claude.ai connectors and Claude Code's bundled skills reach the run.
+      skills: [],
+      settings: { disableClaudeAiConnectors: true, permissions: { ask: expect.arrayContaining(['Bash', 'Monitor', 'WebFetch', 'WebSearch']) } },
       allowDangerouslySkipPermissions: false,
       mcpServersDelivery: 'initialize',
     });

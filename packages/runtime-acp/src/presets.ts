@@ -25,14 +25,21 @@ export interface AcpPreset {
  *   read-only commands (even in `plan`), acceptEdits file commands (rm, mv, mkdir, …) and fetches
  *   of preapproved hosts without asking (same fix as `@uncage/runtime-claude`, Task 6);
  * - no inline shell from skills; `bypassPermissions` not offered;
+ * - `skills: []` and `disableClaudeAiConnectors`: Claude Code's bundled skills and the user's
+ *   claude.ai MCP connectors still load under `settingSources: []` (seen live, Task 9);
  * - MCP servers delivered over stdin, never on the CLI's argv (the site token).
- * Live verification: phase 3 Task 9.
+ * Live-verified in phase 3 Task 9 (docs/compatibility.md).
  */
 export const CLAUDE_ACP_SESSION_META = {
   claudeCode: {
     options: {
       settingSources: [],
-      settings: { disableSkillShellExecution: true, permissions: { ask: ['Bash', 'PowerShell', 'Monitor', 'WebFetch', 'WebSearch'] } },
+      skills: [],
+      settings: {
+        disableSkillShellExecution: true,
+        disableClaudeAiConnectors: true,
+        permissions: { ask: ['Bash', 'PowerShell', 'Monitor', 'WebFetch', 'WebSearch'] },
+      },
       allowDangerouslySkipPermissions: false,
       mcpServersDelivery: 'initialize',
     },
@@ -54,7 +61,7 @@ export const ACP_PRESETS: readonly AcpPreset[] = [
     command: ['claude-agent-acp'],
     installHint: 'npm i -g @agentclientprotocol/claude-agent-acp',
     installUrl: 'https://github.com/agentclientprotocol/claude-agent-acp',
-    // claude-agent-acp 0.101.0 under 0.4; 1.0 live verification is phase 3 Task 9.
+    // claude-agent-acp 0.108.0, live-verified on 1.0 in phase 3 Task 9 (docs/compatibility.md).
     verifiedLive: true,
     meta: {
       stateEnv: 'CLAUDE_CONFIG_DIR',
