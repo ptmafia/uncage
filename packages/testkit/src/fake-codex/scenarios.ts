@@ -15,7 +15,11 @@
  *   unknown-native  an unknown notification, a `reasoning` item and an item of an unknown type, then a message
  *   remember <w>    stores <w> in the thread; `recall` answers `remembered <w>`
  *   not-logged-in   the turn fails with `codexErrorInfo: 'unauthorized'`
- * Extra: `file` (a `fileChange` of `hello.txt` asking `item/fileChange/requestApproval`). Unknown words
+ * Extra: `file` (a `fileChange` of `hello.txt` asking `item/fileChange/requestApproval`);
+ * `site-tool-approval` (`site-tool`, but first Codex's own MCP tool approval: an
+ * `mcpServer/elicitation/request` from `site` with `_meta.codex_approval_kind: 'mcp_tool_call'`;
+ * anything but accept fails the call); `elicit-other` (an elicitation from server `github`, the
+ * message says `elicitation <action>`). Unknown words
  * fall back to `simple`.
  */
 import { writeFileSync } from 'node:fs';
@@ -169,7 +173,23 @@ const shell: Scenario = async (t) => {
   return { status: 'completed' };
 };
 
-const siteTool: Scenario = async (t) => {
+/**
+ * Codex's own approval of an MCP tool call, as 0.170.0 sends it: an `mcpServer/elicitation/request`
+ * from the tool's server with `_meta.codex_approval_kind: 'mcp_tool_call'`. Resolves with the action.
+ */
+async function elicit(t: TurnApi, serverName: string, meta: Record<string, string> | null, message: string): Promise<unknown> {
+  const result = await t.request('mcpServer/elicitation/request', {
+    ...ids(t),
+    serverName,
+    mode: 'form',
+    _meta: meta,
+    message,
+    requestedSchema: { type: 'object', properties: {} },
+  });
+  return (result as { action?: unknown } | undefined)?.action;
+}
+
+const siteTool = (approval: boolean): Scenario => async (t) => {
   type McpItem = Extract<ThreadItem, { type: 'mcpToolCall' }>;
   const item: McpItem = {
     type: 'mcpToolCall',
@@ -192,6 +212,14 @@ const siteTool: Scenario = async (t) => {
     await agentMessage(t, ['No site tools.']);
     return { status: 'completed' };
   }
+  if (approval) {
+    const action = await elicit(t, 'site', { codex_approval_kind: 'mcp_tool_call' }, 'Approve app tool call?');
+    if (action !== 'accept') {
+      itemCompleted(t, { ...item, status: 'failed', error: { message: 'user rejected MCP tool call' } });
+      await agentMessage(t, ['Rejected.']);
+      return { status: 'completed' };
+    }
+  }
   t.obs.siteToolCalls.push('echo');
   const r = await callMcpTool(t.mcp, 'echo', { text: 'hi' });
   itemCompleted(t, {
@@ -202,6 +230,12 @@ const siteTool: Scenario = async (t) => {
     durationMs: 2,
   });
   await agentMessage(t, [r.text]);
+  return { status: 'completed' };
+};
+
+const elicitOther: Scenario = async (t) => {
+  const action = await elicit(t, 'github', null, 'Pick a repository');
+  await agentMessage(t, [`elicitation ${String(action)}`]);
   return { status: 'completed' };
 };
 
@@ -268,7 +302,9 @@ const notLoggedIn: Scenario = async () => ({
 export const SCENARIOS: Record<string, Scenario> = {
   simple,
   approval,
-  'site-tool': siteTool,
+  'site-tool': siteTool(false),
+  'site-tool-approval': siteTool(true),
+  'elicit-other': elicitOther,
   slow,
   crash,
   shell,

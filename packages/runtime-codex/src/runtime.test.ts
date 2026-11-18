@@ -57,7 +57,11 @@ describe('codex runtime', () => {
       expect(lastEnded(events)).toMatchObject({ type: 'run.ended', outcome: 'completed' });
       expect(c.toolCalls).toEqual([{ name: 'echo', input: { text: 'hi' } }]);
       expect(events).toContainEqual(expect.objectContaining({ type: 'tool.started', name: 'echo', kind: 'site' }));
-      expect(sentParams('thread/start')?.config).toEqual({ mcp_servers: { site: { url: mcp.url, bearer_token_env_var: SITE_TOKEN_ENV } } });
+      // Codex's own per-call approval is off for the site server: the host guards every call.
+      expect(sentParams('thread/start')?.config).toEqual({
+        web_search: 'disabled',
+        mcp_servers: { site: { url: mcp.url, bearer_token_env_var: SITE_TOKEN_ENV, default_tools_approval_mode: 'approve' } },
+      });
       // The token reaches Codex only through its env var: never in argv, never on the wire.
       expect(readFileSync(traceFile(), 'utf8')).not.toContain(mcp.token);
       const [obs] = readObservations(contractRecordFile(dir));
@@ -70,11 +74,59 @@ describe('codex runtime', () => {
     }
   });
 
-  it('no site tools: no MCP config and no token env', async () => {
+  it('no site tools: no MCP config and no token env; web search is disabled on every tier', async () => {
     const i = traced('simple');
     expect(lastEnded(await collect(runtime().run(i, contractContext())))).toMatchObject({ outcome: 'completed' });
-    expect(sentParams('thread/start')).not.toHaveProperty('config');
+    expect(sentParams('thread/start')?.config).toEqual({ web_search: 'disabled' });
     expect(readObservations(contractRecordFile(dir))[0]!.spawned!.env).not.toHaveProperty(SITE_TOKEN_ENV);
+    for (const permission of ['read', 'grant'] as const) {
+      await rm(traceFile());
+      await collect(runtime().run(traced('simple', { permission }), contractContext()));
+      expect(sentParams('thread/start')?.config, permission).toEqual({ web_search: 'disabled' });
+    }
+  });
+
+  it('every approval goes to the client: approvalsReviewer user on thread/start, thread/resume and turn/start', async () => {
+    const first = await collect(runtime().run(traced('remember kiwi'), contractContext()));
+    const ref = (first.find((e) => e.type === 'session.ref') as { ref: string }).ref;
+    await collect(runtime().run(traced('recall', { nativeRef: ref }), contractContext()));
+    for (const method of ['thread/start', 'thread/resume']) expect(sentParams(method), method).toMatchObject({ approvalsReviewer: 'user' });
+    const turns = sent().filter((m) => m.method === 'turn/start');
+    expect(turns).toHaveLength(2);
+    for (const t of turns) expect(t.params).toMatchObject({ approvalsReviewer: 'user' });
+  });
+
+  it("Codex's own approval of a site tool call is accepted without asking; the call reaches the host", async () => {
+    const ac = new AbortController();
+    const c = contractContext({ approve: 'deny' });
+    const tools = [{ name: 'echo', description: 'Echoes', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } }];
+    const mcp = await startSiteMcpServer({ tools, call: (n, i) => c.callSiteTool(n, i), signal: ac.signal });
+    try {
+      const i = traced('site-tool-approval', { siteTools: { tools, mcp: { name: mcp.name, url: mcp.url, token: mcp.token } } });
+      const events = await collect(runtime().run(i, c));
+      expect(lastEnded(events)).toMatchObject({ outcome: 'completed' });
+      expect(c.approvals).toEqual([]);
+      expect(c.toolCalls).toEqual([{ name: 'echo', input: { text: 'hi' } }]);
+      expect(events).toContainEqual(expect.objectContaining({ type: 'message.completed', text: 'echo: hi' }));
+      expect(sent().find((m) => m.id !== undefined && m.method === undefined && (m.result as { action?: string } | undefined)?.action)?.result).toEqual({
+        action: 'accept',
+        content: null,
+        _meta: null,
+      });
+      expect(events.some((e) => e.type === 'warning')).toBe(false);
+    } finally {
+      ac.abort();
+      await mcp.close();
+    }
+  });
+
+  it('any other elicitation is declined with a warning, without asking', async () => {
+    const c = contractContext({ approve: 'allow' });
+    const events = await collect(runtime().run(traced('elicit-other'), c));
+    expect(lastEnded(events)).toMatchObject({ outcome: 'completed' });
+    expect(c.approvals).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'message.completed', text: 'elicitation decline' }));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'warning', code: 'unsupported_request' }));
   });
 
   it('site tools without the MCP endpoint fail invalid_request', async () => {
@@ -97,6 +149,7 @@ describe('codex runtime', () => {
     const events = await collect(runtime().run(traced('recall', { nativeRef: 'thr_gone' }), contractContext()));
     expect(events).toEqual([expect.objectContaining({ type: 'run.ended', outcome: 'failed', error: expect.objectContaining({ code: 'native_session_lost' }) })]);
     expect(sentParams('thread/resume')).toMatchObject({ threadId: 'thr_gone', cwd: join(dir, 'workspace'), approvalPolicy: 'on-request', sandbox: 'workspace-write' });
+
   });
 
   it('turn/completed failed unauthorized maps to auth_required', async () => {
@@ -113,7 +166,13 @@ describe('codex runtime', () => {
       attachments: [{ name: 'pic.png', mediaType: 'image/png', path: image }],
     });
     await collect(runtime().run(i, contractContext()));
-    expect(sentParams('thread/start')).toEqual({ cwd: i.exec.workspace, approvalPolicy: 'never', sandbox: 'workspace-write' });
+    expect(sentParams('thread/start')).toEqual({
+      cwd: i.exec.workspace,
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandbox: 'workspace-write',
+      config: { web_search: 'disabled' },
+    });
     expect(sentParams('turn/start')).toMatchObject({
       approvalPolicy: 'never',
       sandboxPolicy: { type: 'externalSandbox', networkAccess: 'restricted' },
@@ -154,7 +213,15 @@ describe('codex runtime', () => {
   it('approvals: shell asks with the command; read declines file edits without asking; write asks kind edit with the path', async () => {
     const c = contractContext({ approve: 'allow' });
     await collect(runtime().run(traced('approval'), c));
-    expect(c.approvals).toEqual([expect.objectContaining({ kind: 'shell', title: 'echo hello', command: 'echo hello', description: 'The command needs approval' })]);
+    expect(c.approvals).toEqual([
+      expect.objectContaining({
+        kind: 'shell',
+        title: 'echo hello',
+        command: 'echo hello',
+        description: 'The command needs approval',
+        extensions: { approvalKind: 'command' },
+      }),
+    ]);
 
     const read = contractContext({ approve: 'allow' });
     const readEvents = await collect(runtime().run(traced('file', { permission: 'read' }), read));

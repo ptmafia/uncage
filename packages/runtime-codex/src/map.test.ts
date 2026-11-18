@@ -153,5 +153,8 @@ describe('createMapper', () => {
     expect(isResumeNotFound('thread not found: thr_x')).toBe(true);
     expect(isResumeNotFound('no rollout found for thread id thr_x')).toBe(true);
     expect(isResumeNotFound('Not initialized')).toBe(false);
+    // Only a missing thread clears the stored ref, not any other "not found".
+    expect(isResumeNotFound('config profile not found')).toBe(false);
+    expect(isResumeNotFound('MCP server site not found')).toBe(false);
   });
 });

@@ -79,12 +79,16 @@ export type SandboxPolicy =
   | { type: 'externalSandbox'; networkAccess: NetworkAccess }
   | { type: 'workspaceWrite'; writableRoots: Array<string>; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean };
 
+/** v2/ApprovalsReviewer.ts */
+export type ApprovalsReviewer = 'user' | 'auto_review' | 'guardian_subagent';
+
 // ---- Threads and turns --------------------------------------------------------------------------
 
 /** v2/ThreadStartParams.ts (the fields Uncage sets; all are optional) */
 export type ThreadStartParams = {
   cwd?: string | null;
   approvalPolicy?: AskForApproval | null;
+  approvalsReviewer?: ApprovalsReviewer | null;
   sandbox?: SandboxMode | null;
   config?: { [key in string]?: JsonValue } | null;
 };
@@ -93,6 +97,7 @@ export type ThreadResumeParams = {
   threadId: string;
   cwd?: string | null;
   approvalPolicy?: AskForApproval | null;
+  approvalsReviewer?: ApprovalsReviewer | null;
   sandbox?: SandboxMode | null;
   config?: { [key in string]?: JsonValue } | null;
 };
@@ -114,6 +119,7 @@ export type TurnStartParams = {
   threadId: string;
   input: Array<UserInput>;
   approvalPolicy?: AskForApproval | null;
+  approvalsReviewer?: ApprovalsReviewer | null;
   sandboxPolicy?: SandboxPolicy | null;
   model?: string | null;
   effort?: ReasoningEffort | null;
@@ -215,6 +221,9 @@ export type ThreadTokenUsageUpdatedNotification = { threadId: string; turnId: st
 export type NetworkApprovalContext = { host: string; protocol: Unused };
 /** v2/CommandExecutionRequestApprovalParams.ts (the fields Uncage reads) */
 export type CommandExecutionRequestApprovalParams = {
+  /** v2/CommandExecutionApprovalKind.ts */
+  kind?: 'command' | 'humanCommand' | 'writeStdin';
+  approvalId?: string | null;
   threadId: string;
   turnId: string;
   itemId: string;
@@ -257,6 +266,8 @@ export type PermissionsRequestApprovalParams = {
 /** v2/PermissionsRequestApprovalResponse.ts (`scope`: v2/PermissionGrantScope.ts) */
 export type PermissionsRequestApprovalResponse = { permissions: GrantedPermissionProfile; scope: 'turn' | 'session'; strictAutoReview?: boolean };
 
+/** v2/McpServerElicitationRequestParams.ts (the fields Uncage reads; the mode variants stay opaque) */
+export type McpServerElicitationRequestParams = { threadId: string; turnId: string | null; serverName: string; mode: string; _meta: JsonValue | null; message: string };
 /** v2/McpServerElicitationRequestResponse.ts (`action`: v2/McpServerElicitationAction.ts) */
 export type McpServerElicitationRequestResponse = { action: 'accept' | 'decline' | 'cancel'; content: JsonValue | null; _meta: JsonValue | null };
 

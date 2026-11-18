@@ -10,13 +10,14 @@ import {
   type RuntimeCapabilities,
   type RuntimeEvent,
   type RuntimeMeta,
+  type SiteMcpEndpoint,
   type SpawnSpec,
 } from '@uncage/protocol';
 import { killTree, materializeSkills, resolveCommand, spawnRun } from '@uncage/protocol/node';
 import pkg from '../package.json' with { type: 'json' };
 import { CODEX_EFFORTS, codexCapabilities, DEFAULT_MODEL, toModelOptions } from './capabilities.js';
 import { JsonRpcError, JsonRpcPeer, METHOD_NOT_FOUND } from './jsonrpc.js';
-import { createMapper, isResumeNotFound, runFailed } from './map.js';
+import { createMapper, isResumeNotFound, runFailed, SITE_SERVER } from './map.js';
 import { isNotFound, probeCodex, type ExecFile } from './probe.js';
 import {
   CLIENT,
@@ -27,6 +28,7 @@ import {
   type InitializeParams,
   type JsonValue,
   type LegacyApprovalResponse,
+  type McpServerElicitationRequestParams,
   type McpServerElicitationRequestResponse,
   type Model,
   type ModelListParams,
@@ -204,6 +206,33 @@ function granted(p: PermissionsRequestApprovalParams['permissions']): GrantedPer
   return { ...(p.network && { network: p.network }), ...(p.fileSystem && { fileSystem: p.fileSystem }) };
 }
 
+/**
+ * Every approval goes to the client (the host), never to Codex's reviewer subagent, whatever the
+ * user's `approvals_reviewer` says (I4).
+ */
+export const APPROVALS_REVIEWER = 'user' as const;
+
+/**
+ * The per-thread config overrides. `web_search: 'disabled'`: Codex's native web search runs on the
+ * model side without asking and outside the sandbox's network flag and the proxy; the site's
+ * network path is approved shell and site tools. The site MCP server, when tools are offered, with
+ * its bearer token named by env var (never in argv or on the wire) and Codex's own per-call
+ * approval off (`approve`): the host's callSiteTool guards, confirms and audits every call.
+ */
+export function codexConfig(mcp: SiteMcpEndpoint | null): { [key: string]: JsonValue } {
+  return {
+    web_search: 'disabled',
+    ...(mcp && { mcp_servers: { [mcp.name]: { url: mcp.url, bearer_token_env_var: SITE_TOKEN_ENV, default_tools_approval_mode: 'approve' } } }),
+  };
+}
+
+/** An MCP elicitation that is Codex asking to approve a call to the site server's tool. */
+export function isSiteToolApproval(params: unknown): boolean {
+  const p = params as Partial<McpServerElicitationRequestParams> | null;
+  const meta = p?._meta as { codex_approval_kind?: unknown } | null | undefined;
+  return p?.serverName === SITE_SERVER && meta?.codex_approval_kind === 'mcp_tool_call';
+}
+
 /** The answer to a server request nobody will handle any more (the run ended): never leave Codex blocked. */
 function unanswered(method: string): Promise<unknown> {
   switch (method) {
@@ -375,14 +404,26 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
           const command = str(p.command);
           const host = p.networkApprovalContext?.host;
           const description = str(p.reason);
+          const approvalId = str(p.approvalId);
+          const title =
+            host !== undefined
+              ? `Network access to ${host}`
+              : p.kind === 'writeStdin'
+                ? 'Send input to a running command'
+                : (command ?? map.tool(p.itemId)?.title ?? 'Run a command');
+          const extensions = {
+            ...(host !== undefined && { host }),
+            ...(p.kind !== undefined && { approvalKind: p.kind }),
+            ...(approvalId !== undefined && { approvalId }),
+          };
           item.respond(
             ask({
               toolId: p.itemId,
               kind: host !== undefined ? 'network' : 'shell',
-              title: host !== undefined ? `Network access to ${host}` : (command ?? map.tool(p.itemId)?.title ?? 'Run a command'),
+              title,
               ...(command !== undefined && { command }),
               ...(description !== undefined && { description }),
-              ...(host !== undefined && { extensions: { host } }),
+              ...(Object.keys(extensions).length > 0 && { extensions }),
             }).then((decision) => ({ decision })),
           );
           return [];
@@ -429,9 +470,18 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
           );
           return [];
         }
+        case SERVER_REQUEST.mcpElicitation:
+          // Codex's own approval of a site tool call (a fallback: `default_tools_approval_mode`
+          // already turns it off). Accepted without asking: the host's callSiteTool guards,
+          // confirms and audits the call itself, so asking here would ask twice.
+          if (isSiteToolApproval(item.params)) {
+            item.respond(Promise.resolve({ action: 'accept', content: null, _meta: null } satisfies McpServerElicitationRequestResponse));
+            return [];
+          }
+          item.respond(unanswered(item.method));
+          return [unsupported(item.method, 'declined')];
         case SERVER_REQUEST.legacyExecCommandApproval:
         case SERVER_REQUEST.legacyApplyPatchApproval:
-        case SERVER_REQUEST.mcpElicitation:
           item.respond(unanswered(item.method));
           return [unsupported(item.method, 'declined')];
         default:
@@ -454,8 +504,13 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
         return yield failure(err, 'initialize');
       }
 
-      const config = mcp ? { mcp_servers: { site: { url: mcp.url, bearer_token_env_var: SITE_TOKEN_ENV } } } : undefined;
-      const policy = { cwd: exec.workspace, approvalPolicy: tier.approvalPolicy, sandbox: tier.sandbox, ...(config && { config }) };
+      const policy = {
+        cwd: exec.workspace,
+        approvalPolicy: tier.approvalPolicy,
+        approvalsReviewer: APPROVALS_REVIEWER,
+        sandbox: tier.sandbox,
+        config: codexConfig(mcp),
+      };
       let thread: ThreadStartResponse | typeof ABORTED;
       try {
         thread = await call(
@@ -483,6 +538,7 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
           { type: 'text', text, text_elements: [] },
         ],
         approvalPolicy: tier.approvalPolicy,
+        approvalsReviewer: APPROVALS_REVIEWER,
         sandboxPolicy: tier.sandboxPolicy,
         ...(model !== undefined && { model }),
         ...(effort !== undefined && { effort }),

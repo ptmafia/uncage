@@ -20,6 +20,10 @@ export type CodexTier = {
  * Codex runs as `externalSandbox`. `on-request` asks only for escalations out of the sandbox;
  * `grant` never asks. `danger-full-access` / `dangerFullAccess` are never sent.
  *
+ * Every tier also runs with `approvalsReviewer: 'user'` and config `web_search: 'disabled'`
+ * (runtime.ts `codexConfig`): Codex's reviewer subagent never decides an approval, and its native
+ * web search (which never asks and bypasses the sandbox network flag and the proxy) is off.
+ *
  * `read` with the inner sandbox off is not exact: `externalSandbox` lets Codex write without
  * asking, so read-only rests on the OS sandbox (phase 4).
  */

@@ -40,7 +40,7 @@ export function isAuthError(info: CodexErrorInfo | null | undefined): boolean {
 }
 
 /** Codex's answer to a `thread/resume` of a thread it does not have. */
-export const isResumeNotFound = (message: string): boolean => /not found|no rollout found/i.test(message);
+export const isResumeNotFound = (message: string): boolean => /no rollout found for thread id|^thread not found:/i.test(message);
 
 type Item<T extends ThreadItem['type']> = Extract<ThreadItem, { type: T }>;
 type Tool = { name: string; kind: 'shell' | 'edit' | 'site' | 'mcp'; title: string; input?: unknown; startedAt: number };
