@@ -1,16 +1,25 @@
-import { checkAccount, checkValue, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
+import { checkAccount, checkValue, isMissingCommand, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
 
 const SECURITY = '/usr/bin/security';
 /** `errSecItemNotFound` as a `security` exit status. */
 const NOT_FOUND = 44;
 
-/** True when `security` runs and the user has a default keychain. */
+/**
+ * Probe: true when `security` runs and the user has a default keychain; false when the keychain is
+ * clearly absent (no `security`, no default keychain). Any other failure (timeout, a prompt that
+ * cannot be shown, ...) rejects: the keychain exists but is not usable right now.
+ */
 export async function macosAvailable(run: SecretExec): Promise<boolean> {
+  let r;
   try {
-    return (await run(SECURITY, ['default-keychain'], '')).code === 0;
-  } catch {
-    return false;
+    r = await run(SECURITY, ['default-keychain'], '');
+  } catch (e) {
+    if (isMissingCommand(e)) return false;
+    throw e;
   }
+  if (r.code === 0) return true;
+  if (/default keychain could not be found/i.test(r.stderr)) return false;
+  throw storeError('security default-keychain', r);
 }
 
 /**

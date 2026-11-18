@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { checkAccount, checkValue, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
+import { checkAccount, checkValue, isMissingCommand, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
 
 /** Exit status of the script when the credential does not exist. */
 const NOT_FOUND = 2;
@@ -84,14 +84,21 @@ function powershell(env: NodeJS.ProcessEnv): string {
 
 const ARGS = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', ENCODED];
 
-/** True when PowerShell runs the CredMan script (a lookup of a probe target answers found or not found). */
+/**
+ * Probe: true when PowerShell runs the CredMan script (a lookup of a probe target answers found or
+ * not found); false only when PowerShell is not installed. Any other failure (timeout, CredRead
+ * error) rejects: Credential Manager exists on every Windows and may hold our secrets.
+ */
 export async function windowsAvailable(run: SecretExec, env: NodeJS.ProcessEnv): Promise<boolean> {
+  let r;
   try {
-    const r = await run(powershell(env), ARGS, `get ${SECRET_SERVICE}/uncage-probe\n`);
-    return r.code === 0 || r.code === NOT_FOUND;
-  } catch {
-    return false;
+    r = await run(powershell(env), ARGS, `get ${SECRET_SERVICE}/uncage-probe\n`);
+  } catch (e) {
+    if (isMissingCommand(e)) return false;
+    throw e;
   }
+  if (r.code === 0 || r.code === NOT_FOUND) return true;
+  throw storeError('CredRead probe', r);
 }
 
 /** Windows Credential Manager (target `dev.uncage.agent/<account>`) through PowerShell; values on stdin. */

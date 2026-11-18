@@ -195,6 +195,68 @@ describe('secret store', () => {
   });
 });
 
+describe('OS store probe: absent vs failing', () => {
+  const enoent = () => Object.assign(new Error('spawn x ENOENT'), { code: 'ENOENT' });
+  const timeout = () => new Error('x timed out after 10000 ms');
+  const absent: [string, NodeJS.Platform, SecretExec][] = [
+    ['darwin: security binary missing', 'darwin', async () => Promise.reject(enoent())],
+    [
+      'darwin: no default keychain',
+      'darwin',
+      async () => ({ code: 50, stdout: '', stderr: 'security: SecKeychainCopyDefault: A default keychain could not be found.' }),
+    ],
+    ['linux: secret-tool missing', 'linux', async () => Promise.reject(enoent())],
+    [
+      'linux: no Secret Service on the bus',
+      'linux',
+      async () => ({
+        code: 1,
+        stdout: '',
+        stderr: 'secret-tool: The name org.freedesktop.secrets was not provided by any .service files',
+      }),
+    ],
+    [
+      'linux: D-Bus autolaunch refused',
+      'linux',
+      async () => ({ code: 1, stdout: '', stderr: 'secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY' }),
+    ],
+    ['win32: PowerShell missing', 'win32', async () => Promise.reject(enoent())],
+  ];
+  for (const [name, platform, run] of absent) {
+    it(`absent store falls back to the file store with a warning (${name})`, async () => {
+      const store = await openSecretStore({ home: await tmp(), platform, run, env: dbusEnv });
+      expect(store.kind).toBe('file');
+      expect(store.warning).toMatch(/No OS keychain available/);
+    });
+  }
+
+  const failing: [string, NodeJS.Platform, SecretExec][] = [
+    ['darwin: timeout', 'darwin', async () => Promise.reject(timeout())],
+    [
+      'darwin: interaction not allowed',
+      'darwin',
+      async () => ({ code: 36, stdout: '', stderr: 'User interaction is not allowed.' }),
+    ],
+    ['linux: timeout (locked keyring prompt)', 'linux', async () => Promise.reject(timeout())],
+    [
+      'linux: unlock prompt dismissed',
+      'linux',
+      async () => ({ code: 1, stdout: '', stderr: 'secret-tool: Cannot get secret of a locked object' }),
+    ],
+    ['win32: timeout (Add-Type cold start)', 'win32', async () => Promise.reject(timeout())],
+    ['win32: CredRead error', 'win32', async () => ({ code: 1, stdout: '', stderr: 'CredRead failed: 5' })],
+  ];
+  for (const [name, platform, run] of failing) {
+    it(`present but failing store rejects instead of falling back (${name})`, async () => {
+      const home = await tmp();
+      await expect(openSecretStore({ home, platform, run, env: dbusEnv })).rejects.toThrow(
+        /OS secret store .* is not usable/,
+      );
+      await expect(readdir(secretsDir(home))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+  }
+});
+
 describe('keychainToken', () => {
   it('keychainToken resolves the stored token', async () => {
     const os = fakeOs('darwin');

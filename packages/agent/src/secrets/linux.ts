@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { checkAccount, checkValue, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
+import { checkAccount, checkValue, isMissingCommand, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
 
 const SECRET_TOOL = 'secret-tool';
 
@@ -16,15 +16,28 @@ export function dbusSessionReachable(env: NodeJS.ProcessEnv): boolean {
  */
 const notFound = (r: { code: number; stderr: string }) => r.code === 1 && r.stderr.trim() === '';
 
-/** True when `secret-tool` runs and a Secret Service answers on the session bus. */
+/** stderr of `secret-tool` when no Secret Service (or no usable bus) exists at all. */
+const ABSENT_RE =
+  /org\.freedesktop\.secrets was not provided|ServiceUnknown|Cannot autolaunch D-Bus|Could not connect|Failed to connect to socket/i;
+
+/**
+ * Probe: true when `secret-tool` runs and a Secret Service answers on the session bus; false when
+ * the store is clearly absent (no session bus, no `secret-tool`, no Secret Service on the bus).
+ * Anything else (timeout on an unlock prompt, a locked or dismissed keyring, ...) rejects: the store
+ * exists and holds secrets the file store would not see.
+ */
 export async function linuxAvailable(run: SecretExec, env: NodeJS.ProcessEnv): Promise<boolean> {
   if (!dbusSessionReachable(env)) return false;
+  let r;
   try {
-    const r = await run(SECRET_TOOL, ['lookup', 'service', SECRET_SERVICE, 'account', 'uncage-probe'], '');
-    return r.code === 0 || notFound(r);
-  } catch {
-    return false;
+    r = await run(SECRET_TOOL, ['lookup', 'service', SECRET_SERVICE, 'account', 'uncage-probe'], '');
+  } catch (e) {
+    if (isMissingCommand(e)) return false;
+    throw e;
   }
+  if (r.code === 0 || notFound(r)) return true;
+  if (ABSENT_RE.test(r.stderr)) return false;
+  throw storeError('secret-tool lookup', r);
 }
 
 /** The freedesktop Secret Service (GNOME Keyring, KWallet) through `secret-tool`; values on stdin. */

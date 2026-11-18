@@ -1,5 +1,8 @@
 import { unavailable } from '../transport/types.js';
-import { defaultSecretExec, type SecretExec, type SecretStore } from './common.js';
+import { defaultSecretExec, secretExecWithTimeout, type SecretExec, type SecretStore } from './common.js';
+
+/** `SecretExec` timeout on Windows (PowerShell + Add-Type start-up). */
+const WINDOWS_EXEC_TIMEOUT_MS = 30_000;
 import { fileSecretStore } from './file.js';
 import { linuxAvailable, linuxSecretStore } from './linux.js';
 import { macosAvailable, macosSecretStore } from './macos.js';
@@ -27,17 +30,36 @@ export interface OpenSecretStoreOptions {
 
 /**
  * The platform's OS secret store, probed once: macOS Keychain (`security`), Linux Secret Service
- * (`secret-tool` on a reachable D-Bus session), Windows Credential Manager (PowerShell). When it is
- * unavailable, the 0600 file store, whose `warning` says so.
+ * (`secret-tool` on a reachable D-Bus session), Windows Credential Manager (PowerShell). Only when
+ * the OS store is clearly absent (command not installed, no session bus, no Secret Service, no
+ * default keychain) is it the 0600 file store, whose `warning` says so. A store that is present but
+ * failing (timeout, locked or dismissed prompt, any other error) rejects instead, so secrets already
+ * in it are never shadowed by an empty file store.
  */
 export async function openSecretStore(o: OpenSecretStoreOptions): Promise<SecretStore> {
   if (o.prefer === 'file') return fileSecretStore(o.home);
   const platform = o.platform ?? process.platform;
-  const run = o.run ?? defaultSecretExec;
+  // PowerShell's first Add-Type compiles C#; a cold start can take well over 10 s.
+  const run = o.run ?? (platform === 'win32' ? secretExecWithTimeout(WINDOWS_EXEC_TIMEOUT_MS) : defaultSecretExec);
   const env = o.env ?? process.env;
-  if (platform === 'darwin' && (await macosAvailable(run))) return macosSecretStore(run);
-  if (platform === 'linux' && (await linuxAvailable(run, env))) return linuxSecretStore(run);
-  if (platform === 'win32' && (await windowsAvailable(run, env))) return windowsSecretStore(run, env);
+  const probe = async (name: string, available: () => Promise<boolean>): Promise<boolean> => {
+    try {
+      return await available();
+    } catch (e) {
+      throw new Error(
+        `The OS secret store (${name}) is present but is not usable: ${e instanceof Error ? e.message : String(e)}. ` +
+          'Unlock it or retry; secrets are not moved to the file store.',
+        { cause: e },
+      );
+    }
+  };
+  if (platform === 'darwin' && (await probe('macOS Keychain', () => macosAvailable(run)))) return macosSecretStore(run);
+  if (platform === 'linux' && (await probe('Secret Service', () => linuxAvailable(run, env)))) {
+    return linuxSecretStore(run);
+  }
+  if (platform === 'win32' && (await probe('Credential Manager', () => windowsAvailable(run, env)))) {
+    return windowsSecretStore(run, env);
+  }
   return fileSecretStore(o.home);
 }
 

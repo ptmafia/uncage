@@ -40,7 +40,20 @@ export type SecretExec = (
 ) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 /** The default `SecretExec`: `spawn` without a shell, killed after `SECRET_EXEC_TIMEOUT_MS`. */
-export const defaultSecretExec: SecretExec = (file, args, stdin) =>
+export const defaultSecretExec: SecretExec = (file, args, stdin) => execWithTimeout(file, args, stdin, SECRET_EXEC_TIMEOUT_MS);
+
+/** A `SecretExec` like `defaultSecretExec` with another timeout. */
+export const secretExecWithTimeout =
+  (timeoutMs: number): SecretExec =>
+  (file, args, stdin) =>
+    execWithTimeout(file, args, stdin, timeoutMs);
+
+const execWithTimeout = (
+  file: string,
+  args: string[],
+  stdin: string,
+  timeoutMs: number,
+): Promise<{ code: number; stdout: string; stderr: string }> =>
   new Promise((resolve, reject) => {
     const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '';
@@ -54,8 +67,8 @@ export const defaultSecretExec: SecretExec = (file, args, stdin) =>
     };
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      finish(() => reject(new Error(`${file} timed out after ${SECRET_EXEC_TIMEOUT_MS} ms`)));
-    }, SECRET_EXEC_TIMEOUT_MS);
+      finish(() => reject(new Error(`${file} timed out after ${timeoutMs} ms`)));
+    }, timeoutMs);
     child.stdout.setEncoding('utf8').on('data', (d: string) => (stdout += d));
     child.stderr.setEncoding('utf8').on('data', (d: string) => (stderr += d));
     child.on('error', (e) => finish(() => reject(e)));
@@ -65,6 +78,11 @@ export const defaultSecretExec: SecretExec = (file, args, stdin) =>
     child.stdin.on('error', () => {}); // EPIPE when the command exits without reading stdin
     child.stdin.end(stdin);
   });
+
+/** The store's command is not installed (spawn ENOENT): the store is absent, not failing. */
+export function isMissingCommand(e: unknown): boolean {
+  return (e as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+}
 
 const ACCOUNT_RE = /^[A-Za-z0-9._:-]{1,200}$/;
 const VALUE_RE = /^[\x20-\x7e]+$/;
