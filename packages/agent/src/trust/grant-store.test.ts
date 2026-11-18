@@ -101,6 +101,22 @@ describe('GrantStore', () => {
     expect(audits.map((a) => a.e.detail)).toEqual([{ reason: 'unknown_key' }]);
   });
 
+  it('a signed grant copied to another site key is not honoured; neither is a copied pending manifest', async () => {
+    const { home, store, audits } = await setup();
+    await store.save('shop.example', await grantOf());
+    const m = await grantOf({ ...DEFAULT_MANIFEST, version: 2 });
+    await store.setPending('shop.example', { manifest: m.manifest, manifestHash: m.manifestHash });
+    await writeFile(grantFile(home, 'other.example'), await readFile(grantFile(home, 'shop.example'), 'utf8'));
+    await writeFile(join(grantsDir(home), 'other.example.pending.json'), await readFile(join(grantsDir(home), 'shop.example.pending.json'), 'utf8'));
+    expect(await store.get('other.example')).toBeNull();
+    expect(audits).toEqual([
+      { siteKey: 'other.example', e: { action: 'grant.invalid', grantRef: null, decision: 'info', detail: { reason: 'site_mismatch' } } },
+    ]);
+    expect(await store.getPending('other.example')).toBeNull();
+    expect(await store.get('shop.example')).not.toBeNull();
+    expect(await store.getPending('shop.example')).not.toBeNull();
+  });
+
   it('a validly signed grant whose hash does not match its manifest is not honoured', async () => {
     const { store, audits } = await setup();
     await store.save('shop.example', { ...(await grantOf()), manifestHash: 'sha256:00' });

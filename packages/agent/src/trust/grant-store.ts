@@ -4,7 +4,7 @@ import { CapabilityManifestSchema, canonicalJson, manifestHash, type CapabilityM
 import { z } from 'zod';
 import type { AuditInput } from '../audit.js';
 import { writeFileAtomic } from '../fsutil.js';
-import { grantFile, grantsDir } from '../paths.js';
+import { grantFile, grantsDir, siteKey as siteKeyOf } from '../paths.js';
 import type { SigningKey } from './signing.js';
 
 /** What the user accepted for a site on this computer (spec §6.2). */
@@ -14,7 +14,7 @@ export type Grant = { siteOrigin: string; manifest: CapabilityManifest; manifest
 export type PendingManifest = { manifest: CapabilityManifest; manifestHash: string };
 
 /** Why a grant file was not honoured (audit `grant.invalid` `detail.reason`). */
-export type GrantInvalidReason = 'unreadable' | 'unparsable' | 'unknown_key' | 'bad_signature' | 'hash_mismatch';
+export type GrantInvalidReason = 'unreadable' | 'unparsable' | 'unknown_key' | 'bad_signature' | 'hash_mismatch' | 'site_mismatch';
 
 const GrantSchema = z.object({
   siteOrigin: z.string().min(1),
@@ -25,7 +25,7 @@ const GrantSchema = z.object({
 
 const GrantFileSchema = z.object({ grant: z.unknown(), keyId: z.string(), signature: z.string() });
 
-const PendingSchema = z.object({ manifest: CapabilityManifestSchema, manifestHash: z.string() });
+const PendingSchema = z.object({ siteKey: z.string(), manifest: CapabilityManifestSchema, manifestHash: z.string() });
 
 /** Site keys are `siteKey()` output; anything else could name a file outside the grants dir. */
 const SITE_KEY = /^[a-z0-9._-]{1,253}$/;
@@ -48,10 +48,12 @@ export async function fileStamp(path: string): Promise<string | null> {
 /**
  * Signed grants at `~/.uncage/grants/<siteKey>.json` (0600, dir 0700): `{ grant, keyId, signature }`,
  * the signature over `canonicalJson(grant)`. A grant that cannot be read, parsed or verified with this
- * machine's key, or whose `manifestHash` is not its manifest's hash, counts as no grant (`get` → null)
+ * machine's key, whose `manifestHash` is not its manifest's hash, or whose `siteOrigin` does not
+ * map to the key it is stored under (`siteKey(siteOrigin)`), counts as no grant (`get` → null)
  * and is audited `grant.invalid`.
  *
- * A pending manifest is stored unsigned at `<siteKey>.pending.json`: it grants nothing.
+ * A pending manifest is stored unsigned at `<siteKey>.pending.json` with its site key: it grants
+ * nothing, and one naming another site key is ignored.
  */
 export class GrantStore {
   private readonly home: string;
@@ -104,6 +106,14 @@ export class GrantStore {
     if (!parsed.success) return this.invalid(siteKey, 'unparsable');
     // The signed value is what is used, not the parsed copy (no field is added or rewritten).
     const grant = file.grant as Grant;
+    // A validly signed grant copied to another site's file must not grant that site anything.
+    let owner: string | null;
+    try {
+      owner = siteKeyOf(grant.siteOrigin);
+    } catch {
+      owner = null;
+    }
+    if (owner !== siteKey) return this.invalid(siteKey, 'site_mismatch');
     if ((await manifestHash(grant.manifest)) !== grant.manifestHash) return this.invalid(siteKey, 'hash_mismatch');
     return grant;
   }
@@ -132,8 +142,11 @@ export class GrantStore {
     }
     try {
       const value: unknown = JSON.parse(raw);
-      if (!PendingSchema.safeParse(value).success) return null;
-      return value as PendingManifest;
+      const parsed = PendingSchema.safeParse(value);
+      // A pending manifest written for another site (a copied file) is never offered for acceptance.
+      if (!parsed.success || parsed.data.siteKey !== siteKey) return null;
+      const v = value as PendingManifest;
+      return { manifest: v.manifest, manifestHash: v.manifestHash };
     } catch {
       return null;
     }
@@ -146,7 +159,7 @@ export class GrantStore {
       await rm(path, { force: true });
       return;
     }
-    await writeFileAtomic(path, `${JSON.stringify({ manifest: p.manifest, manifestHash: p.manifestHash }, null, 2)}\n`);
+    await writeFileAtomic(path, `${JSON.stringify({ siteKey, manifest: p.manifest, manifestHash: p.manifestHash }, null, 2)}\n`);
   }
 
   private invalid(siteKey: string, reason: GrantInvalidReason): null {

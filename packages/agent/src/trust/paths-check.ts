@@ -58,10 +58,24 @@ export function isWithin(parent: string, child: string): boolean {
 }
 
 /**
- * Whether `path` (absolute, or relative to `workspace`) really lies inside `workspace` once every
- * symlink in both is resolved (Review Focus 1). Unresolvable paths are outside.
+ * Path forms a runtime or shell resolves differently from a plain join, so they are never judged:
+ * `~` and `~user` (expanded by the runtime), and on Windows drive-relative paths (`C:foo`) and any
+ * path starting with a slash or backslash: root-relative (current drive), UNC and device paths.
  */
-export async function pathInWorkspace(workspace: string, path: string): Promise<boolean> {
+export function ambiguousPath(path: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (path.startsWith('~')) return true;
+  if (platform !== 'win32') return false;
+  if (/^[a-zA-Z]:(?![\\/])/.test(path)) return true;
+  return /^[\\/]/.test(path);
+}
+
+/**
+ * Whether `path` (absolute, or relative to `workspace`) really lies inside `workspace` once every
+ * symlink in both is resolved (Review Focus 1). Unresolvable and ambiguous paths (`ambiguousPath`)
+ * are outside.
+ */
+export async function pathInWorkspace(workspace: string, path: string, platform: NodeJS.Platform = process.platform): Promise<boolean> {
+  if (path.length === 0 || ambiguousPath(path, platform)) return false;
   const ws = await resolveReal(workspace);
   if (ws === null) return false;
   const target = await resolveReal(isAbsolute(path) ? path : `${workspace}${sep}${path}`);

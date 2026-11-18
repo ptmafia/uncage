@@ -241,7 +241,8 @@ request outside the grant is refused, and the runtime gets `deny`.
 `createGrantGuard({ store, siteKeyOf, workspaceOf, runtimeHostsOf })` is the real guard (I4). It
 checks against the grant in `~/.uncage/grants/<siteKey>.json` (0600, dir 0700), signed with the
 machine's Ed25519 key (secret store account `grant-signing-key`, one line of base64 PKCS8 DER); a
-grant that does not verify, or whose hash is not its manifest's, counts as none and is audited
+grant that does not verify, whose hash is not its manifest's, or whose origin is not the site
+it is stored for, counts as none and is audited
 `grant.invalid`. The signature protects grants from the sandboxed runtime and from sync or backup
 tools; another process of the same user can read the key.
 
@@ -249,7 +250,8 @@ tools; another process of the same user can read the key.
 - `startRun`: runtime in `manifest.runtimes` (when set), permission within `maxPermission`, every
   skill in `manifest.skills`. Site tools: in `manifest.tools`.
 - Runtime actions: `shell` needs `shell: 'workspace'`; `read`/`edit` paths must lie inside the site
-  workspace after resolving every symlink; `network` hosts and URLs must match the site origin
+  workspace after resolving every symlink (`~` paths, and on Windows drive-relative, UNC and device
+  paths, are refused); `network` hosts and URLs must match the site origin
   (`host:port`), `network.allow` or the runtime's model hosts (`hostAllowed`, shared with the egress
   proxy), and a network request naming no host passes only with `maxPermission: 'grant'`. With
   `maxPermission: 'read'`, `edit`, `shell`, `mcp` and `other` are refused.

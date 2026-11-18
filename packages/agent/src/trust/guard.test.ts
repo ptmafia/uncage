@@ -177,6 +177,18 @@ describe('createGrantGuard', () => {
     expect(await check(act('read')).then(code)).toBe('allow');
   });
 
+  it('paths the runtime expands itself are refused, even when a same-named entry exists in the workspace', async () => {
+    const { check, workspace } = await setup();
+    await mkdir(join(workspace, '~', '.ssh'), { recursive: true });
+    await writeFile(join(workspace, '~', '.ssh', 'id_rsa'), 'x');
+    for (const p of ['~/.ssh/id_rsa', '~', '~root/.ssh/id_rsa', '~+/x', '']) {
+      expect(await check(act('read', { path: p })).then(code)).toBe('grant_denied');
+      expect(await check(act('edit', { path: p })).then(code)).toBe('grant_denied');
+    }
+    // A `~` that is not the first character is an ordinary name.
+    expect(await check(act('read', { path: 'a/~b' })).then(code)).toBe('allow');
+  });
+
   it('a read maximum refuses edit, shell, mcp and other actions', async () => {
     const { check } = await setup({ manifest: { ...MANIFEST, maxPermission: 'read' } });
     expect(code(await check(act('read', { path: 'a.ts' })))).toBe('allow');
