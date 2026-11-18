@@ -44,16 +44,23 @@ export function codexTier(permission: RunPermission, exec: Pick<RunExec, 'worksp
 export const nativeMode = (t: Pick<CodexTier, 'sandbox' | 'approvalPolicy'>): string => `${t.sandbox}/${t.approvalPolicy}`;
 
 /**
- * `capabilities().permissions`. Capabilities do not know the run's exec, so each tier reports the
- * least exact of its two inner-sandbox cases: `read` is not exact (without the inner sandbox Codex
- * can write without asking).
+ * Why no Codex tier is exact (`capabilities().extensions.permissionsNote`): with a shared
+ * `CODEX_HOME` (the default, and every machine without `CODEX_API_KEY` / `OPENAI_API_KEY`), Codex
+ * loads the user's own config, so the user's MCP servers and exec-policy rules can act without
+ * asking Uncage.
+ */
+export const CODEX_PERMISSIONS_NOTE =
+  "not exact: with a shared CODEX_HOME Codex applies the user's own config, so the user's MCP servers and exec-policy rules may act without asking (Uncage answers only what Codex asks)";
+
+/**
+ * `capabilities().permissions`. Capabilities do not know the run's exec or isolation, so each tier
+ * reports its least exact case: `read` without the inner sandbox lets Codex write without asking,
+ * and with a shared `CODEX_HOME` (`CODEX_PERMISSIONS_NOTE`) no tier is exact.
  */
 export const CODEX_PERMISSIONS: Record<RunPermission, PermissionMapping> = (() => {
   const out = {} as Record<RunPermission, PermissionMapping>;
   for (const p of ['read', 'write', 'grant'] as const) {
-    const on = codexTier(p, { workspace: '/', network: { allow: [] }, innerSandbox: true });
-    const off = codexTier(p, { workspace: '/', network: { allow: [] }, innerSandbox: false });
-    out[p] = { native: nativeMode(on), exact: on.exact && off.exact };
+    out[p] = { native: nativeMode(codexTier(p, { workspace: '/', network: { allow: [] }, innerSandbox: true })), exact: false };
   }
   return out;
 })();

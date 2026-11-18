@@ -51,11 +51,11 @@ describe('codexTier', () => {
     }
   });
 
-  it('capabilities name each tier <sandbox>/<approvalPolicy>; read is not exact (inner sandbox off lets Codex write)', () => {
+  it('capabilities name each tier <sandbox>/<approvalPolicy>; none is exact (inner sandbox off, shared CODEX_HOME)', () => {
     expect(CODEX_PERMISSIONS).toEqual({
       read: { native: 'read-only/on-request', exact: false },
-      write: { native: 'workspace-write/on-request', exact: true },
-      grant: { native: 'workspace-write/never', exact: true },
+      write: { native: 'workspace-write/on-request', exact: false },
+      grant: { native: 'workspace-write/never', exact: false },
     });
     expect(nativeMode(codexTier('grant', exec(false)))).toBe('workspace-write/never');
   });

@@ -1,6 +1,6 @@
 import type { RuntimeCapabilities } from '@uncage/protocol';
 import type { Model } from './protocol.js';
-import { CODEX_PERMISSIONS } from './tiers.js';
+import { CODEX_PERMISSIONS, CODEX_PERMISSIONS_NOTE } from './tiers.js';
 
 type ModelOption = RuntimeCapabilities['models'][number];
 
@@ -30,6 +30,7 @@ export function codexCapabilities(o: { models: ModelOption[]; modelsAuthoritativ
     // settingsInjectionSafe false until a live check proves a workspace `.codex/config.toml` is ignored.
     enforcement: { shellNone: false, innerSandbox: 'standalone-only', settingsInjectionSafe: false, proxyEnv: true },
     unsupported: {},
+    extensions: { permissionsNote: CODEX_PERMISSIONS_NOTE },
   };
 }
 
