@@ -66,8 +66,8 @@ export function createGrantGuard(o: GrantGuardOptions): SiteGrantGuard {
     switch (a.kind) {
       case 'command':
         if (a.op === 'startRun') {
-          if (a.runtime !== undefined && m.runtimes !== undefined && !m.runtimes.includes(a.runtime)) {
-            return `runtime "${a.runtime}" is not in this site's grant`;
+          if (m.runtimes !== undefined && (a.runtime === undefined || !m.runtimes.includes(a.runtime))) {
+            return a.runtime === undefined ? "the run names no runtime, and this site's grant lists them" : `runtime "${a.runtime}" is not in this site's grant`;
           }
           if (a.permission === undefined || !permissionWithin(a.permission, m.maxPermission)) {
             return `permission "${a.permission ?? '(none)'}" is above this site's maximum "${m.maxPermission}"`;
@@ -127,8 +127,11 @@ export function createGrantGuard(o: GrantGuardOptions): SiteGrantGuard {
       } catch {
         return 'url is not valid';
       }
-      const port = u.port ? Number(u.port) : DEFAULT_PORT[u.protocol];
-      if (port === undefined || !hostAllowed(u.hostname, rules, port)) return 'url is not in this site\'s grant';
+      // Only the schemes the network rules speak about, even with an explicit port (review A8).
+      const scheme = DEFAULT_PORT[u.protocol];
+      if (scheme === undefined) return 'url is not in this site\'s grant';
+      const port = u.port ? Number(u.port) : scheme;
+      if (!hostAllowed(u.hostname, rules, port)) return 'url is not in this site\'s grant';
     }
     return null;
   };

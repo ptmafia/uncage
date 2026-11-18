@@ -101,6 +101,9 @@ describe('createGrantGuard', () => {
     expect(code(await check(startRun({ runtime: 'codex' })))).toBe('grant_denied');
     const open = await setup({ manifest: { ...MANIFEST, runtimes: undefined } });
     expect(code(await open.check(startRun({ runtime: 'codex' })))).toBe('allow');
+    // A grant that restricts runtimes refuses a run that names none (review A8).
+    expect(code(await check(startRun({ runtime: undefined })))).toBe('grant_denied');
+    expect(code(await open.check(startRun({ runtime: undefined })))).toBe('allow');
   });
 
   it('unlisted skill is grant_denied', async () => {
@@ -142,6 +145,9 @@ describe('createGrantGuard', () => {
     expect(await net({ url: 'https://evil.test@api.example.com.evil.test/' })).toBe('grant_denied');
     expect(await net({ url: 'https://api.example.com@evil.test/' })).toBe('grant_denied');
     expect(await net({ url: 'ftp://api.example.com/' })).toBe('grant_denied');
+    // An explicit port does not skip the scheme check (review A8).
+    expect(await net({ url: 'ftp://api.example.com:443/' })).toBe('grant_denied');
+    expect(await net({ url: 'gopher://api.example.com:80/' })).toBe('grant_denied');
     expect(await net({ url: 'not a url' })).toBe('grant_denied');
     // Host and url must both be allowed.
     expect(await net({ host: 'api.example.com', url: 'https://evil.test/' })).toBe('grant_denied');
