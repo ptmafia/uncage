@@ -3,6 +3,10 @@ title: Security
 description: The security properties of Connected Mode (transport, machine tokens, device login, isolation between users, tool execution, file channel, limits) and Local Mode, and a checklist for website developers.
 ---
 
+:::caution[0.x only]
+This page describes Uncage 0.x, including its device login. In 1.0 see the [trust model](/docs/concepts/trust-model/), [pairing](/docs/concepts/pairing/), [grants](/docs/concepts/grants/) and the [sandbox](/docs/reference/sandbox/). This page is rewritten in phase 7 of the rebuild.
+:::
+
 The [trust model](/docs/concepts/trust-model/) explains what a website may do on a user’s computer. This page lists how it is enforced.
 
 ## Transport

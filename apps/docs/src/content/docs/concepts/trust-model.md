@@ -15,7 +15,7 @@ Uncage lets a website start work on a user's own computer. That needs a clear an
 | Capability manifest | The site declares what it wants: its folder, extra hosts, whether it may run commands, its tools and skills, which runtimes, the highest permission. | [Grants](/docs/concepts/grants/) |
 | Local confirmation and grant | The agent shows that in plain language on the computer. Only after the user accepts does it store a signed grant. Any later change asks again. | [Grants](/docs/concepts/grants/#the-confirmation) |
 | Grant guard | The agent checks every command, site tool call, approval and runtime request against the local grant. The hub's copy is for display only. | [Grants](/docs/concepts/grants/#what-the-guard-checks) |
-| OS sandbox | Each run is confined to the site's own folder by the OS (Seatbelt on macOS, bubblewrap or Landlock on Linux). Windows and Linux without either are labelled as weaker. | [Sandbox](/docs/reference/sandbox/) |
+| OS sandbox | Each run is confined to the site's own folder by the OS: Seatbelt on macOS and bubblewrap on Linux (both tested). On Linux without bubblewrap, Landlock is used where the kernel is recent enough; its rules have not been tested yet, and its network isolation is partial. Windows and other Linux computers are labelled as weaker. | [Sandbox](/docs/reference/sandbox/) |
 | Egress proxy | Each run reaches the network only through a proxy that allows the site, its listed hosts and the runtime's model service. | [Sandbox](/docs/reference/sandbox/#the-egress-proxy) |
 | Per-site runtime state | Each site's conversations and runtime settings are kept apart from every other site's. | [Sandbox](/docs/reference/sandbox/#per-site-runtime-state-and-logins) |
 | Audit log | Every decision is recorded on the computer, per site. | [Grants](/docs/concepts/grants/#what-the-guard-checks) |
@@ -36,8 +36,8 @@ Within its accepted grant, and as its signed-in user:
 ## What the website cannot do
 
 - Do anything its grant does not cover. A widened manifest waits for the user to accept it on the computer; until then the old grant decides.
-- Read or write outside its folder on a computer with a real sandbox: not other sites' folders or conversations, not `~/.uncage` (tokens, grants), not `~/.ssh`, `~/Documents` or cloud credentials.
-- Reach hosts it did not list, or point one of its own names at the user's local network. (Under the weaker isolation of Windows and some Linux computers, only programs that use the proxy are filtered.)
+- Read or write outside its folder on macOS (Seatbelt) or Linux with bubblewrap: not other sites' folders or conversations, not `~/.uncage` (tokens, grants), not `~/.ssh`, `~/Documents` or cloud credentials.
+- Reach hosts it did not list, or point one of its own names at the user's local network. (Under the weaker isolation of Windows and some Linux computers, only programs that use the proxy are filtered. Under Landlock, the site's AI can send UDP to any server and reach any server on the proxy's TCP port; see [Sandbox](/docs/reference/sandbox/#known-residual-risks).)
 - Load hooks, settings or instructions into Claude Code by planting files in its folder.
 - Approve, from the browser, an action outside the grant. The agent re-checks every `allow`.
 - Bind a computer to an account without the person at that computer, or bind a second account to the same site on one computer.
@@ -47,11 +47,12 @@ Within its accepted grant, and as its signed-in user:
 
 These are the trade-offs a user accepts by connecting a computer:
 
-- **On Windows, and on Linux without bubblewrap or a recent Landlock, isolation is weaker.** The site's AI can read files outside its folder; only the guard, the working directory and the proxy apply. The confirmation says so. Landlock itself has not been tested on a kernel recent enough to use it.
+- **On Windows, and on Linux without bubblewrap or a recent Landlock, isolation is weaker.** The site's AI can read files outside its folder; only the guard, the working directory and the proxy apply. The confirmation says so.
+- **On Linux with Landlock, network isolation is partial and file isolation untested.** The site's AI can send UDP to any server and reach any server on its proxy's TCP port; the confirmation says so. No Landlock run has been recorded yet (no kernel recent enough was available).
 - **The site's AI holds a model access token.** To use your Claude login inside a site's sandbox on macOS, the agent hands the run a short-lived access token (never the refresh token). The site's AI could send it to a host the site may reach, including the site itself. Using `claude setup-token` or an API key instead carries the same exposure with a longer-lived credential.
 - **Some runtimes are unavailable without a per-site login.** Under a real sandbox, a runtime that cannot run with per-site state and its own login is shown as unavailable for the site, rather than sharing your global runtime state with every site.
 - **On macOS, a run can read other same-user processes' start-up environment.** Keep secrets out of the environment the agent starts with.
-- **On macOS, a process a run detaches can outlive the run.** It stays confined to the site's folder and loses the network when the run ends.
+- **On macOS, a process a run detaches can outlive the run.** It stays confined to the site's folder and loses the network when the run ends. Under weaker isolation it is as unconfined as the run itself.
 - **The website sees the conversation.** It routes it and may store it. It sees files only when the runtime reads them into the conversation or a tool returns them.
 
 The full list, with how each was measured, is in [Sandbox: Known residual risks](/docs/reference/sandbox/#known-residual-risks).
@@ -66,4 +67,4 @@ Uncage cannot protect users from a website that misuses their trust, but it give
 - **Ask for the least.** Keep `shell: 'none'`, `maxPermission: 'read'` and an empty `network.allow` unless you need more; every widening asks your users again.
 - **Check ownership in tool handlers.** `ctx.user` is the session owner; use it for every lookup.
 
-See also [Security](/docs/reference/security/) for the transport, tokens and limits.
+The [Security](/docs/reference/security/) reference still describes 0.x; it is rewritten for 1.0 in phase 7.

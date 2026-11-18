@@ -40,7 +40,7 @@ The confirmation labels the weaker kinds:
 | read and write | the site's folder `~/Uncage/<site key>/` (read-only for a run in the `read` tier); the run's scratch dir under `~/.uncage/sites/<site key>/runs/` (its `TMPDIR`); the runtime's per-site state dir `~/.uncage/runtime-state/<site key>/<runtime>/` |
 | read only | system dirs (macOS: `/usr`, `/bin`, `/sbin`, `/System`, `/Library/Apple`, `/Library/Preferences`, `/private/etc`, the time zone database, `/opt/homebrew`, `/usr/local`, Xcode and the Command Line Tools; Linux: `/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/opt`, `/sys`, `/proc`), the dirs on the run's `PATH`, the agent's Node install, the runtime's install dirs |
 | denied, even inside an allowed dir | `~/.uncage`, `~/Uncage` (other sites), `~/.ssh`, `~/Documents`, `~/Desktop`, `~/Downloads`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.docker`, `~/.gnupg`; on macOS also `~/Library/Keychains` and Homebrew's `var` trees |
-| everything else | denied (`seatbelt`, `bwrap`, `landlock`); **not** denied under `weak` |
+| everything else | denied (`seatbelt`, `bwrap`; `landlock`: planned rules, not run); **not** denied under `weak` |
 
 A `PATH` entry that is the home or contains a denied dir is dropped. Every path is resolved to its real path first. On macOS the profile also allows only two named system services (directory lookups), so the login keychain (`security`), launching apps (`open`) and Apple events (`osascript`) fail inside a run. Seatbelt allows file *metadata* (whether a path exists, its size and times) everywhere; contents and directory listings outside the allowed dirs are denied.
 
@@ -57,7 +57,7 @@ Every run gets its own proxy, listening only on `127.0.0.1` (macOS, Landlock, `w
 - Denied: `403`. Malformed or ambiguous requests: `400`. A name that does not resolve or a host that does not answer: `502`. Tunnels idle for 10 minutes are closed.
 - Each distinct allow or deny is audited once per run as `network.<host>`.
 
-The sandbox blocks direct connections, so a client that ignores the proxy variables gets no network. Under `weak` nothing blocks them: only proxy-aware clients are filtered.
+Under Seatbelt and bubblewrap the sandbox blocks direct connections, so a client that ignores the proxy variables gets no network. Under Landlock (not run) it could still send UDP to any server and reach any server on the proxy's TCP port. Under `weak` nothing blocks them: only proxy-aware clients are filtered.
 
 ## What was demonstrated
 
@@ -103,7 +103,7 @@ Some runtimes have their own sandbox (Claude Code, Codex). It runs as an inner l
 These were measured and accepted. Each one is asserted by a test that records the actual behaviour.
 
 - **Same-user process visibility (macOS).** Seatbelt does not block reading another process's start-up arguments and environment (`KERN_PROCARGS2`). A run can read the start-up environment of the agent and of other processes of the same user, including other sites' runs. Mitigation: the agent starts itself with a minimal environment (wired into the CLI in phase 6), and each run's secrets are per run and only valid on loopback. Under bubblewrap the run has its own process namespace and sees neither. Running each site as a separate OS user would close this; it is not planned for 1.0.
-- **Detached processes outlive a stopped run (macOS and `weak`).** Stopping a run ends its process group. A process the run moved into its own session (`setsid`, a daemon) keeps running after the stop. It stays inside the same Seatbelt profile (only the site's own folder) and loses the network when the run's proxy closes. Under bubblewrap it ends with the run's process namespace. Tracking every descendant process is a later hardening item.
+- **Detached processes outlive a stopped run (macOS and `weak`).** Stopping a run ends its process group. A process the run moved into its own session (`setsid`, a daemon) keeps running after the stop. Under Seatbelt it stays inside the run's profile (only the site's own folder) and loses the network when the run's proxy closes. Under `weak` it is unconfined, like the run itself. Under bubblewrap it ends with the run's process namespace. Tracking every descendant process is a later hardening item.
 - **Seatbelt's `localhost:<port>` matches every local address.** A service on this Mac listening on its LAN address, on the same port number as the run's proxy, is reachable from the run. Remote hosts on that port and every other local port are refused.
 - **Landlock is partial and unverified.** Where it is used, any host is reachable on the proxy's TCP port, and UDP is not restricted. No Landlock run has been recorded.
 - **`weak` is not isolation.** Under `weak` a run read every planted secret and connected directly to a local service in the tests. Only the guard, the working directory and the proxy (for proxy-aware clients) apply.

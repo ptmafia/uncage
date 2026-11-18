@@ -12,6 +12,8 @@ A site never gets more than its user agreed to **on the computer itself**. The s
 A site declares its manifest in `createHub({ capabilities })`:
 
 ```ts
+type RunPermission = 'read' | 'write' | 'grant';
+
 type CapabilityManifest = {
   version: number;                 // raise it when you change the manifest
   files: 'workspace';              // 1.0: only the site's own folder
@@ -20,7 +22,7 @@ type CapabilityManifest = {
   tools: string[];                 // site tool names (defineTool)
   skills: string[];                // site skill names
   runtimes?: string[];             // runtime ids allowed; omitted = every runtime on the computer
-  maxPermission: 'read' | 'write' | 'grant'; // the highest run tier (read, write, grant)
+  maxPermission: RunPermission;    // the highest run tier: 'read' | 'write' | 'grant'
 };
 ```
 
