@@ -80,8 +80,11 @@ function bridgeProcess(argv: string[], o: { detached?: boolean } = {}) {
   return { child, exited, waitOut, out: () => out, err: () => err };
 }
 
+/** The bridge (bubblewrap, Linux) speaks filesystem Unix sockets: never run on Windows (review B4). */
+const posixIt = it.skipIf(process.platform === 'win32');
+
 describe('bridge', () => {
-  it('bridge forwards bytes to the unix socket', async () => {
+  posixIt('bridge forwards bytes to the unix socket', async () => {
     const dir = await tempDir();
     const sock = join(dir, 'p');
     await upperServer({ path: sock });
@@ -97,7 +100,7 @@ describe('bridge', () => {
     expect(await roundTrip({ path: inbound }, 'tools/list')).toBe('TOOLS/LIST');
   });
 
-  it('a command reaches the unix socket through the bridge port', async () => {
+  posixIt('a command reaches the unix socket through the bridge port', async () => {
     const dir = await tempDir();
     const sock = join(dir, 'p');
     await upperServer({ path: sock });
@@ -110,7 +113,7 @@ describe('bridge', () => {
     expect(b.out()).toBe('VIA PROXY\nVIA MCP\n');
   });
 
-  it('bridge forwards SIGTERM and exit code', async () => {
+  posixIt('bridge forwards SIGTERM and exit code', async () => {
     const dir = await tempDir();
     const sock = join(dir, 'p');
     await upperServer({ path: sock });
@@ -133,7 +136,7 @@ describe('bridge', () => {
     expect((await missing.exited).code).toBe(127);
   });
 
-  it('a half-closed request still gets its answer', async () => {
+  posixIt('a half-closed request still gets its answer', async () => {
     const dir = await tempDir();
     const sock = join(dir, 'p');
     // Answers only once the client has finished sending (it half-closes).

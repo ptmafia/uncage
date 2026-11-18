@@ -96,9 +96,10 @@ async function startLink(
 }
 
 describe('site registry', () => {
-  it('is ~/.uncage/sites.json, mode 0600, and feeds the agent its site options with keychain tokens', async () => {
+  it('is ~/.uncage/sites.json, mode 0600 (POSIX), and feeds the agent its site options with keychain tokens', async () => {
     const { a, r } = await connected();
-    expect((await stat(sitesFile(a.home))).mode & 0o777).toBe(0o600);
+    // POSIX file modes do not exist on Windows (review B4).
+    if (process.platform !== 'win32') expect((await stat(sitesFile(a.home))).mode & 0o777).toBe(0o600);
     const [site] = await loadSiteOptions(a.home, a.secrets);
     expect(site?.hubUrl).toBe(HUB_URL);
     expect(typeof site?.token).toBe('function');

@@ -3,6 +3,9 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 
 const posix = process.platform !== 'win32';
 
+/** Path equality as the filesystem sees it (Windows paths are case-insensitive). */
+const samePath = (a: string, b: string): boolean => (posix ? a === b : a.toLowerCase() === b.toLowerCase());
+
 /**
  * A run dir (or one of its agent-owned ancestors below the home) is not the real directory the
  * agent made: a symlink, another kind of file, another user's, or resolving elsewhere. A run may
@@ -46,7 +49,7 @@ async function check(realHome: string, home: string, dirs: string[], mustExist: 
       if (st.isSymbolicLink()) throw new PathTamperedError(shown, 'a symbolic link');
       if (!st.isDirectory()) throw new PathTamperedError(shown, 'not a directory');
       if (posix && process.getuid && st.uid !== process.getuid()) throw new PathTamperedError(shown, 'owned by another user');
-      if ((await realpath(cur)) !== cur) throw new PathTamperedError(shown, 'resolves elsewhere');
+      if (!samePath(await realpath(cur), cur)) throw new PathTamperedError(shown, 'resolves elsewhere');
       seen.add(cur);
     }
   }

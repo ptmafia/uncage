@@ -373,7 +373,8 @@ describe('egress proxy', () => {
     expect(decisions).toEqual([]);
   });
 
-  it('listens on a unix socket', async () => {
+  // A filesystem Unix socket and its mode: POSIX only (Windows listens on named pipes; review B4).
+  it.skipIf(process.platform === 'win32')('listens on a unix socket', async () => {
     const echo = await echoServer();
     const dir = mkdtempSync(join(tmpdir(), 'uncage-proxy-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
