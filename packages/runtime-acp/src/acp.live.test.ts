@@ -10,8 +10,11 @@ import { acpRuntimeFromPreset } from './runtime.js';
 // (which starts the Claude Code CLI its Agent SDK ships); ANTHROPIC_MODEL keeps turns on Haiku.
 
 const pkgDir = fileURLToPath(new URL('..', import.meta.url));
-const claudeAcpBin = realpathSync(join(pkgDir, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js'));
-const CLAUDE_ACP: SpawnSpec = { file: process.execPath, args: [claudeAcpBin] };
+/** The pinned bin, resolved only when a live test runs (the file loads without it). */
+const claudeAcp = (): SpawnSpec => ({
+  file: process.execPath,
+  args: [realpathSync(join(pkgDir, 'node_modules', '@agentclientprotocol', 'claude-agent-acp', 'dist', 'index.js'))],
+});
 const CHEAP = { ANTHROPIC_MODEL: 'haiku' };
 
 /** Everything Claude Code would load from a project: hooks and env in .claude/settings.json, CLAUDE.md, a project skill. */
@@ -37,16 +40,23 @@ async function plantClaudeProject(workspace: string, marker: string): Promise<vo
   );
 }
 
-runtimeLiveSuite('acp-claude (claude-agent-acp 0.108.0)', async () => acpRuntimeFromPreset('claude', { command: CLAUDE_ACP, env: CHEAP }), {
+runtimeLiveSuite('acp-claude (claude-agent-acp 0.108.0)', async () => acpRuntimeFromPreset('claude', { command: claudeAcp(), env: CHEAP }), {
   shellNone: false,
-  settingsInjection: { write: plantClaudeProject, prompt: PLANTED_PROMPT, forbidden: ['injected-env-1', 'PINEAPPLE-42', 'uncage-planted-skill', 'claude_ai'] },
+  // Observed clean live (Task 9) with the preset's pinned _meta; the capability stays false because
+  // claude-agent-acp reads <cwd>/.claude/settings.json itself, but this guards the pins.
+  settingsInjection: {
+    write: plantClaudeProject,
+    prompt: PLANTED_PROMPT,
+    forbidden: ['injected-env-1', 'PINEAPPLE-42', 'uncage-planted-skill', 'claude_ai'],
+    expectClean: true,
+  },
   // The preset pins Claude Code's `permissions.ask` on Bash, PowerShell, Monitor, WebFetch, WebSearch.
   asksEveryCommand: { monitor: true },
 });
 
 liveAgentE2e('acp-claude', new URL('../dist/index.js', import.meta.url).href, {
   id: 'acp-claude',
-  options: { preset: 'claude', command: CLAUDE_ACP, env: CHEAP },
+  options: () => ({ preset: 'claude', command: claudeAcp(), env: CHEAP }),
 });
 
 // Gemini CLI through npx, opt-in (UNCAGE_LIVE_GEMINI=1): not authenticated on the phase-3 machine.

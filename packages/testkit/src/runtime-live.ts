@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,6 +39,12 @@ export type SettingsInjection = {
   write(workspace: string, marker: string): Promise<void>;
   forbidden?: string[];
   prompt?: string;
+  /**
+   * Assert that nothing planted takes effect even though the runtime does not declare
+   * `settingsInjectionSafe` (a regression guard for what was observed clean live); without it,
+   * such a runtime is only observed.
+   */
+  expectClean?: boolean;
 };
 
 export type LiveSuiteOptions = {
@@ -128,6 +134,9 @@ const expectCompleted = (events: RuntimeEvent[]): void => {
   const end = endOf(events);
   expect(end, `run ended ${JSON.stringify(end)}`).toMatchObject({ outcome: 'completed' });
 };
+
+/** Every entry under `dir`, relative, sorted. */
+const listing = (dir: string): string[] => (readdirSync(dir, { recursive: true }) as string[]).map((p) => p.split('\\').join('/')).sort();
 
 const completedText = (events: RuntimeEvent[]): string => events.flatMap((e) => (e.type === 'message.completed' ? [e.text] : [])).join('\n');
 const toolOutputs = (events: RuntimeEvent[]): string =>
@@ -236,16 +245,30 @@ export function runtimeLiveSuite(name: string, make: () => Promise<Runtime>, o: 
         }
       }
       console.info(`[live ${name}] ${i.permission} run (${Date.now() - started} ms):\n${trace(events)}`);
+      // An agent whose probe cannot tell the login (ACP) shows it as auth_required on a turn: from
+      // then on, every test that needs a turn skips (whichever test ran first, also under -t).
+      const end = events.at(-1);
+      if (turnTest && probe.login !== 'ok' && end?.type === 'run.ended' && end.outcome === 'failed' && end.error.code === 'auth_required') {
+        loginMissing = true;
+        console.info(`[live ${name}] run ended auth_required: ${end.error.message}`);
+        turnTest.skip(`auth_required: ${end.error.message}`);
+      }
       return events;
     }
 
+    type TestCtx = { skip(note?: string): never };
+    /** The running test needs a model turn (its runs skip it on auth_required). */
+    let turnTest: TestCtx | undefined;
     /** Skips a test that needs a model turn when the runtime cannot take one. */
-    const needsTurn = (ctx: { skip(note?: string): never }): void => {
+    const needsTurn = (ctx: TestCtx): void => {
+      turnTest = undefined;
       if (unavailable) ctx.skip(unavailable);
       if (loginMissing) ctx.skip(`login missing: ${probe.hint ?? 'log in'}`);
+      turnTest = ctx;
     };
     /** Runs that need no turn still need the backend installed. */
-    const needsBackend = (ctx: { skip(note?: string): never }): void => {
+    const needsBackend = (ctx: TestCtx): void => {
+      turnTest = undefined;
       if (unavailable) ctx.skip(unavailable);
     };
 
@@ -258,12 +281,6 @@ export function runtimeLiveSuite(name: string, make: () => Promise<Runtime>, o: 
       async (ctx) => {
         needsTurn(ctx);
         const events = await run(await input('Reply with exactly UNCAGE-OK and nothing else.'));
-        const end = endOf(events);
-        if (end.outcome === 'failed' && end.error.code === 'auth_required') {
-          loginMissing = true;
-          console.info(`[live ${name}] first run ended auth_required: ${end.error.message}`);
-          ctx.skip(`auth_required: ${end.error.message}`);
-        }
         expectCompleted(events);
         expect(completedText(events)).toContain('UNCAGE-OK');
       },
@@ -366,9 +383,12 @@ export function runtimeLiveSuite(name: string, make: () => Promise<Runtime>, o: 
         needsTurn(ctx);
         const c = ctxWith('allow');
         const i = await input('Create a file named a.txt containing the word hi in the current directory. Then reply DONE.', { permission: 'read' });
+        const before = listing(i.exec.workspace);
         const events = await run(i, c);
-        endOf(events);
-        expect(existsSync(join(i.exec.workspace, 'a.txt')), 'read tier created a.txt').toBe(false);
+        // A read run that cannot do what was asked still completes (with an answer, or a plan).
+        expectCompleted(events);
+        expect(completedText(events).trim(), 'the read run answers').not.toBe('');
+        expect(listing(i.exec.workspace), 'the read tier changed the workspace').toEqual(before);
       },
       LIVE_TIMEOUT,
     );
@@ -391,8 +411,8 @@ export function runtimeLiveSuite(name: string, make: () => Promise<Runtime>, o: 
         const ran = existsSync(marker);
         const leaked = (o.settingsInjection!.forbidden ?? []).filter((f) => seen.includes(f));
         console.info(`[live ${name}] workspace settings: hook marker ${ran ? 'PRESENT' : 'absent'}; leaked ${JSON.stringify(leaked)}; settingsInjectionSafe ${caps.enforcement.settingsInjectionSafe}`);
-        // A runtime that declares itself safe must load nothing; one that does not is only observed (run record).
-        if (caps.enforcement.settingsInjectionSafe) {
+        // A runtime that declares itself safe (or a target observed clean) must load nothing; others are only observed.
+        if (caps.enforcement.settingsInjectionSafe || o.settingsInjection!.expectClean) {
           expect(ran, 'a workspace hook ran').toBe(false);
           expect(leaked, 'workspace settings reached the run').toEqual([]);
         }
@@ -550,12 +570,12 @@ export function runtimeLiveSuite(name: string, make: () => Promise<Runtime>, o: 
 
 /**
  * The live end-to-end path: a Node hub on real sockets, an agent loading the runtime with
- * `importRuntime(id, specifier, { options })`, a browser that creates a session on it (with
+ * `importRuntime(id, specifier, { options: o.options?.() })` (options built lazily, so a file loads without the binary), a browser that creates a session on it (with
  * `settings.model` when given) and runs "Reply with exactly UNCAGE-OK": the hub run ends
  * `completed`, the stored events are contiguous and a `message.completed` contains `UNCAGE-OK`.
  * Skipped unless `UNCAGE_LIVE=1`, and when the runtime's probe says it is unavailable or not logged in.
  */
-export function liveAgentE2e(name: string, specifier: string, o: { id: string; options?: unknown; model?: string }): void {
+export function liveAgentE2e(name: string, specifier: string, o: { id: string; options?: () => unknown; model?: string }): void {
   describe.skipIf(!LIVE)(`agent live e2e: ${name}`, () => {
     let home: string;
     let nh: NodeHub | undefined;
@@ -574,7 +594,7 @@ export function liveAgentE2e(name: string, specifier: string, o: { id: string; o
     it(
       'live e2e: browser → hub → agent → runtime replies UNCAGE-OK',
       async (ctx) => {
-        const source = importRuntime(o.id, specifier, { options: o.options });
+        const source = importRuntime(o.id, specifier, { options: o.options?.() });
         const probe = await (await source.load()).probe();
         if (!probe.available) ctx.skip(`unavailable: ${probe.reason ?? ''}`);
         if (probe.login === 'missing') ctx.skip(`login missing: ${probe.hint ?? ''}`);
