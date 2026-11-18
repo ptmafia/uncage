@@ -119,7 +119,7 @@ describe('fake codex (built)', () => {
         cwd: dir,
         approvalPolicy: 'on-request',
         sandbox: 'workspace-write',
-        config: { mcp_servers: { site: { url: mcp.url, bearer_token_env_var: 'UNCAGE_SITE_MCP_TOKEN' } } },
+        config: { mcp_servers: { uncage_site: { url: mcp.url, bearer_token_env_var: 'UNCAGE_SITE_MCP_TOKEN' } } },
       });
       const threadId = (started.thread as { id: string }).id;
       const pre = skillsPreamble([{ name: 'my-skill', description: 'd', markdown: '# s' }]);

@@ -83,20 +83,26 @@ describe('createMapper', () => {
   it('mcp tool calls: server site → kind site named by the tool; other servers → kind mcp <server>.<tool>', () => {
     const base = { type: 'mcpToolCall', id: 'x1', tool: 'echo', status: 'inProgress', arguments: { text: 'hi' }, result: null, error: null, durationMs: null };
     const map = createMapper();
-    expect(feed(map, started({ ...base, server: 'site' }))).toEqual([
+    expect(feed(map, started({ ...base, server: 'uncage_site' }))).toEqual([
       { type: 'tool.started', toolId: 'x1', name: 'echo', kind: 'site', title: 'echo', input: { text: 'hi' } },
     ]);
     expect(
-      feed(map, completed({ ...base, server: 'site', status: 'completed', durationMs: 3, result: { content: [{ type: 'text', text: 'echo: hi' }], structuredContent: null, _meta: null } })),
+      feed(map, completed({ ...base, server: 'uncage_site', status: 'completed', durationMs: 3, result: { content: [{ type: 'text', text: 'echo: hi' }], structuredContent: null, _meta: null } })),
     ).toEqual([{ type: 'tool.completed', toolId: 'x1', output: 'echo: hi', durationMs: 3 }]);
     expect(feed(createMapper(), started({ ...base, server: 'github' }))).toEqual([
       { type: 'tool.started', toolId: 'x1', name: 'github.echo', kind: 'mcp', title: 'github.echo', input: { text: 'hi' } },
     ]);
-    expect(feed(createMapper(), completed({ ...base, server: 'site', status: 'failed', error: { message: 'boom' } }))).toContainEqual({
+    expect(feed(createMapper(), completed({ ...base, server: 'uncage_site', status: 'failed', error: { message: 'boom' } }))).toContainEqual({
       type: 'tool.failed',
       toolId: 'x1',
       error: 'boom',
     });
+  });
+
+  it("only the run's configured site server is kind site: a user server named site, or none configured, is kind mcp", () => {
+    const base = { type: 'mcpToolCall', id: 'x1', tool: 'echo', status: 'inProgress', arguments: {}, result: null, error: null, durationMs: null };
+    expect(feed(createMapper(), started({ ...base, server: 'site' }))[0]).toMatchObject({ kind: 'mcp', name: 'site.echo' });
+    expect(feed(createMapper({ siteServer: null }), started({ ...base, server: 'uncage_site' }))[0]).toMatchObject({ kind: 'mcp', name: 'uncage_site.echo' });
   });
 
   it('turn completed: run.ended completed with the last token usage and the unmapped native data', () => {

@@ -188,10 +188,13 @@ const turnJson = (id: string, status: Turn['status'], error: TurnError | null = 
 
 const isObject = (v: unknown): v is Record<string, JsonValue> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-/** `config.mcp_servers.site` → how to reach it (the bearer token comes from the named env var). */
+/** The `config.mcp_servers` key Uncage gives its site MCP server (collision-unlikely with a user's own servers). */
+export const SITE_SERVER_KEY = 'uncage_site';
+
+/** `config.mcp_servers.uncage_site` → how to reach it (the bearer token comes from the named env var). */
 function siteMcpOf(config: ThreadStartParams['config']): FakeMcpServer | null {
   const servers = config?.mcp_servers;
-  const site = isObject(servers) ? servers.site : undefined;
+  const site = isObject(servers) ? servers[SITE_SERVER_KEY] : undefined;
   if (!isObject(site) || typeof site.url !== 'string') return null;
   const headers: Record<string, string> = {};
   if (isObject(site.http_headers)) for (const [k, v] of Object.entries(site.http_headers)) if (typeof v === 'string') headers[k] = v;

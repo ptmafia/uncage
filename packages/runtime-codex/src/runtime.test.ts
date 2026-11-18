@@ -60,7 +60,7 @@ describe('codex runtime', () => {
       // Codex's own per-call approval is off for the site server: the host guards every call.
       expect(sentParams('thread/start')?.config).toEqual({
         web_search: 'disabled',
-        mcp_servers: { site: { url: mcp.url, bearer_token_env_var: SITE_TOKEN_ENV, default_tools_approval_mode: 'approve' } },
+        mcp_servers: { uncage_site: { url: mcp.url, bearer_token_env_var: SITE_TOKEN_ENV, default_tools_approval_mode: 'approve' } },
       });
       // The token reaches Codex only through its env var: never in argv, never on the wire.
       expect(readFileSync(traceFile(), 'utf8')).not.toContain(mcp.token);
@@ -120,9 +120,14 @@ describe('codex runtime', () => {
     }
   });
 
-  it('any other elicitation is declined with a warning, without asking', async () => {
+  it.each([
+    ['another server', 'elicit-other'],
+    ['the site server without mcp_tool_call', 'elicit-other uncage_site'],
+    ['a user server named site', 'elicit-other site mcp_tool_call'],
+    ['the site server name when this run configured no site MCP server', 'elicit-other uncage_site mcp_tool_call'],
+  ])('an elicitation from %s is declined with a warning, without asking', async (_label, prompt) => {
     const c = contractContext({ approve: 'allow' });
-    const events = await collect(runtime().run(traced('elicit-other'), c));
+    const events = await collect(runtime().run(traced(prompt), c));
     expect(lastEnded(events)).toMatchObject({ outcome: 'completed' });
     expect(c.approvals).toEqual([]);
     expect(events).toContainEqual(expect.objectContaining({ type: 'message.completed', text: 'elicitation decline' }));

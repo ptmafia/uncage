@@ -13,8 +13,11 @@ import {
   type TurnCompletedNotification,
 } from './protocol.js';
 
-/** The MCP server name the site tools are configured under (`config.mcp_servers.site`). */
-export const SITE_SERVER = 'site';
+/**
+ * The `config.mcp_servers` key of the run's site MCP server. Not `site`: with a shared
+ * `CODEX_HOME` the user's own servers are loaded too, and one of them could be named `site`.
+ */
+export const SITE_SERVER = 'uncage_site';
 export const DECLINED_ERROR = 'declined';
 /** At most this many distinct unmapped item types / notification methods are counted. */
 const MAX_UNMAPPED_KEYS = 32;
@@ -50,7 +53,7 @@ const nonEmpty = (v: unknown): string | undefined => (typeof v === 'string' && v
 const MAPPED_ITEMS = new Set(['agentMessage', 'commandExecution', 'fileChange', 'mcpToolCall']);
 
 /** The neutral tool an item is, or undefined for items that are not tools. */
-function describeTool(item: ThreadItem | OtherItem): Omit<Tool, 'startedAt'> | undefined {
+function describeTool(item: ThreadItem | OtherItem, siteServer: string | null): Omit<Tool, 'startedAt'> | undefined {
   switch (item.type) {
     case 'commandExecution': {
       const i = item as Item<'commandExecution'>;
@@ -62,7 +65,7 @@ function describeTool(item: ThreadItem | OtherItem): Omit<Tool, 'startedAt'> | u
     }
     case 'mcpToolCall': {
       const i = item as Item<'mcpToolCall'>;
-      return i.server === SITE_SERVER
+      return i.server === siteServer
         ? { name: i.tool, kind: 'site', title: i.tool, input: i.arguments }
         : { name: `${i.server}.${i.tool}`, kind: 'mcp', title: `${i.server}.${i.tool}`, input: i.arguments };
     }
@@ -82,6 +85,8 @@ function mcpText(i: Item<'mcpToolCall'>): string | undefined {
 }
 
 export type MapperOptions = {
+  /** The MCP server whose tool calls are site tools; null when the run configured none. Default `SITE_SERVER`. */
+  siteServer?: string | null;
   /** Whether the run was cancelled: an `interrupted` turn then ends with no event. */
   cancelled?: () => boolean;
 };
@@ -107,6 +112,8 @@ export interface CodexMapper {
  * `run.ended` extensions, next to the last token usage.
  */
 export function createMapper(o: MapperOptions = {}): CodexMapper {
+  const siteServer = o.siteServer === undefined ? SITE_SERVER : o.siteServer;
+  const describe = (item: ThreadItem | OtherItem) => describeTool(item, siteServer);
   const messages = new Map<string, { text: string; started: boolean }>();
   const tools = new Map<string, Tool>();
   let usage: ThreadTokenUsage | undefined;
@@ -134,7 +141,7 @@ export function createMapper(o: MapperOptions = {}): CodexMapper {
   const flush = (): RuntimeEvent[] => [...messages.keys()].flatMap((id) => completeMessage(id));
 
   const startTool = (item: ThreadItem | OtherItem): RuntimeEvent[] => {
-    const tool = describeTool(item);
+    const tool = describe(item);
     if (!tool || tools.has(item.id)) return [];
     tools.set(item.id, { ...tool, startedAt: Date.now() });
     return [
@@ -143,7 +150,7 @@ export function createMapper(o: MapperOptions = {}): CodexMapper {
   };
 
   const finishTool = (item: ThreadItem | OtherItem): RuntimeEvent[] => {
-    if (!describeTool(item)) return [];
+    if (!describe(item)) return [];
     const started = startTool(item);
     const toolId = item.id;
     const elapsed = Date.now() - (tools.get(toolId)?.startedAt ?? Date.now());

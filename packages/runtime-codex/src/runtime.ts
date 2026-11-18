@@ -222,12 +222,16 @@ export const APPROVALS_REVIEWER = 'user' as const;
 export function codexConfig(mcp: SiteMcpEndpoint | null): { [key: string]: JsonValue } {
   return {
     web_search: 'disabled',
-    ...(mcp && { mcp_servers: { [mcp.name]: { url: mcp.url, bearer_token_env_var: SITE_TOKEN_ENV, default_tools_approval_mode: 'approve' } } }),
+    ...(mcp && { mcp_servers: { [SITE_SERVER]: { url: mcp.url, bearer_token_env_var: SITE_TOKEN_ENV, default_tools_approval_mode: 'approve' } } }),
   };
 }
 
-/** An MCP elicitation that is Codex asking to approve a call to the site server's tool. */
-export function isSiteToolApproval(params: unknown): boolean {
+/**
+ * An MCP elicitation that is Codex asking to approve a call to the site server's tool. False when
+ * the run configured no site server (`siteConfigured`): the name could then be a user's own server.
+ */
+export function isSiteToolApproval(params: unknown, siteConfigured: boolean): boolean {
+  if (!siteConfigured) return false;
   const p = params as Partial<McpServerElicitationRequestParams> | null;
   const meta = p?._meta as { codex_approval_kind?: unknown } | null | undefined;
   return p?.serverName === SITE_SERVER && meta?.codex_approval_kind === 'mcp_tool_call';
@@ -339,7 +343,7 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
     /** Fires once the run is over (terminal event, abort or early stop): pending approvals answer `cancel`. */
     const done = new AbortController();
     const settled = AbortSignal.any([ctx.signal, done.signal]);
-    const map = createMapper({ cancelled: () => ctx.signal.aborted });
+    const map = createMapper({ cancelled: () => ctx.signal.aborted, siteServer: mcp ? SITE_SERVER : null });
     peer.onNotification((method, params) => queue.push({ kind: 'notification', method, params }));
     // Queued with the notifications so a request is handled after the item/started before it.
     peer.onRequest((method, params) => (settled.aborted ? unanswered(method) : new Promise((respond) => queue.push({ kind: 'request', method, params, respond }))));
@@ -474,7 +478,7 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
           // Codex's own approval of a site tool call (a fallback: `default_tools_approval_mode`
           // already turns it off). Accepted without asking: the host's callSiteTool guards,
           // confirms and audits the call itself, so asking here would ask twice.
-          if (isSiteToolApproval(item.params)) {
+          if (isSiteToolApproval(item.params, mcp !== null)) {
             item.respond(Promise.resolve({ action: 'accept', content: null, _meta: null } satisfies McpServerElicitationRequestResponse));
             return [];
           }

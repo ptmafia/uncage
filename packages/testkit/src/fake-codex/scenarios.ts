@@ -7,7 +7,7 @@
  *   approval        a `commandExecution` (`echo hello`) that asks `item/commandExecution/requestApproval`
  *                   (unless approvalPolicy is `never`); accept → completed, else declined
  *   site-tool       an `mcpToolCall` of site tool `echo` with `{ text: 'hi' }` through the MCP server
- *                   configured in `thread/start` `config.mcp_servers.site`; the message echoes the result
+ *                   configured in `thread/start` `config.mcp_servers.uncage_site`; the message echoes the result
  *   slow            streams deltas every 50 ms until `turn/interrupt`
  *   crash           one delta, then the process exits with code 1
  *   shell           a `commandExecution` `touch shell-ran` (asks unless approvalPolicy is `never`);
@@ -17,9 +17,10 @@
  *   not-logged-in   the turn fails with `codexErrorInfo: 'unauthorized'`
  * Extra: `file` (a `fileChange` of `hello.txt` asking `item/fileChange/requestApproval`);
  * `site-tool-approval` (`site-tool`, but first Codex's own MCP tool approval: an
- * `mcpServer/elicitation/request` from `site` with `_meta.codex_approval_kind: 'mcp_tool_call'`;
- * anything but accept fails the call); `elicit-other` (an elicitation from server `github`, the
- * message says `elicitation <action>`). Unknown words
+ * `mcpServer/elicitation/request` from `uncage_site` with `_meta.codex_approval_kind: 'mcp_tool_call'`;
+ * anything but accept fails the call); `elicit-other [server] [kind]` (an elicitation from `server`,
+ * default `github`, with `_meta.codex_approval_kind: kind` when given; the message says
+ * `elicitation <action>`). Unknown words
  * fall back to `simple`.
  */
 import { writeFileSync } from 'node:fs';
@@ -61,6 +62,9 @@ export interface TurnApi {
 
 export type TurnOutcome = { status: 'completed' } | { status: 'interrupted' } | { status: 'failed'; error: TurnError };
 export type Scenario = (t: TurnApi) => Promise<TurnOutcome>;
+
+/** The MCP server name of the site tools (`config.mcp_servers` key Uncage uses). */
+const SITE_SERVER = 'uncage_site';
 
 let itemSeq = 0;
 const itemId = (): string => `item_${++itemSeq}`;
@@ -194,7 +198,7 @@ const siteTool = (approval: boolean): Scenario => async (t) => {
   const item: McpItem = {
     type: 'mcpToolCall',
     id: itemId(),
-    server: 'site',
+    server: SITE_SERVER,
     tool: 'echo',
     status: 'inProgress',
     arguments: { text: 'hi' },
@@ -213,7 +217,7 @@ const siteTool = (approval: boolean): Scenario => async (t) => {
     return { status: 'completed' };
   }
   if (approval) {
-    const action = await elicit(t, 'site', { codex_approval_kind: 'mcp_tool_call' }, 'Approve app tool call?');
+    const action = await elicit(t, SITE_SERVER, { codex_approval_kind: 'mcp_tool_call' }, 'Approve app tool call?');
     if (action !== 'accept') {
       itemCompleted(t, { ...item, status: 'failed', error: { message: 'user rejected MCP tool call' } });
       await agentMessage(t, ['Rejected.']);
@@ -234,7 +238,8 @@ const siteTool = (approval: boolean): Scenario => async (t) => {
 };
 
 const elicitOther: Scenario = async (t) => {
-  const action = await elicit(t, 'github', null, 'Pick a repository');
+  const [, server = 'github', kind] = t.prompt.trim().split(/\s+/);
+  const action = await elicit(t, server, kind ? { codex_approval_kind: kind } : null, 'Pick a repository');
   await agentMessage(t, [`elicitation ${String(action)}`]);
   return { status: 'completed' };
 };
