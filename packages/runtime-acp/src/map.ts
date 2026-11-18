@@ -99,13 +99,19 @@ const checklist = (entries: PlanEntry[]): string => entries.map((e) => `- [${e.s
 /**
  * The site tool a tool call is for, or undefined: its name or title is exactly
  * `mcp__uncage_site__<tool>` for one of the run's site tools (empty when the run configured no
- * site server), and its kind is unset or `other`. A bare tool name is never enough: agents report
+ * site server), and its effective kind is unset or `other` (MCP calls are reported as `other`; a
+ * call whose input carries a command counts as `execute`, see `effectiveKind`, so a tool that only
+ * borrows a site tool's name is not it). A bare tool name is never enough: agents report
  * native tools (Claude Code's `Monitor`, `Skill`, …) as kind `other` under their bare names, and
  * site tool names are free strings.
  */
-export function siteToolOf(call: Pick<ToolCallUpdate, 'kind' | 'title' | 'name'>, siteTools: ReadonlySet<string>, known?: Pick<KnownTool, 'kind' | 'title'>): string | undefined {
+export function siteToolOf(
+  call: Pick<ToolCallUpdate, 'kind' | 'title' | 'name' | 'rawInput'>,
+  siteTools: ReadonlySet<string>,
+  known?: Pick<KnownTool, 'kind' | 'title' | 'input'>,
+): string | undefined {
   if (siteTools.size === 0) return undefined;
-  const kind = call.kind ?? known?.kind;
+  const kind = effectiveKind(call.kind ?? known?.kind, call.rawInput !== undefined ? call.rawInput : known?.input);
   if (kind && kind !== 'other') return undefined;
   for (const n of [call.name, call.title, known?.title]) {
     if (typeof n === 'string' && n.startsWith(SITE_TOOL_PREFIX) && siteTools.has(n.slice(SITE_TOOL_PREFIX.length))) return n.slice(SITE_TOOL_PREFIX.length);

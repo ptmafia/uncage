@@ -60,7 +60,7 @@ export type AcpRuntimeOptions = {
   displayName: string;
   /** How to start the agent: a `SpawnSpec`, or an argv whose first entry is found on PATH (without a shell). */
   command: SpawnSpec | string[];
-  /** Added to the agent's env (declared as env additions; `exec.env` stays the base). */
+  /** Added to the agent's env (declared as env additions; `exec.env` stays the base and wins for `PATH`, `HOME`, `NODE_EXTRA_CA_CERTS` and every proxy variable, in any case). */
   env?: Record<string, string>;
   /** The preset whose `meta` facts (state env, credentials, hosts) apply; none: a custom agent. */
   preset?: AcpPreset['id'];
@@ -196,6 +196,14 @@ const PROBE_ENV = [
   'LOCALAPPDATA',
   'XDG_CONFIG_HOME',
 ];
+
+/** What a run's environment owns: the operator's / preset's `env` never sets or overrides these (B9). */
+const RUN_OWNED_ENV = new Set(['PATH', 'HOME', 'NODE_EXTRA_CA_CERTS', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']);
+
+/** `env` without `RUN_OWNED_ENV` (any case: Windows ignores case, and tools read both proxy spellings). */
+export function withoutRunOwnedEnv(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter(([k]) => !RUN_OWNED_ENV.has(k.toUpperCase())));
+}
 
 /** The entries of `env` named in `PROBE_ENV` or `extra` (case-insensitively on Windows). */
 export function probeEnv(env: NodeJS.ProcessEnv, extra: string[], platform: NodeJS.Platform = process.platform): Record<string, string> {
@@ -359,9 +367,16 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
     }
     if (ctx.signal.aborted) return;
 
+    let workspace: string;
+    try {
+      workspace = realpathSync(exec.workspace);
+    } catch (err) {
+      return yield runFailed('runtime_error', `The workspace cannot be resolved: ${errMessage(err)}`);
+    }
+
     const env: Record<string, string> = {
       ...exec.env,
-      ...extraEnv,
+      ...withoutRunOwnedEnv(extraEnv),
       ...(exec.stateDir !== null && meta.stateEnv !== null && { [meta.stateEnv]: exec.stateDir }),
     };
     const queue = createQueue<Incoming>();
@@ -466,7 +481,6 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
 
       const mcpServers: McpServer[] = endpoint && mcpMode !== 'off' ? [siteMcpServer(endpoint, caps.mcpCapabilities, mcpMode)] : [];
       const session = { cwd: exec.workspace, mcpServers, ...(preset?.sessionMeta && { _meta: structuredClone(preset.sessionMeta) }) };
-      const workspace = realpathSync(exec.workspace);
       let modes: SessionModeState | null | undefined;
       const ref = input.nativeRef;
       if (ref !== undefined) {

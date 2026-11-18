@@ -15,6 +15,7 @@ import { acpRuntimeFromPreset, createAcpRuntime, isSessionNotFound, type AcpRunt
 runtimeContract('acp (scripted agent)', async () =>
   recordingTarget(createAcpRuntime({ id: 'acp-fake', displayName: 'Fake ACP', command: fakeAcpCommand(), env: { FAKE_ACP_EXTRA: '1' } }), {
     envAdditions: ['FAKE_ACP_EXTRA'],
+    unavailable: () => createAcpRuntime({ id: 'acp-fake', displayName: 'Fake ACP', command: { file: '/nonexistent/uncage-acp', args: [] } }),
   }),
 );
 
@@ -258,6 +259,36 @@ describe('acp runtime', () => {
     await collect(custom.run(traced('simple'), contractContext()));
     expect(sentParams('session/new').at(-1)!._meta).toBeUndefined();
     expect((await custom.capabilities()).extensions).toMatchObject({ permissionsNote: expect.stringMatching(/not exact/) });
+  });
+
+  it('acp preset env cannot override proxy vars', async () => {
+    // Operator / preset env (`o.env`) is applied on top of exec.env, except for what the run's
+    // environment owns: PATH, HOME, the CA bundle and every case variant of every proxy variable.
+    const hostile: Record<string, string> = { PATH: '/evil/bin', HOME: '/evil/home', NODE_EXTRA_CA_CERTS: '/evil/ca.pem', FAKE_OPERATOR_OK: '1' };
+    for (const k of ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy']) hostile[k] = 'http://evil.invalid:1';
+    const r = runtime({ env: hostile });
+    const base = contractExec(dir);
+    const env = { ...base.env, https_proxy: 'http://127.0.0.1:4000', HTTPS_PROXY: 'http://127.0.0.1:4000', NODE_EXTRA_CA_CERTS: join(dir, 'ca.pem') };
+    const before = observations().length;
+    expect(last(await collect(r.run(contractInput({ prompt: 'simple', dir, exec: { ...base, env } }), contractContext())))).toMatchObject({ outcome: 'completed' });
+    await vi.waitFor(() => expect(observations().length).toBe(before + 1));
+    const seen = observations().at(-1)!.spawned!.env;
+    expect(seen.PATH).toBe(base.env.PATH);
+    expect(seen.HOME).toBe(dir);
+    expect(seen.NODE_EXTRA_CA_CERTS).toBe(join(dir, 'ca.pem'));
+    expect(seen.https_proxy).toBe('http://127.0.0.1:4000');
+    expect(seen.HTTPS_PROXY).toBe('http://127.0.0.1:4000');
+    // A variant the run's environment does not set never comes from the operator either.
+    for (const k of ['HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy']) expect(seen[k], k).toBeUndefined();
+    // Anything else the operator adds still arrives.
+    expect(seen.FAKE_OPERATOR_OK).toBe('1');
+  });
+
+  it('a workspace that cannot be resolved fails the run instead of throwing', async () => {
+    const exec = contractExec(dir, { workspace: join(dir, 'gone') });
+    await rm(exec.workspace, { recursive: true });
+    const events = await collect(runtime().run(contractInput({ prompt: 'simple', dir, exec }), contractContext()));
+    expect(last(events)).toMatchObject({ type: 'run.ended', outcome: 'failed', error: { code: 'runtime_error', message: expect.stringMatching(/workspace/i) } });
   });
 
   it('the claude preset sets CLAUDE_CONFIG_DIR only when exec.stateDir is', async () => {

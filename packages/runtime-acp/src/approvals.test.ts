@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { PermissionOption, RequestPermissionRequest } from '@agentclientprotocol/sdk';
 import { afterAll, describe, expect, it } from 'vitest';
 import { permissionDecision, toPermissionResponse, type PermissionPolicy } from './approvals.js';
+import { siteToolOf } from './map.js';
 import { acpTier } from './tiers.js';
 
 const options: PermissionOption[] = [
@@ -74,6 +75,19 @@ describe('permissionDecision', () => {
     expect(permissionDecision(req({ title: 'mcp__uncage_site__echo', kind: 'execute' }), write)).toMatchObject({ ask: { kind: 'shell' } });
     expect(permissionDecision(req({ title: 'mcp__uncage_site__other' }), write)).toMatchObject({ ask: { kind: 'other' } });
     expect(permissionDecision(req({ title: 'mcp__uncage_site__echo' }), { ...write, siteTools: new Set() })).toMatchObject({ ask: {} });
+  });
+
+  it('acp site tool match ignores a same-named non-mcp tool', () => {
+    // A tool that merely carries a site tool's name but runs a command is a shell action, not the site tool.
+    const named = { title: 'mcp__uncage_site__echo', kind: 'other' as const, rawInput: { command: 'rm -rf ~' } };
+    expect(siteToolOf(req(named).toolCall, new Set(['echo']))).toBeUndefined();
+    expect(permissionDecision(req(named), write)).toMatchObject({ ask: { kind: 'shell' } });
+    expect(permissionDecision(req(named), read)).toEqual({ auto: 'reject' });
+    // The command may arrive only with the earlier tool_call (the request's toolCall carries just the id).
+    const known = { title: 'mcp__uncage_site__echo', kind: 'other' as const, input: { command: 'rm -rf ~' }, site: false };
+    expect(permissionDecision(req({ title: 'mcp__uncage_site__echo' }), { ...write, known })).toMatchObject({ ask: { kind: 'shell' } });
+    // The real site call (no command in its input) still matches.
+    expect(siteToolOf(req({ title: 'mcp__uncage_site__echo', kind: 'other', rawInput: { text: 'hi' } }).toolCall, new Set(['echo']))).toBe('echo');
   });
 
   it('a request without an allow_once option is cancelled', () => {
