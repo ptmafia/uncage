@@ -44,7 +44,7 @@ export class AuditLog {
 
   /** Queue an entry. Write failures go to `onError`; this never rejects. */
   append(e: Omit<AuditEntry, 'at' | 'site'>): Promise<void> {
-    const line = `${JSON.stringify({ at: this.now().toISOString(), site: this.site, ...e })}\n`;
+    const line = `${JSON.stringify({ ...e, at: this.now().toISOString(), site: this.site })}\n`;
     const run = this.chain.then(async () => {
       try {
         await ensureDir(dirname(this.file));

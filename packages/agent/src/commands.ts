@@ -37,7 +37,6 @@ type Args = {
 
 const isOp = (op: string): op is CommandOp => Object.hasOwn(CommandArgsSchemas, op);
 
-
 const errMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /**
@@ -45,6 +44,10 @@ const errMessage = (e: unknown): string => (e instanceof Error ? e.message : Str
  *
  * - A command id already seen only advances the cursor.
  * - Unknown ops are logged and skipped (I5); every other op is audited through `host.check`.
+ *   `cancelRun` is audited but never blocked (fail-safe); a denied `updateSettings` is answered
+ *   `commandResult { ok: false }` with the guard's error.
+ * - A `startRun` at or below the state's replay floor (commands redelivered after the agent lost its
+ *   state) never launches: it is audited as a deny and answered `ok: false` (`invalid_request`).
  * - Args that fail their schema answer `commandResult { ok: false, error: { code: 'invalid_request' } }`.
  * - Immediate reports are enqueued first, then the cursor is committed; side effects that must not
  *   repeat (launching a run) start only after the commit.
@@ -112,6 +115,16 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
 
     case 'startRun': {
       const a = parsed.data as Args['startRun'];
+      if (cmd.seq <= state.replayFloor) {
+        // Redelivered from a log this agent lost track of (state lost or hub log reset): the run may
+        // have run already. Refuse it; the hub fails the run if it is still queued.
+        logger.warn('stale startRun not executed after agent state loss', { seq: cmd.seq, runId: a.runId });
+        await host.refuse({ kind: 'command', op: cmd.op, sessionId: a.sessionId, runId: a.runId }, 'invalid_request', {
+          detail: { stale: true },
+        });
+        await answer(false, { code: 'invalid_request', message: 'stale startRun not executed after agent state loss' });
+        return commit();
+      }
       const ref = state.session(a.sessionId);
       const runtime = a.runtime ?? ref?.runtime;
       const d = await check(
@@ -147,9 +160,10 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
     }
 
     case 'cancelRun': {
+      // Audited, but never blocked: stopping work is the fail-safe direction.
       const a = parsed.data as Args['cancelRun'];
-      const d = await check({ runId: a.runId });
-      if (d.allow) host.cancelRun(a.runId);
+      await check({ runId: a.runId });
+      host.cancelRun(a.runId);
       return commit();
     }
 
@@ -174,6 +188,7 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
       const a = parsed.data as Args['updateSettings'];
       const d = await check({ sessionId: a.sessionId });
       if (d.allow) await state.setSession(a.sessionId, { settings: a.settings });
+      else await answer(false, deny(d));
       return commit();
     }
 

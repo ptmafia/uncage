@@ -26,12 +26,12 @@ function fakeRuntime(id: string, available = true): HostedRuntime & { inputs: Ho
   };
 }
 
-async function setup(o: { guard?: GrantGuard } = {}) {
+async function setup(o: { guard?: GrantGuard; fake?: HostedRuntime & { inputs: HostRunInput[] } } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'uncage-cmd-'));
   const state = await SiteState.open(join(dir, 'site'));
   const auditFile = join(dir, 'audit.jsonl');
   const audit = new AuditLog(auditFile, 'site1');
-  const fake = fakeRuntime('fake');
+  const fake = o.fake ?? fakeRuntime('fake');
   const registry = new RuntimeRegistry([
     { id: 'fake', load: async () => fake },
     { id: 'gone', load: async () => fakeRuntime('gone', false) },
@@ -187,5 +187,68 @@ describe('processCommand', () => {
       'command.toolResult',
       'command.revoke',
     ]);
+  });
+
+  it('cancelRun is never blocked by the guard: audited deny, the run is cancelled anyway', async () => {
+    const inputs: HostRunInput[] = [];
+    const blocking: HostedRuntime & { inputs: HostRunInput[] } = {
+      id: 'fake',
+      inputs,
+      probe: async () => ({ available: true }),
+      async *run(input, ctx) {
+        inputs.push(input);
+        await new Promise<void>((r) => ctx.signal.addEventListener('abort', () => r(), { once: true }));
+      },
+    };
+    const guard: GrantGuard = {
+      check: (_site, a) =>
+        a.kind === 'command' && a.op === 'cancelRun'
+          ? { allow: false, grantRef: 'g9', code: 'grant_denied', message: 'no' }
+          : { allow: true, grantRef: null },
+    };
+    const t = await setup({ guard, fake: blocking });
+    await t.run('startRun', startArgs);
+    await expect.poll(() => inputs.length).toBe(1);
+    await t.run('cancelRun', { runId: 'r1' });
+    await expect.poll(() => t.reports.map((r) => (r.kind === 'event' ? r.type : r.kind))).toEqual(['run.started', 'run.cancelled']);
+    expect((await t.auditEntries()).find((e) => e.action === 'command.cancelRun')).toMatchObject({ decision: 'deny', grantRef: 'g9' });
+  });
+
+  it('a denied updateSettings answers ok: false with the guard error', async () => {
+    const guard: GrantGuard = {
+      check: (_site, a) =>
+        a.kind === 'command' && a.op === 'updateSettings'
+          ? { allow: false, grantRef: null, code: 'grant_pending', message: 'waiting' }
+          : { allow: true, grantRef: null },
+    };
+    const t = await setup({ guard });
+    await t.run('createSession', { sessionId: 's1', runtime: 'fake' });
+    await t.run('updateSettings', { sessionId: 's1', settings: { model: 'x' } });
+    expect(t.results()).toMatchObject([
+      { commandId: 'c1', ok: true },
+      { commandId: 'c2', ok: false, error: { code: 'grant_pending', message: 'waiting' } },
+    ]);
+    expect(t.state.session('s1')).toEqual({ runtime: 'fake' });
+  });
+
+  it('a startRun at or below the replay floor is refused, audited and never launched', async () => {
+    const t = await setup();
+    await t.state.setReplayFloor(2);
+    await t.run('createSession', { sessionId: 's1', runtime: 'fake' });
+    await t.run('startRun', startArgs);
+    await t.run('startRun', { ...startArgs, runId: 'r2' });
+    await expect.poll(() => t.fake.inputs.map((i) => i.runId)).toEqual(['r2']);
+    expect(t.results()).toMatchObject([
+      { commandId: 'c1', ok: true },
+      { commandId: 'c2', ok: false, error: { code: 'invalid_request', message: 'stale startRun not executed after agent state loss' } },
+    ]);
+    expect(t.state.commandCursor).toBe(3);
+    const audit = await t.auditEntries();
+    expect(audit.find((e) => e.action === 'command.startRun' && e.runId === 'r1')).toMatchObject({
+      sessionId: 's1',
+      decision: 'deny',
+      grantRef: null,
+      detail: { code: 'invalid_request', stale: true },
+    });
   });
 });

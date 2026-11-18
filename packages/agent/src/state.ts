@@ -21,10 +21,12 @@ const fileSchema = z.object({
   recentCommandIds: z.array(z.string()),
   activeRuns: z.record(z.string(), z.string()),
   sessions: z.record(z.string(), sessionRef),
+  replayFloor: z.number().optional(),
 });
 
 type Snap = {
   cursor: number;
+  floor: number;
   recent: string[];
   recentSet: Set<string>;
   runs: Map<string, string>;
@@ -39,8 +41,10 @@ type Snap = {
  * the change is on disk and in memory; if the write fails the promise rejects and nothing changed.
  */
 export class SiteState {
-  private snap: Snap = { cursor: 0, recent: [], recentSet: new Set(), runs: new Map(), sessions: new Map() };
+  private snap: Snap = { cursor: 0, floor: 0, recent: [], recentSet: new Set(), runs: new Map(), sessions: new Map() };
   private chain: Promise<void> = Promise.resolve();
+  private pending: Array<{ mutate: (draft: Snap) => void; resolve: () => void; reject: (e: unknown) => void }> = [];
+  private empty = true;
 
   private constructor(private readonly file: string) {}
 
@@ -67,8 +71,10 @@ export class SiteState {
       await rename(file, `${file}.corrupt-${Date.now()}`);
       return s;
     }
+    s.empty = false;
     s.snap = {
       cursor: parsed.commandCursor,
+      floor: parsed.replayFloor ?? 0,
       recent: parsed.recentCommandIds,
       recentSet: new Set(parsed.recentCommandIds),
       runs: new Map(Object.entries(parsed.activeRuns)),
@@ -77,9 +83,29 @@ export class SiteState {
     return s;
   }
 
+  /** True when `open` found no state file (fresh, or lost) or a corrupt one: nothing was remembered. */
+  get startedEmpty(): boolean {
+    return this.empty;
+  }
+
   /** Highest command seq processed. */
   get commandCursor(): number {
     return this.snap.cursor;
+  }
+
+  /**
+   * Commands at or below this seq were redelivered after the agent lost track of the log (state lost,
+   * or the hub's log reset): a `startRun` among them is never launched. 0 = none.
+   */
+  get replayFloor(): number {
+    return this.snap.floor;
+  }
+
+  /** Set the replay floor (see `replayFloor`). */
+  setReplayFloor(seq: number): Promise<void> {
+    return this.write((d) => {
+      d.floor = seq;
+    });
   }
 
   /** Whether this command id was already processed (within the last 4096). */
@@ -136,30 +162,43 @@ export class SiteState {
   }
 
   /**
-   * Copy-on-write: mutate a copy, persist it, and only then make it current. On failure memory
-   * stays unchanged and the returned promise rejects. Writes are serialized, one in flight.
+   * Copy-on-write: mutate a copy, persist it (fsynced), and only then make it current. On failure
+   * memory stays unchanged and the returned promise rejects. Writes are serialized, one in flight;
+   * mutations queued while one is in flight are applied together in the next single write.
    */
   private write(mutate: (draft: Snap) => void): Promise<void> {
-    const run = this.chain.then(async () => {
-      const d: Snap = {
-        cursor: this.snap.cursor,
-        recent: [...this.snap.recent],
-        recentSet: new Set(this.snap.recentSet),
-        runs: new Map(this.snap.runs),
-        sessions: new Map(this.snap.sessions),
-      };
-      mutate(d);
-      const data = {
-        v: 1,
-        commandCursor: d.cursor,
-        recentCommandIds: d.recent,
-        activeRuns: Object.fromEntries(d.runs),
-        sessions: Object.fromEntries(d.sessions),
-      };
-      await writeFileAtomic(this.file, JSON.stringify(data));
-      this.snap = d;
+    return new Promise<void>((resolve, reject) => {
+      this.pending.push({ mutate, resolve, reject });
+      if (this.pending.length === 1) this.chain = this.chain.then(() => this.drain());
     });
-    this.chain = run.catch(() => {});
-    return run;
+  }
+
+  private async drain(): Promise<void> {
+    const batch = this.pending.splice(0);
+    const d: Snap = {
+      cursor: this.snap.cursor,
+      floor: this.snap.floor,
+      recent: [...this.snap.recent],
+      recentSet: new Set(this.snap.recentSet),
+      runs: new Map(this.snap.runs),
+      sessions: new Map(this.snap.sessions),
+    };
+    for (const p of batch) p.mutate(d);
+    const data = {
+      v: 1,
+      commandCursor: d.cursor,
+      recentCommandIds: d.recent,
+      activeRuns: Object.fromEntries(d.runs),
+      sessions: Object.fromEntries(d.sessions),
+      ...(d.floor > 0 && { replayFloor: d.floor }),
+    };
+    try {
+      await writeFileAtomic(this.file, JSON.stringify(data));
+    } catch (e) {
+      for (const p of batch) p.reject(e);
+      return;
+    }
+    this.snap = d;
+    for (const p of batch) p.resolve();
   }
 }

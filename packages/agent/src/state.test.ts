@@ -40,10 +40,24 @@ describe('SiteState', () => {
     expect((await readdir(dir)).filter((f) => f.startsWith('state.json.corrupt-')).length).toBeGreaterThan(0);
   });
 
+  it('startedEmpty and the replay floor survive a reopen', async () => {
+    const dir = await tmp();
+    const s = await SiteState.open(dir);
+    expect(s.startedEmpty).toBe(true);
+    expect(s.replayFloor).toBe(0);
+    await s.setReplayFloor(12);
+    const r = await SiteState.open(dir);
+    expect(r.startedEmpty).toBe(false);
+    expect(r.replayFloor).toBe(12);
+    await writeFile(join(dir, 'state.json'), '{nope');
+    expect((await SiteState.open(dir)).startedEmpty).toBe(true);
+  });
+
   it('recent command ids are capped at 4096', async () => {
     const dir = await tmp();
     const s = await SiteState.open(dir);
-    for (let i = 0; i < 4100; i++) await s.commit({ seq: i, id: `c${i}` });
+    // Queued together (applied in order, written in batches): 4100 fsynced writes one by one are slow.
+    await Promise.all(Array.from({ length: 4100 }, (_, i) => s.commit({ seq: i, id: `c${i}` })));
     expect(s.seen('c0')).toBe(false);
     expect(s.seen('c3')).toBe(false);
     expect(s.seen('c4')).toBe(true);
