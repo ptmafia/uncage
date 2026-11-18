@@ -414,3 +414,25 @@ describe('a manifest with a wildcard over a public suffix (review A4)', () => {
     expect((await a.grants.get(r.siteKey))?.manifest.version).toBe(1);
   });
 });
+
+describe('bearer requests (review A6/B9)', () => {
+  it('every request that carries the machine token refuses redirects', async () => {
+    const { h, a, r } = await connected(V1);
+    const sent: { path: string; redirect: RequestInit['redirect'] }[] = [];
+    const recording: typeof fetch = async (input, init) => {
+      const req = new Request(input, init);
+      if (req.headers.get('authorization') !== null) sent.push({ path: `${req.method} ${new URL(req.url).pathname}`, redirect: init?.redirect });
+      return h.fetch(input, init);
+    };
+    await h.reconfigure(V2);
+    const [site] = await loadSiteOptions(a.home, a.secrets);
+    await startLink({ ...h, fetch: recording } as PairingHub, a, { token: site!.token as ReturnType<typeof keychainToken> });
+    await expect.poll(async () => (await a.grants.getPending(r.siteKey))?.manifest.version, poll).toBe(2);
+    await expect.poll(() => sent.some((x) => x.path === 'POST /uncage/agent/grant'), poll).toBe(true);
+    await acceptSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, acceptHash: await manifestHash(V2), runtimes: TEST_RUNTIMES, sandbox: 'weak', fetch: recording });
+    await revokeSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, fetch: recording });
+    const paths = new Set(sent.map((x) => x.path));
+    for (const p of ['POST /uncage/agent/hello', 'GET /uncage/agent/manifest', 'POST /uncage/agent/grant', 'POST /uncage/agent/revoke']) expect([...paths]).toContain(p);
+    expect(sent.filter((x) => x.redirect !== 'error')).toEqual([]);
+  });
+});

@@ -66,6 +66,8 @@ export function httpTransport(opts: HttpTransportOptions): AgentTransport {
           ...(req.body !== undefined ? { 'content-type': 'application/json' } : {}),
         },
         ...(req.body !== undefined ? { body: JSON.stringify(req.body) } : {}),
+        // The machine token never follows a redirect (review A6/B9).
+        redirect: 'error',
         signal,
       });
       text = await res.text();

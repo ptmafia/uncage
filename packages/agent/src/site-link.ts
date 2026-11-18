@@ -490,10 +490,11 @@ export class SiteLink {
     const { logger } = this.o;
     const token = await resolveToken(this.o.site.token);
     const fetchFn = this.o.fetch ?? fetch;
+    // The machine token never follows a redirect (review A6/B9: `redirect: 'error'` on each call).
     const auth = { authorization: `Bearer ${token}` };
     let res: Response;
     try {
-      res = await fetchFn(`${this.o.site.hubUrl}/agent/manifest`, { headers: { ...auth, accept: 'application/json' }, signal: this.halt.signal });
+      res = await fetchFn(`${this.o.site.hubUrl}/agent/manifest`, { headers: { ...auth, accept: 'application/json' }, redirect: 'error', signal: this.halt.signal });
     } catch (e) {
       throw unavailable('Could not fetch the site manifest', e);
     }
@@ -539,6 +540,7 @@ export class SiteLink {
         method: 'POST',
         headers: { ...auth, 'content-type': 'application/json' },
         body: JSON.stringify(status),
+        redirect: 'error',
         signal: this.halt.signal,
       }).then(
         (r) => r.body?.cancel(),

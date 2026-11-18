@@ -139,6 +139,8 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
     return new Promise<Conn>((resolve, reject) => {
       const ws = new WebSocket(opts.url, {
         headers: { authorization: `Bearer ${token}` },
+        // The machine token never follows a redirect (the `ws` default, stated; review A6/B9).
+        followRedirects: false,
         handshakeTimeout: connectTimeoutMs,
       });
       let settled = false;
