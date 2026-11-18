@@ -47,6 +47,9 @@ export type AgentChannelOptions = {
   logger: HubLogger;
 };
 
+/** Most requests one channel may have in flight; a frame over the cap is answered 429 `rate_limited`. */
+export const MAX_CHANNEL_INFLIGHT = 16;
+
 type Body = Record<string, unknown>;
 type Reply = HubFrame | null;
 
@@ -180,22 +183,39 @@ export function createAgentChannel(opts: AgentChannelOptions): AgentChannel {
     closed,
     async receive(data) {
       if (ended || gone) return null;
+      if (inflight.size >= MAX_CHANNEL_INFLIGHT) {
+        let id: string | undefined;
+        try {
+          id = idOf(JSON.parse(data) as unknown);
+        } catch {
+          id = undefined;
+        }
+        return JSON.stringify(error(429, { code: 'rate_limited', message: `At most ${MAX_CHANNEL_INFLIGHT} requests in flight per channel` }, id));
+      }
+      // Tracked before handle() runs, so an end() that handle() triggers synchronously still waits for this reply.
+      let settle!: () => void;
+      const tracked = new Promise<void>((r) => (settle = r));
+      inflight.add(tracked);
       const at: { id?: string } = {};
-      const p = handle(data, at).catch((e: unknown): Reply => {
+      let reply: Reply;
+      try {
+        reply = await handle(data, at);
+      } catch (e) {
         const { id } = at;
-        if (e instanceof HubHttpError) return error(e.status, e.body, id);
-        logger.warn('uncage hub: agent frame failed', { machineId, error: String(e) });
-        return error(500, { code: 'internal', message: 'Internal error' }, id);
-      });
-      inflight.add(p);
-      void p.finally(() => inflight.delete(p));
-      const reply = await p;
+        if (e instanceof HubHttpError) reply = error(e.status, e.body, id);
+        else {
+          logger.warn('uncage hub: agent frame failed', { machineId, error: String(e) });
+          reply = error(500, { code: 'internal', message: 'Internal error' }, id);
+        }
+      } finally {
+        inflight.delete(tracked);
+        settle();
+      }
       return gone || reply === null ? null : JSON.stringify(reply);
     },
     close() {
       if (gone) return;
       gone = true;
-      for (const ac of pulls) ac.abort();
       end(AGENT_WS_CLOSE.normal, 'closed');
     },
   };

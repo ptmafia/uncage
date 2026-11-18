@@ -1,6 +1,6 @@
 import { AGENT_WS_CLOSE, PROTOCOL } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentChannel } from './agent-channel.js';
+import { MAX_CHANNEL_INFLIGHT, type AgentChannel } from './agent-channel.js';
 import { memoryBus, type Bus } from './bus/index.js';
 import { createHub, type Hub, type HubOptions } from './hub.js';
 import { pgliteHubStore } from './node/index.js';
@@ -240,5 +240,33 @@ describe('hub.agentChannel', () => {
     await hello(ch);
     const r = await send(ch, { v: V, t: 'reports', id: 'r1', from: 0, reports: Array.from({ length: 1001 }, (_, i) => ev(i + 1)) });
     expect(r).toMatchObject({ t: 'error', id: 'r1', status: 413 });
+  });
+
+  it('a 4401 close aborts a concurrent pending pull', async () => {
+    await hub.close();
+    hub = make({ longPollMs: 10_000, pollIntervalMs: 10_000 });
+    const ch = await open();
+    await hello(ch);
+    const started = Date.now();
+    const pull = send(ch, { v: V, t: 'pull', id: 'p1', after: 0 });
+    await new Promise((r) => setTimeout(r, 30));
+    await store.tx((t) => t.updateMachine('m1', { revokedAt: NOW.toISOString() }));
+    expect(await send(ch, { v: V, t: 'reports', id: 'r1', from: 0, reports: [ev(1)] })).toMatchObject({ status: 401 });
+    expect(await pull).toEqual({ v: [1, 0], t: 'commands', id: 'p1', commands: [] });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(await ch.closed).toMatchObject({ code: AGENT_WS_CLOSE.revoked });
+  });
+
+  it(`answers 429 rate_limited over ${MAX_CHANNEL_INFLIGHT} requests in flight`, async () => {
+    await hub.close();
+    hub = make({ longPollMs: 10_000, pollIntervalMs: 10_000 });
+    const ch = await open();
+    await hello(ch);
+    const pulls = Array.from({ length: MAX_CHANNEL_INFLIGHT }, (_, i) => send(ch, { v: V, t: 'pull', id: `p${i}`, after: 0 }));
+    const over = await send(ch, { v: V, t: 'pull', id: 'over', after: 0 });
+    expect(over).toMatchObject({ t: 'error', id: 'over', status: 429, error: { code: 'rate_limited' } });
+    expect(await closedWithin(ch)).toBe('open');
+    ch.close();
+    expect(await Promise.all(pulls)).toEqual(pulls.map(() => null));
   });
 });
