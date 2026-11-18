@@ -36,6 +36,14 @@ export { GrantStore, type Grant, type GrantInvalidReason, type PendingManifest }
 export { createGrantGuard, type GrantGuardOptions, type SiteGrantGuard } from './trust/guard.js';
 export { DEFAULT_PORT, effectiveAllow, hostAllowed, splitAuthority } from './trust/hosts.js';
 export { pathInWorkspace } from './trust/paths-check.js';
+export {
+  PROXY_MAX_HEADER_BYTES,
+  isBlockedAddress,
+  startEgressProxy,
+  type EgressDecision,
+  type EgressProxy,
+  type EgressProxyOptions,
+} from './proxy/proxy.js';
 export type { SandboxKind } from './trust/types.js';
 export {
   DEFAULT_HUB_PATH,
