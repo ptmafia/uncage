@@ -1,4 +1,3 @@
-import type { ChildProcess } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -13,7 +12,7 @@ import {
   type SiteMcpEndpoint,
   type SpawnSpec,
 } from '@uncage/protocol';
-import { killTree, materializeSkills, resolveCommand, spawnRun } from '@uncage/protocol/node';
+import { KILL_GRACE_MS, LINGER_KILL_MS, killTree, killTreeAfter, materializeSkills, resolveCommand, spawnRun, waitExit, withArgs } from '@uncage/protocol/node';
 import pkg from '../package.json' with { type: 'json' };
 import { CODEX_EFFORTS, codexCapabilities, DEFAULT_MODEL, toModelOptions } from './capabilities.js';
 import { JsonRpcError, JsonRpcPeer, METHOD_NOT_FOUND } from './jsonrpc.js';
@@ -45,6 +44,9 @@ import {
 } from './protocol.js';
 import { codexTier } from './tiers.js';
 
+/** The shared process-tree timings (`@uncage/protocol/node`). */
+export { KILL_GRACE_MS, LINGER_KILL_MS };
+
 export const CODEX_META: RuntimeMeta = {
   id: 'codex',
   displayName: 'Codex',
@@ -56,10 +58,6 @@ export const CODEX_META: RuntimeMeta = {
 
 /** The env var that carries the site MCP server's bearer token (named in the MCP config, never in argv). */
 export const SITE_TOKEN_ENV = 'UNCAGE_SITE_MCP_TOKEN';
-/** After an interrupt (abort), give Codex this long before its process tree is killed. */
-export const KILL_GRACE_MS = 3_000;
-/** After a terminal event, Codex should exit on stdin EOF; it is killed if it lingers this long. */
-export const LINGER_KILL_MS = 10_000;
 /** Default timeout of each JSON-RPC request to the app-server. */
 export const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -187,19 +185,20 @@ export function modelProbeEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform 
   return out;
 }
 
+/**
+ * How to start `codex app-server` from `exe`. On Windows a `.cmd` install runs through
+ * `cmd.exe /d /s /c "<line>"`: `app-server` goes inside that quoted line (`withArgs`).
+ */
+export function appServerSpec(exe: SpawnSpec): SpawnSpec {
+  return withArgs(exe, ['app-server']);
+}
+
 /** `codex` on PATH, startable without a shell; null when it is not found (or cannot be started safely). */
 async function findCodex(): Promise<SpawnSpec | null> {
   const r = await resolveCommand('codex').catch(() => null);
   return r && { file: r.file, args: r.args };
 }
 
-/** Kills `child`'s tree after `ms` unless it exits first (the timer never keeps the process alive). */
-function killAfter(child: ChildProcess, ms: number): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const timer = setTimeout(() => void killTree(child, KILL_GRACE_MS), ms);
-  timer.unref();
-  child.once('exit', () => clearTimeout(timer));
-}
 
 /** What a granted `item/permissions/requestApproval` answers: exactly what was requested. */
 function granted(p: PermissionsRequestApprovalParams['permissions']): GrantedPermissionProfile {
@@ -276,7 +275,14 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
       modelsStaleAt = Date.now() + MODELS_RETRY_MS;
       return;
     }
-    const child = spawnRun({ file: exe.file, args: [...exe.args, 'app-server'] }, { cwd: tmpdir(), env: modelProbeEnv(process.env), wrap: null });
+    let spec: SpawnSpec;
+    try {
+      spec = appServerSpec(exe);
+    } catch {
+      modelsStaleAt = Date.now() + MODELS_RETRY_MS;
+      return;
+    }
+    const child = spawnRun(spec, { cwd: tmpdir(), env: modelProbeEnv(process.env), wrap: null });
     const peer = new JsonRpcPeer(child, { requestTimeoutMs: MODELS_TIMEOUT_MS });
     try {
       await peer.request(CLIENT.initialize, { clientInfo, capabilities: null } satisfies InitializeParams);
@@ -337,7 +343,13 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
       ...(exec.stateDir !== null && { CODEX_HOME: exec.stateDir }),
       ...(mcp && { [SITE_TOKEN_ENV]: mcp.token }),
     };
-    const child = spawnRun({ file: exe.file, args: [...exe.args, 'app-server'] }, { cwd: exec.workspace, env, wrap: exec.wrap });
+    let spec: SpawnSpec;
+    try {
+      spec = appServerSpec(exe);
+    } catch (err) {
+      return yield runFailed('runtime_unavailable', `Codex could not be started: ${errMessage(err)}`);
+    }
+    const child = spawnRun(spec, { cwd: exec.workspace, env, wrap: exec.wrap });
     const peer = new JsonRpcPeer(child, { requestTimeoutMs });
     const queue = createQueue<Incoming>();
     /** Fires once the run is over (terminal event, abort or early stop): pending approvals answer `cancel`. */
@@ -360,7 +372,7 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
     const finish = (): void => {
       settle();
       peer.end();
-      killAfter(child, lingerKillMs);
+      killTreeAfter(child, lingerKillMs);
     };
     let stopped = false;
     /** On abort (or an early stop): interrupt the turn, close stdin, kill after `KILL_GRACE_MS`. */
@@ -372,7 +384,7 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
         peer.request(CLIENT.turnInterrupt, { threadId, turnId } satisfies TurnInterruptParams).catch(() => undefined);
       }
       peer.end();
-      killAfter(child, KILL_GRACE_MS);
+      killTreeAfter(child, KILL_GRACE_MS);
     };
     const onAbort = (): void => {
       stop();
@@ -407,6 +419,13 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
           const p = item.params as CommandExecutionRequestApprovalParams;
           const command = str(p.command);
           const host = p.networkApprovalContext?.host;
+          // `read` runs Codex read-only: a command escalation asks to run outside that sandbox
+          // (where it could write anything), so it is refused without asking. Network-only
+          // approvals are still asked, like Claude's web tools under `read`.
+          if (input.permission === 'read' && p.networkApprovalContext == null) {
+            item.respond(Promise.resolve({ decision: 'decline' }));
+            return [];
+          }
           const description = str(p.reason);
           const approvalId = str(p.approvalId);
           const title =
@@ -425,6 +444,7 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
               toolId: p.itemId,
               kind: host !== undefined ? 'network' : 'shell',
               title,
+              ...(host !== undefined && { host }),
               ...(command !== undefined && { command }),
               ...(description !== undefined && { description }),
               ...(Object.keys(extensions).length > 0 && { extensions }),
@@ -585,8 +605,12 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
       }
     } finally {
       ctx.signal.removeEventListener('abort', onAbort);
-      // Aborted, or the consumer stopped early: stop Codex.
-      if (!ended) stop();
+      // Aborted, or the consumer stopped early: stop Codex and wait for it to exit (killed after
+      // `KILL_GRACE_MS`), so the run ends only once its backend is gone.
+      if (!ended) {
+        stop();
+        await waitExit(child, KILL_GRACE_MS + 1000);
+      }
     }
   }
 

@@ -6,7 +6,7 @@ import { startSiteMcpServer } from '@uncage/agent';
 import type { RunInput, RuntimeEvent } from '@uncage/protocol';
 import { collect, contractContext, contractExec, contractInput, contractRecordFile, fakeCodexCommand, readObservations } from '@uncage/testkit';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { CODEX_META, createCodexRuntime, SITE_TOKEN_ENV } from './runtime.js';
+import { appServerSpec, CODEX_META, createCodexRuntime, SITE_TOKEN_ENV } from './runtime.js';
 
 let dir: string;
 beforeEach(async () => {
@@ -239,6 +239,39 @@ describe('codex runtime', () => {
     expect(writeEvents).toContainEqual(expect.objectContaining({ type: 'tool.completed' }));
   });
 
+  it('read declines command escalations without asking; network-only approvals are still asked', async () => {
+    const read = contractContext({ approve: 'allow' });
+    const events = await collect(runtime().run(traced('approval', { permission: 'read' }), read));
+    expect(read.approvals).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'tool.failed', declined: true }));
+    expect(events.some((e) => e.type === 'tool.completed')).toBe(false);
+    expect(lastEnded(events)).toMatchObject({ type: 'run.ended', outcome: 'completed' });
+
+    const net = contractContext({ approve: 'allow' });
+    const netEvents = await collect(runtime().run(traced('network', { permission: 'read' }), net));
+    expect(net.approvals).toEqual([expect.objectContaining({ kind: 'network', title: 'Network access to example.com', host: 'example.com', extensions: expect.objectContaining({ host: 'example.com' }) })]);
+    expect(netEvents).toContainEqual(expect.objectContaining({ type: 'tool.completed' }));
+  });
+
+  it('a Windows cmd.exe launch gets app-server (and probe arguments) inside its quoted command line', async () => {
+    const cmd = { file: 'C:\\Windows\\System32\\cmd.exe', args: ['/d', '/s', '/c', '""C:\\Program Files\\codex\\codex.cmd""'] };
+    expect(appServerSpec(cmd)).toEqual({ file: cmd.file, args: ['/d', '/s', '/c', '""C:\\Program Files\\codex\\codex.cmd" "app-server""'] });
+    expect(appServerSpec({ file: '/usr/bin/codex', args: [] })).toEqual({ file: '/usr/bin/codex', args: ['app-server'] });
+    const calls: string[][] = [];
+    const probe = await createCodexRuntime({
+      executable: cmd,
+      execFile: async (file, args) => {
+        calls.push([file, ...args]);
+        return { stdout: args.at(-1)!.includes('--version') ? 'codex-cli 0.170.0' : 'Logged in' };
+      },
+    }).probe();
+    expect(probe).toMatchObject({ available: true, version: '0.170.0', login: 'ok' });
+    expect(calls).toEqual([
+      [cmd.file, '/d', '/s', '/c', '""C:\\Program Files\\codex\\codex.cmd" "--version""'],
+      [cmd.file, '/d', '/s', '/c', '""C:\\Program Files\\codex\\codex.cmd" "login" "status""'],
+    ]);
+  });
+
   it('abort sends turn/interrupt and closes stdin', async () => {
     const ac = new AbortController();
     const events: RuntimeEvent[] = [];
@@ -301,6 +334,9 @@ describe('codex runtime', () => {
       efforts: ['low', 'medium', 'high'],
       enforcement: { shellNone: false, innerSandbox: 'standalone-only', settingsInjectionSafe: false, proxyEnv: true },
       unsupported: {},
+      // A shared CODEX_HOME brings the user's MCP servers and exec-policy rules: no tier is exact.
+      permissions: { read: { exact: false }, write: { exact: false }, grant: { exact: false } },
+      extensions: { permissionsNote: expect.stringMatching(/not exact: with a shared CODEX_HOME/) },
     });
     const missing = await createCodexRuntime({ executable: { file: join(dir, 'no-codex'), args: [] } }).capabilities();
     expect(missing.models).toEqual([{ id: 'default', label: 'Default' }]);

@@ -1,6 +1,7 @@
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { RuntimeProbe, SpawnSpec } from '@uncage/protocol';
+import { isCmdLine, withArgs } from '@uncage/protocol/node';
 
 /** Runs a command without a shell; rejects on a non-zero exit (the error carries `stdout` / `stderr`). */
 export type ExecFile = (cmd: string, args: string[]) => Promise<{ stdout: string; stderr?: string }>;
@@ -8,7 +9,9 @@ export type ExecFile = (cmd: string, args: string[]) => Promise<{ stdout: string
 export const INSTALL_HINT = 'npm i -g @openai/codex && codex login';
 export const LOGIN_HINT = 'Run `codex login` (or set CODEX_API_KEY)';
 
-const defaultExecFile: ExecFile = (cmd, args) => promisify(nodeExecFile)(cmd, args, { timeout: 10_000, windowsHide: true });
+const defaultExecFile: ExecFile = (cmd, args) =>
+  // A Windows cmd.exe command line (a `.cmd` install) is already quoted: pass it verbatim.
+  promisify(nodeExecFile)(cmd, args, { timeout: 10_000, windowsHide: true, windowsVerbatimArguments: isCmdLine(cmd, args) });
 
 /** Not found: `ENOENT` everywhere; on Windows also `EINVAL` (a `.cmd` started without a shell). */
 export function isNotFound(err: unknown, platform: NodeJS.Platform = process.platform): boolean {
@@ -29,7 +32,11 @@ export function parseLoginStatus(output: string, exitedOk: boolean): RuntimeProb
 export async function probeCodex(exe: SpawnSpec | null, execFile: ExecFile = defaultExecFile): Promise<RuntimeProbe> {
   const notFound: RuntimeProbe = { available: false, login: 'unknown', reason: 'Codex was not found', hint: INSTALL_HINT };
   if (exe === null) return notFound;
-  const run = (args: string[]) => execFile(exe.file, [...exe.args, ...args]);
+  const run = (args: string[]) => {
+    // On Windows a `.cmd` install runs through cmd.exe: the arguments go inside its command line.
+    const cmd = withArgs(exe, args);
+    return execFile(cmd.file, cmd.args);
+  };
   let version: string | undefined;
   try {
     version = /\d+\.\d+\.\d+\S*/.exec((await run(['--version'])).stdout)?.[0];
