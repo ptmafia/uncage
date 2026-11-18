@@ -151,4 +151,45 @@ describe('toNodeHandler', () => {
     expect(res.statusCode).toBe(500);
     expect(JSON.parse(await readAll(res))).toEqual({ code: 'internal', message: 'Internal error' });
   });
+
+  it('rebuilds a body a JSON body-parser middleware already consumed', async () => {
+    let seen: { body: string; length: string | null } | undefined;
+    const handler = toNodeHandler({
+      handle: async (req) => {
+        seen = { body: await req.text(), length: req.headers.get('content-length') };
+        return new Response('ok');
+      },
+      basePath: '/uncage',
+    });
+    // A minimal express.json(): reads the whole body, sets req.body, then calls the next handler.
+    server = createServer((req, res) => {
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', (c: string) => (raw += c));
+      req.on('end', () => {
+        (req as IncomingMessage & { body?: unknown }).body = JSON.parse(raw) as unknown;
+        handler(req, res);
+      });
+    });
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const res = await get(`${url}/uncage/x`, { method: 'POST', body: '{ "a" : 1 }', headers: { 'content-type': 'application/json' } });
+    expect(res.statusCode).toBe(200);
+    await readAll(res);
+    expect(seen).toEqual({ body: '{"a":1}', length: null });
+  });
+
+  it('logs an unexpected throw', async () => {
+    const warned: unknown[] = [];
+    const handler = toNodeHandler(
+      { handle: async () => { throw new Error('boom'); }, basePath: '/uncage' },
+      { logger: { warn: (msg, data) => void warned.push([msg, data]) } },
+    );
+    server = createServer((req, res) => handler(req, res));
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    const res = await get(`http://127.0.0.1:${(server.address() as AddressInfo).port}/uncage/x`);
+    expect(res.statusCode).toBe(500);
+    await readAll(res);
+    expect(warned).toEqual([['uncage hub: node request failed', expect.objectContaining({ error: 'Error: boom' })]]);
+  });
 });

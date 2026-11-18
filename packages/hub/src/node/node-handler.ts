@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import type { Hub } from '../hub.js';
+import { silentLogger, type HubLogger } from '../logger.js';
 import { nodeRequestHeaders, nodeRequestUrl } from './ws.js';
 
 /** A Node (`node:http`, Express, Connect) request handler. */
@@ -88,14 +89,34 @@ function lazyBody(req: IncomingMessage): ReadableStream<Uint8Array> {
 }
 
 /**
+ * The body a body-parser middleware (e.g. `express.json()`) already read into `req.body`, re-serialized:
+ * a Buffer, typed array or string as-is, anything else as JSON. Undefined when the stream is unread.
+ */
+function preParsedBody(req: IncomingMessage): string | Uint8Array<ArrayBuffer> | undefined {
+  const parsed = (req as IncomingMessage & { body?: unknown }).body;
+  if (parsed === undefined || !req.readableEnded) return undefined;
+  if (typeof parsed === 'string') return parsed;
+  if (parsed instanceof Uint8Array) return new Uint8Array(parsed);
+  return JSON.stringify(parsed);
+}
+
+export type NodeHandlerOptions = {
+  /** Receives unexpected failures (answered 500, or the response is destroyed). Default: silent. */
+  logger?: HubLogger;
+};
+
+/**
  * Adapts the hub's Fetch handler to Node: builds a `Request` (streamed body; its `signal` aborts when
  * the client disconnects) and streams the `Response` back chunk by chunk, so SSE flushes per event.
- * A non-hub path goes to `next()` when given (Express/Connect middleware), else answers 404; its
- * request body is left unread for the next handler.
+ * A path outside `basePath` goes to `next()` when given (Express/Connect middleware), else answers
+ * 404; its request body is left unread for the next handler. Paths under `basePath` are always the
+ * hub's (an unknown one answers the hub's 404). Mount it before body parsers: a body a parser already
+ * consumed is rebuilt from `req.body` as a fallback (parsed JSON is re-serialized).
  */
-export function toNodeHandler(hub: Pick<Hub, 'handle' | 'basePath'>): NodeHandler {
+export function toNodeHandler(hub: Pick<Hub, 'handle' | 'basePath'>, opts: NodeHandlerOptions = {}): NodeHandler {
+  const logger = opts.logger ?? silentLogger;
   return (req, res, next) => {
-    void handle(hub, req, res, next);
+    void handle(hub, req, res, logger, next);
   };
 }
 
@@ -108,6 +129,7 @@ async function handle(
   hub: Pick<Hub, 'handle' | 'basePath'>,
   req: IncomingMessage,
   res: ServerResponse,
+  logger: HubLogger,
   next?: () => void,
 ) {
   // Express strips a mount prefix from req.url; the hub routes on the full path.
@@ -130,8 +152,16 @@ async function handle(
     const method = req.method ?? 'GET';
     const init: RequestInit & { duplex?: 'half' } = { method, headers: nodeRequestHeaders(req), signal: ac.signal };
     if (method !== 'GET' && method !== 'HEAD') {
-      init.body = lazyBody(req);
-      init.duplex = 'half';
+      const parsed = preParsedBody(req);
+      if (parsed !== undefined) {
+        init.body = parsed;
+        // The original framing no longer describes the rebuilt body.
+        (init.headers as Headers).delete('content-length');
+        (init.headers as Headers).delete('transfer-encoding');
+      } else {
+        init.body = lazyBody(req);
+        init.duplex = 'half';
+      }
     }
     const response = await hub.handle(new Request(nodeRequestUrl(req, url), init));
     if (response === null) {
@@ -139,7 +169,8 @@ async function handle(
       return;
     }
     await writeResponse(res, response);
-  } catch {
+  } catch (e) {
+    logger.warn('uncage hub: node request failed', { method: req.method, url, error: String(e) });
     if (!res.headersSent) json(res, 500, { code: 'internal', message: 'Internal error' });
     else res.destroy();
   }
