@@ -327,6 +327,28 @@ export type RuntimeInfo = {
   capabilities?: RuntimeCapabilities;
 };
 
+/** A runtime as a machine reports it. Parsed tolerant (I5): a field this side cannot read is dropped, the entry kept. */
+export type RuntimeView = RuntimeInfo;
+const opt = <T extends z.ZodType>(t: T) => t.optional().catch(undefined);
+export const RuntimeViewSchema = z.looseObject({
+  id: z.string(),
+  displayName: opt(z.string()),
+  available: z.boolean(),
+  version: opt(z.string()),
+  login: opt(z.string()),
+  reason: opt(z.string()),
+  hint: opt(z.string()),
+  isolation: opt(z.string()),
+  outerSandbox: opt(z.string()),
+  innerSandbox: opt(z.boolean()),
+  capabilities: opt(z.looseObject({})),
+});
+
+/** True when the OS sandbox is `weak` or `none`: the UI says "Weaker isolation on this computer". */
+export function weakerIsolation(r: RuntimeView): boolean {
+  return r.outerSandbox === 'weak' || r.outerSandbox === 'none';
+}
+
 /**
  * Claude Code runs `` !`cmd` `` and ```` ```! ```` blocks in skill bodies as shell, before the model
  * sees them and without asking. Site skills are data, never code: escape the `!` of every inline

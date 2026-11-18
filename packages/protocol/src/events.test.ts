@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { parseEvent, EVENT_TYPES, EVENT_TYPE_PATTERN, EventPayloadSchemas, HUB_ONLY_EVENT_TYPES } from './events.js';
 import { CommandArgsSchemas } from './commands.js';
+import { SpilledFieldsSchema } from './files.js';
 
 describe('parseEvent', () => {
   it('keeps unknown types with their payload', () => {
@@ -72,5 +73,24 @@ describe('1.0 final-review additions', () => {
     };
     for (const t of EVENT_TYPES) walk(EventPayloadSchemas[t], t);
     expect(closed).toEqual([]);
+  });
+});
+
+describe('phase 5 additions', () => {
+  const env = { seq: 1, sessionId: 's', v: [1, 3], at: '2026-11-19T00:00:00Z' };
+  it('run.queued without attachments still parses (older hub)', () => {
+    const e = { ...env, type: 'run.queued', payload: { run: { id: 'r', state: 'queued' }, prompt: 'p', permission: 'ask' } };
+    expect(parseEvent(e).kind).toBe('known');
+  });
+  it('run.queued keeps attachments and drops unreadable ones', () => {
+    const att = { fileId: 'f', name: 'n', mediaType: 'x/y', bytes: 1, sha256: 'a' };
+    const e = { ...env, type: 'run.queued', payload: { run: { id: 'r', state: 'queued' }, prompt: 'p', permission: 'ask', attachments: [att] } };
+    expect(parseEvent(e)).toMatchObject({ kind: 'known', value: { payload: { attachments: [att] } } });
+    expect(parseEvent({ ...e, payload: { ...e.payload, attachments: 7 } }).kind).toBe('known');
+  });
+  it('payload with spilled refs parses', () => {
+    const e = { ...env, type: 'tool.completed', payload: { toolId: 't', output: 'prev', spilled: [{ field: 'output', file: { fileId: 'f', name: 'n', mediaType: 'text/plain', bytes: 9 } }] } };
+    expect(parseEvent(e)).toMatchObject({ kind: 'known', value: { payload: { spilled: [{ field: 'output' }] } } });
+    expect(SpilledFieldsSchema.parse('junk')).toBeUndefined();
   });
 });

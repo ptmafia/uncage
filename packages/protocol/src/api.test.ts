@@ -15,6 +15,8 @@ import {
   SessionsListResponseSchema,
   StartRunRequestSchema,
   StartRunResponseSchema,
+  UpdateSettingsRequestSchema,
+  UpdateSettingsResponseSchema,
 } from './api.js';
 
 const AT = '2026-11-16T00:00:00.000Z';
@@ -99,5 +101,29 @@ describe('report limits', () => {
     const { MAX_REPORTS, MAX_REPORTS_BODY_BYTES } = await import('./api.js');
     expect(MAX_REPORTS).toBe(1000);
     expect(MAX_REPORTS_BODY_BYTES).toBe(4 * 1024 * 1024);
+  });
+});
+
+describe('phase 5 additions', () => {
+  const base = { prompt: 'hi', idempotencyKey: 'k' };
+  it('StartRunRequest accepts up to 20 attachment ids and rejects 21', () => {
+    const ids = (n: number) => Array.from({ length: n }, (_, i) => `f${i}`);
+    expect(StartRunRequestSchema.safeParse({ ...base, attachments: ids(20) }).success).toBe(true);
+    expect(StartRunRequestSchema.safeParse({ ...base, attachments: ids(21) }).success).toBe(false);
+    expect(StartRunRequestSchema.safeParse(base).success).toBe(true);
+  });
+  it('MachineView keeps a machine whose runtimes entry is malformed (runtimes dropped, machine kept)', () => {
+    const m = { id: 'm', name: 'n', os: 'darwin', lastSeenAt: AT, online: true };
+    const bad = MachinesListResponseSchema.parse({ machines: [{ ...m, runtimes: [{ nope: 1 }] }] });
+    expect(bad.machines[0]).toMatchObject({ id: 'm' });
+    expect(bad.machines[0]!.runtimes).toBeUndefined();
+    const ok = MachinesListResponseSchema.parse({
+      machines: [{ ...m, runtimesReportedAt: AT, runtimes: [{ id: 'claude', available: true, outerSandbox: 'future', login: 'ok' }] }],
+    });
+    expect(ok.machines[0]!.runtimes?.[0]).toMatchObject({ id: 'claude', available: true, outerSandbox: 'future' });
+  });
+  it('UpdateSettingsRequest accepts null to clear model', () => {
+    expect(UpdateSettingsRequestSchema.safeParse({ settings: { model: null, effort: 'high', other: 1 } }).success).toBe(true);
+    expect(UpdateSettingsResponseSchema.safeParse({ session }).success).toBe(true);
   });
 });

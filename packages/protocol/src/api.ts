@@ -8,6 +8,8 @@ import type { Command } from './commands.js';
 import type { HubEvent } from './events.js';
 import { HubEventSchema } from './events.js';
 import { RUN_PERMISSIONS, type RunPermission } from './permission.js';
+import { RuntimeViewSchema, type RuntimeView } from './runtime.js';
+import { MAX_RUN_ATTACHMENTS } from './files.js';
 import { GrantStatusSchema, type GrantStatus } from './pairing.js';
 import { ProtocolRangeSchema, VersionSchema, type ProtocolRange, type ProtocolVersion } from './version.js';
 
@@ -169,6 +171,9 @@ export const MachineViewSchema = z.looseObject({
   // never a failed list.
   connectedVia: z.string().nullable().optional(),
   grant: GrantStatusSchema.optional().catch(undefined),
+  /** What the agent reported at hello (phase 5); a list that cannot be read is dropped, the machine kept. */
+  runtimes: z.array(RuntimeViewSchema).optional().catch(undefined),
+  runtimesReportedAt: z.string().optional().catch(undefined),
 });
 export type MachineView = {
   id: string;
@@ -181,6 +186,8 @@ export type MachineView = {
   /** `loopback` or `ticket`; a newer hub may send another value. */
   connectedVia?: 'loopback' | 'ticket' | (string & {}) | null;
   grant?: GrantStatus;
+  runtimes?: RuntimeView[];
+  runtimesReportedAt?: string;
 };
 
 /** `GET /api/machines` 200 body: the user's machines that are not revoked. */
@@ -209,8 +216,21 @@ export const StartRunRequestSchema = z.looseObject({
   prompt: z.string().min(1),
   permission: z.enum(RUN_PERMISSIONS).optional(),
   idempotencyKey: z.string().min(1).max(128),
+  /** Ids of files uploaded to this session (`POST /api/sessions/:id/files`). */
+  attachments: z.array(z.string().min(1)).max(MAX_RUN_ATTACHMENTS).optional(),
 });
-export type StartRunRequest = { prompt: string; permission?: RunPermission; idempotencyKey: string };
+export type StartRunRequest = { prompt: string; permission?: RunPermission; idempotencyKey: string; attachments?: string[] };
+/** `PATCH /api/sessions/:id/settings` body; `null` clears a setting. */
+export const UpdateSettingsRequestSchema = z.looseObject({
+  settings: z.looseObject({
+    model: z.string().nullable().optional(),
+    effort: z.string().nullable().optional(),
+  }),
+});
+export type UpdateSettingsRequest = { settings: { model?: string | null; effort?: string | null } & Record<string, unknown> };
+export const UpdateSettingsResponseSchema = z.looseObject({ session: SessionViewSchema });
+export type UpdateSettingsResponse = { session: SessionView };
+
 /** `POST /api/sessions/:id/runs` 202 body. */
 export const StartRunResponseSchema = z.looseObject({ run: RunViewSchema });
 export type StartRunResponse = { run: RunView };

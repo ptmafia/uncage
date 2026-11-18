@@ -28,8 +28,23 @@ export const PairInfoResponseSchema = z.looseObject({
   origin: z.string(),
   manifest: CapabilityManifestSchema,
   manifestHash: z.string(),
+  /** The signed-in user the pairing would attach the computer to (phase 5); absent from an older hub. */
+  account: z.looseObject({ id: z.string(), label: z.string().optional().catch(undefined) }).optional().catch(undefined),
 });
-export type PairInfoResponse = { origin: string; manifest: CapabilityManifest; manifestHash: string };
+export type PairInfoResponse = {
+  origin: string;
+  manifest: CapabilityManifest;
+  manifestHash: string;
+  account?: { id: string; label?: string };
+};
+
+/** `GET /api/site` 200 body: the site's origin and manifest outside pairing (the composer caps tiers by `maxPermission`). */
+export const SiteInfoResponseSchema = z.looseObject({
+  origin: z.string(),
+  manifest: CapabilityManifestSchema,
+  manifestHash: z.string(),
+});
+export type SiteInfoResponse = { origin: string; manifest: CapabilityManifest; manifestHash: string };
 
 export const PairApproveRequestSchema = z.looseObject({ challenge: z.string(), callback: z.string(), state: z.string() });
 export type PairApproveRequest = { challenge: string; callback: string; state: string };

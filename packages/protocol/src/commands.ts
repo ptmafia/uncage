@@ -2,6 +2,9 @@ import { z } from 'zod';
 import { RUN_PERMISSIONS } from './api.js';
 import { ErrorBodySchema, ToolDescriptorSchema } from './errors.js';
 import { SkillSpecSchema } from './runtime.js';
+import { AttachmentRefSchema } from './files.js';
+import { MAX_RUN_ATTACHMENTS } from './files.js';
+import { IdSchema } from './ids.js';
 
 export type CommandOp =
   | 'createSession'
@@ -19,12 +22,7 @@ export type CommandOp =
  */
 export type Command = { seq: number; id: string; op: string; args: unknown; at: string; stale?: boolean };
 
-/**
- * An id the hub hands the agent (session, run, approval, tool call): letters, digits, `_` and `-`,
- * 1–128 characters. The agent may use ids in names and paths, so nothing else is accepted.
- */
-export const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
-export const IdSchema = z.string().regex(ID_PATTERN);
+export { ID_PATTERN, IdSchema } from './ids.js';
 
 export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
   createSession: z.looseObject({ sessionId: IdSchema, runtime: z.string(), title: z.string().optional() }),
@@ -39,6 +37,8 @@ export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
     settings: z.record(z.string(), z.unknown()).optional(),
     /** The site's skills for this run. */
     skills: z.array(SkillSpecSchema).max(64).default([]),
+    /** Files attached to this run (phase 5); absent from an older hub. One that cannot be read is dropped (I5). */
+    attachments: z.array(AttachmentRefSchema).max(MAX_RUN_ATTACHMENTS).optional().catch(undefined),
   }),
   cancelRun: z.looseObject({ runId: IdSchema }),
   decide: z.looseObject({ approvalId: IdSchema, decision: z.enum(['allow', 'deny']) }),

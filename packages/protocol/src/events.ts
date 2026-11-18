@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ErrorBodySchema } from './errors.js';
+import { AttachmentRefSchema } from './files.js';
 import type { Decoded } from './frame.js';
 import { VersionSchema, type ProtocolVersion } from './version.js';
 
@@ -78,6 +79,7 @@ export const EventPayloadSchemas: Record<EventType, z.ZodType> = {
     run: z.looseObject({ id: z.string(), state: z.string() }),
     prompt: z.string(),
     permission: z.string(),
+    attachments: z.array(AttachmentRefSchema).optional().catch(undefined),
   }),
   'run.started': z.looseObject({ run: RunRef }),
   'run.completed': z.looseObject({ runId: z.string(), durationMs: z.number() }),

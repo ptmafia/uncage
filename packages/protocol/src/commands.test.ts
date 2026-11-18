@@ -81,3 +81,13 @@ describe('CommandArgsSchemas.grantUpdate and revoke', () => {
     expect(CommandArgsSchemas.revoke!.safeParse({ reason: 1 }).success).toBe(false);
   });
 });
+
+describe('startRun attachments', () => {
+  const att = { fileId: 'f', name: 'n', mediaType: 'x/y', bytes: 1, sha256: 'a' };
+  const parse = (v: unknown) => CommandArgsSchemas.startRun.parse(v) as { attachments?: unknown };
+  it('keeps attachments, accepts their absence, drops unreadable ones', () => {
+    expect(parse({ ...startRun, attachments: [att] }).attachments).toEqual([att]);
+    expect(parse(startRun).attachments).toBeUndefined();
+    expect(parse({ ...startRun, attachments: 'x' }).attachments).toBeUndefined();
+  });
+});

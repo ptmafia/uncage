@@ -10,6 +10,7 @@ import {
   RuntimeCapabilitiesSchema,
   RuntimeEventSchema,
   skillsPreamble,
+  weakerIsolation,
   type RuntimeCapabilities,
   type RuntimeEvent,
 } from './index.js';
@@ -144,4 +145,16 @@ describe('package entries', () => {
     // The check itself sees Node imports: the /node entry is not Web-standard.
     expect((await checkWebEntry(fileURLToPath(new URL('./node/index.ts', import.meta.url)))).length).toBeGreaterThan(0);
   }, 30_000);
+});
+
+describe('weakerIsolation', () => {
+  it.each([
+    ['seatbelt', false],
+    ['bwrap', false],
+    ['weak', true],
+    ['none', true],
+    [undefined, false],
+  ] as const)('%s -> %s', (outerSandbox, want) => {
+    expect(weakerIsolation({ id: 'c', available: true, outerSandbox })).toBe(want);
+  });
 });

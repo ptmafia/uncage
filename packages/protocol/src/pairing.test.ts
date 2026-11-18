@@ -4,6 +4,8 @@ import {
   GrantStatusSchema,
   PAIR_CODE_TTL_MS,
   PairExchangeResponseSchema,
+  PairInfoResponseSchema,
+  SiteInfoResponseSchema,
   SiteDiscoverySchema,
   TICKET_TTL_MS,
   TICKET_WARNING,
@@ -60,5 +62,17 @@ describe('pairing wire types', () => {
     expect(GrantStatusSchema.parse({ state: 'revoked', version: null, hash: null }).state).toBe('unknown');
     expect(GrantStatusSchema.parse({ state: 'pending', version: 1, hash: 'h' }).state).toBe('pending');
     expect(GrantStatusSchema.safeParse({ version: null, hash: null }).success).toBe(false);
+  });
+});
+
+describe('phase 5 additions', () => {
+  const info = { origin: 'https://x', manifest: DEFAULT_MANIFEST, manifestHash: 'h' };
+  it('PairInfoResponse without account parses', () => {
+    expect(PairInfoResponseSchema.safeParse(info).success).toBe(true);
+    expect(PairInfoResponseSchema.parse({ ...info, account: { id: 'u', label: 'Ann' } }).account).toEqual({ id: 'u', label: 'Ann' });
+    expect(PairInfoResponseSchema.parse({ ...info, account: 5 }).account).toBeUndefined();
+  });
+  it('SiteInfoResponse parses', () => {
+    expect(SiteInfoResponseSchema.safeParse(info).success).toBe(true);
   });
 });
