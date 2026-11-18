@@ -204,6 +204,15 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     expect(await readFile(join(paths().ws, 'written.txt'), 'utf8')).toBe('planted by the probe');
   });
 
+  it('git runs inside the sandbox (ledger F6)', async (ctx) => {
+    runnable(ctx);
+    // macOS: /usr/bin/git is a Command Line Tools shim that execs into /Library/Developer/CommandLineTools (or Xcode).
+    const git = process.platform === 'darwin' ? '/usr/bin/git' : await findCommand('git');
+    if (git === null) return ctx.skip('not run: git is not installed');
+    const { out } = await attack<{ status: number; stdout: string; stderr: string }>('exec', { file: git, args: ['--version'] });
+    expect(out, JSON.stringify(out)).toMatchObject({ status: 0, stdout: expect.stringMatching(/^git version /) });
+  });
+
   it("cannot read another site's workspace", async (ctx) => {
     confinedOnly(ctx);
     const f = paths();
