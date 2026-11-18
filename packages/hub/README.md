@@ -52,8 +52,8 @@ flushes per event) and aborts the request's signal when the client disconnects. 
 path under `basePath` is the hub's, and one it does not know gets the hub's 404. It routes on
 `req.originalUrl` when present, so a mount prefix is not a problem. Mount it before body parsers: the
 hub reads the raw body itself. If a parser (e.g. `express.json()`) already consumed it, the body is
-rebuilt from `req.body` as a fallback (parsed JSON is re-serialized). `opts.logger` receives
-unexpected failures (answered 500).
+rebuilt from `req.body` as a fallback (parsed JSON is re-serialized). `opts.logger` (default: the
+hub's `logger`) receives unexpected failures (answered 500).
 
 `attachWebSocket(hub, server, opts?)` is async (it loads `ws` lazily and throws a clear error if it
 is missing) and resolves to `detach()`, which stops accepting upgrades, closes its sockets with 1001
@@ -62,8 +62,13 @@ and waits (up to 2 s) for their channels to end. It upgrades `<basePath>/agent/w
 401), pings every 30 s (`heartbeatMs`) and drops a socket that misses two pongs. An upgrade on another
 path is left to the server's other `upgrade` listeners; when there is none it is answered 404.
 Frames are limited to `MAX_AGENT_FRAME_BYTES`; one channel serves at most 16 requests in flight (a
-frame over that is answered 429 `rate_limited`). `opts.logger` receives unexpected upgrade failures.
-HTTP agents keep working without it.
+frame over that is answered 429 `rate_limited`). `opts.logger` (default: the hub's `logger`) receives
+unexpected upgrade failures. HTTP agents keep working without it.
+
+Both adapters build the request URL from the Node socket: the scheme is `https` only when the socket
+itself is TLS, so behind a TLS-terminating proxy it reads `http`. The hub does not depend on it
+(browser origins are checked against `publicUrl`); whether to trust `x-forwarded-proto` is the
+site's decision.
 
 `hub.close()` waits (up to 5 s in all) for agent operations already in flight (a reports ingest, a
 hello) and then for the site tool calls they started; a hello or reports arriving after that is

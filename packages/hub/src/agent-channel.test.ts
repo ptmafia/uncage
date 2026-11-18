@@ -202,7 +202,7 @@ describe('hub.agentChannel', () => {
     const ch = await open();
     await hello(ch);
     const order: string[] = [];
-    const pull = send(ch, { v: V, t: 'pull', id: 'p1', after: 0 }).then((r) => (order.push('reply'), r));
+    const pull = ch.receive(JSON.stringify({ v: V, t: 'pull', id: 'p1', after: 0 })).then((r) => (order.push('reply'), r && (JSON.parse(r) as unknown)));
     void ch.closed.then(() => order.push('closed'));
     const started = Date.now();
     await hub.close();
@@ -269,6 +269,54 @@ describe('hub.agentChannel', () => {
     expect(await pull).toEqual({ v: [1, 0], t: 'commands', id: 'p1', commands: [] });
     expect(Date.now() - started).toBeLessThan(1000);
     expect(await ch.closed).toMatchObject({ code: AGENT_WS_CLOSE.revoked });
+  });
+
+  it('frames during a pending close get no reply', async () => {
+    const ch = await open();
+    await hello(ch);
+    await store.tx((t) => t.updateMachine('m1', { revokedAt: NOW.toISOString() }));
+    // Hold the next store transaction, so frame A stays in flight while frame B ends the channel.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let hold = true;
+    const tx = store.tx.bind(store);
+    vi.spyOn(store, 'tx').mockImplementation(((fn: Parameters<HubStore['tx']>[0]) => {
+      if (!hold) return tx(fn);
+      hold = false;
+      return gate.then(() => tx(fn));
+    }) as HubStore['tx']);
+    const a = send(ch, { v: V, t: 'reports', id: 'a', from: 0, reports: [ev(1)] });
+    await vi.waitFor(() => expect(hold).toBe(false));
+    expect(await send(ch, { v: V, t: 'pull', id: 'b', after: 0 })).toMatchObject({ t: 'error', id: 'b', status: 401 });
+    // ended 4401, but `closed` waits for frame A: a new frame meanwhile gets nothing back
+    expect(await closedWithin(ch)).toBe('open');
+    expect(await send(ch, { v: V, t: 'pull', id: 'c', after: 0 })).toBeNull();
+    release();
+    expect(await a).toMatchObject({ t: 'error', id: 'a', status: 401 });
+    expect(await ch.closed).toMatchObject({ code: AGENT_WS_CLOSE.revoked });
+  });
+
+  it('connect and hello look the token up once', async () => {
+    let lookups = 0;
+    const tx = store.tx.bind(store);
+    vi.spyOn(store, 'tx').mockImplementation(((fn: Parameters<HubStore['tx']>[0]) =>
+      tx((t) =>
+        fn(
+          new Proxy(t, {
+            get(o, k, r) {
+              if (k === 'findMachineByTokenHash') lookups++;
+              return Reflect.get(o, k, r) as unknown;
+            },
+          }),
+        ),
+      )) as HubStore['tx']);
+    const ch = await open();
+    expect(await hello(ch)).toMatchObject({ t: 'welcome' });
+    expect(lookups).toBe(1);
+    // every later request re-checks the token
+    await send(ch, { v: V, t: 'reports', id: 'r1', from: 0, reports: [ev(1)] });
+    expect(lookups).toBe(2);
+    ch.close();
   });
 
   it(`answers 429 rate_limited over ${MAX_CHANNEL_INFLIGHT} requests in flight`, async () => {

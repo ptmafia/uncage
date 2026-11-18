@@ -14,6 +14,7 @@ import {
 import type { AgentCore } from './agent-core.js';
 import { HubHttpError } from './http/errors.js';
 import type { HubLogger } from './logger.js';
+import type { MachineRecord } from './store/types.js';
 
 /**
  * One agent connection over a message transport (a WebSocket), Web-standard and transport-neutral:
@@ -28,9 +29,9 @@ export type AgentChannel = {
    */
   receive(data: string): Promise<string | null>;
   /**
-   * Resolves once the channel has ended, after the replies of the requests in flight have been
-   * returned: `1008` (no or failed hello), `4401` (token revoked), `1001` (hub closing), `1000`
-   * (`close()`). The transport then closes the socket with this code.
+   * Resolves once the channel has ended, after every `receive` call made before then has resolved:
+   * `1008` (no or failed hello), `4401` (token revoked), `1001` (hub closing), `1000` (`close()`).
+   * The transport sends the replies it got, then closes the socket with this code.
    */
   closed: Promise<{ code: number; reason: string }>;
   /** The socket went away: aborts in-flight pulls; replies still pending resolve to null. */
@@ -40,8 +41,10 @@ export type AgentChannel = {
 export type AgentChannelOptions = {
   core: AgentCore;
   machineId: string;
-  /** The machine token, re-checked on every request. */
+  /** The machine token, re-checked on every request but the first hello (see `machine`). */
   token: string;
+  /** The machine the token resolved to when the channel was opened: the first hello uses it as is. */
+  machine?: MachineRecord;
   /** Aborted when the hub closes. */
   closeSignal: AbortSignal;
   logger: HubLogger;
@@ -70,6 +73,8 @@ const idOf = (raw: unknown): string | undefined => {
 /** Creates the agent channel of an already authenticated machine. Internal; reached via `hub.agentChannel`. */
 export function createAgentChannel(opts: AgentChannelOptions): AgentChannel {
   const { core, machineId, token, closeSignal, logger } = opts;
+  /** Authenticated at connect; spent by the first hello, so connecting does not look the token up twice. */
+  let connectAuth: MachineRecord | null = opts.machine ?? null;
   /** Negotiated by a successful hello; null until then. */
   let version: ProtocolVersion | null = null;
   let helloing: Promise<unknown> | null = null;
@@ -88,10 +93,9 @@ export function createAgentChannel(opts: AgentChannelOptions): AgentChannel {
     ended = true;
     closeSignal.removeEventListener('abort', onHubClose);
     if (code !== AGENT_WS_CLOSE.goingAway) for (const ac of pulls) ac.abort();
-    void Promise.allSettled([...inflight]).then(() => {
-      // A macrotask later, so the transport has sent the last reply before it closes the socket.
-      setTimeout(() => resolveClosed({ code, reason }), 0);
-    });
+    // Each tracked request settles just before its `receive` call resolves, so every reply is
+    // already in the transport's hands when `closed` resolves.
+    void Promise.allSettled([...inflight]).then(() => resolveClosed({ code, reason }));
   }
   const onHubClose = () => end(AGENT_WS_CLOSE.goingAway, 'hub closing');
   if (closeSignal.aborted) onHubClose();
@@ -142,7 +146,9 @@ export function createAgentChannel(opts: AgentChannelOptions): AgentChannel {
   }
 
   async function dispatch(frame: AgentFrame): Promise<Reply> {
-    const machine = await core.authenticate(token);
+    const fresh = frame.t === 'hello' ? connectAuth : null;
+    connectAuth = null;
+    const machine = fresh ?? (await core.authenticate(token));
     if (!machine) {
       end(AGENT_WS_CLOSE.revoked, 'machine token revoked');
       return error(401, { code: 'unauthorized', message: 'Missing or invalid machine token' }, frame.id);

@@ -46,6 +46,8 @@ export type HubOptions = {
 export type Hub = {
   /** The normalized base path every hub route lives under, e.g. `/uncage` (no trailing slash). */
   basePath: string;
+  /** The hub's logger (`opts.logger`, silent by default); the Node adapters log through it unless given their own. */
+  logger: HubLogger;
   /** null = not a hub route. */
   handle(req: Request): Promise<Response | null>;
   /**
@@ -153,6 +155,7 @@ export function createHub(opts: HubOptions): Hub {
 
   return {
     basePath,
+    logger,
     async handle(req) {
       const m = router.match(req);
       if (!m.inBase) return null;
@@ -180,7 +183,7 @@ export function createHub(opts: HubOptions): Hub {
       const machine = await agentCore.authenticate(token);
       if (!machine || !token) return errorResponse(401, { code: 'unauthorized', message: 'Missing or invalid machine token' });
       if (closing.signal.aborted) return retry();
-      const channel = createAgentChannel({ core: agentCore, machineId: machine.id, token, closeSignal: closing.signal, logger });
+      const channel = createAgentChannel({ core: agentCore, machineId: machine.id, token, machine, closeSignal: closing.signal, logger });
       track(channel.closed);
       return channel;
     },

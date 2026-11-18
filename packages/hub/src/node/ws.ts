@@ -4,35 +4,20 @@ import { AGENT_WS_CLOSE, MAX_AGENT_FRAME_BYTES } from '@uncage/protocol';
 import type { RawData, WebSocket } from 'ws';
 import type { Hub } from '../hub.js';
 import { silentLogger, type HubLogger } from '../logger.js';
+import { nodeRequestHeaders, nodeRequestUrl } from './request.js';
 
 export type AttachWebSocketOptions = {
   /** Upgrade path. Default `${hub.basePath}/agent/ws`. */
   path?: string;
   /** Ping interval; a socket that misses two pongs in a row is terminated. Default 30 s. */
   heartbeatMs?: number;
-  /** Receives unexpected failures while upgrading (they are answered 500 or the socket is destroyed). Default: silent. */
+  /** Receives unexpected failures while upgrading (they are answered 500 or the socket is destroyed). Default: the hub's logger. */
   logger?: HubLogger;
 };
 
 const CLOSE_GRACE_MS = 1_000;
 const DETACH_GRACE_MS = 2_000;
 const NOT_FOUND = 'HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n';
-
-/** Builds the Web `Request` of a Node request: `http(s)://<host><url>` and every header. */
-export function nodeRequestUrl(req: IncomingMessage, url = req.url ?? '/'): string {
-  const tls = (req.socket as { encrypted?: boolean }).encrypted === true;
-  return `${tls ? 'https' : 'http'}://${req.headers.host ?? 'localhost'}${url}`;
-}
-
-/** Copies the headers of a Node request (repeated headers joined with `, `). */
-export function nodeRequestHeaders(req: IncomingMessage): Headers {
-  const headers = new Headers();
-  for (const [name, value] of Object.entries(req.headers)) {
-    if (value === undefined || name.startsWith(':')) continue;
-    headers.set(name, Array.isArray(value) ? value.join(', ') : value);
-  }
-  return headers;
-}
 
 /** Writes a refusal `Response` as a raw HTTP/1.1 response on a not-yet-upgraded socket, then ends it. */
 async function refuse(socket: Duplex, res: Response): Promise<void> {
@@ -58,7 +43,7 @@ const toText = (data: RawData): string =>
  * sockets with 1001 and waits (bounded) for their channels to end.
  */
 export async function attachWebSocket(
-  hub: Pick<Hub, 'basePath' | 'agentChannel'>,
+  hub: Pick<Hub, 'basePath' | 'agentChannel'> & Partial<Pick<Hub, 'logger'>>,
   server: Server,
   opts: AttachWebSocketOptions = {},
 ): Promise<() => Promise<void>> {
@@ -74,7 +59,7 @@ export async function attachWebSocket(
   const path = opts.path ?? `${hub.basePath}/agent/ws`;
   const heartbeatMs = opts.heartbeatMs ?? 30_000;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_AGENT_FRAME_BYTES });
-  const logger = opts.logger ?? silentLogger;
+  const logger = opts.logger ?? hub.logger ?? silentLogger;
   const sockets = new Set<WebSocket>();
   /** Every channel this adapter opened that has not ended yet: detach() waits for them. */
   const channels = new Set<Promise<unknown>>();
@@ -93,13 +78,18 @@ export async function attachWebSocket(
     ws.on('close', onGone);
     ws.on('error', onGone);
 
+    /** Replies not sent yet: the socket closes only after they are out. */
+    const sending = new Set<Promise<void>>();
     ws.on('message', (data) => {
-      void channel.receive(toText(data)).then((reply) => {
+      const p = channel.receive(toText(data)).then((reply) => {
         if (reply !== null && ws.readyState === ws.OPEN) ws.send(reply);
       });
+      sending.add(p);
+      void p.finally(() => sending.delete(p));
     });
 
-    void channel.closed.then(({ code, reason }) => {
+    void channel.closed.then(async ({ code, reason }) => {
+      await Promise.allSettled([...sending]);
       if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(code, reason);
       setTimeout(() => {
         if (ws.readyState !== ws.CLOSED) ws.terminate();

@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import type { Hub } from '../hub.js';
 import { silentLogger, type HubLogger } from '../logger.js';
-import { nodeRequestHeaders, nodeRequestUrl } from './ws.js';
+import { nodeRequestHeaders, nodeRequestUrl } from './request.js';
 
 /** A Node (`node:http`, Express, Connect) request handler. */
 export type NodeHandler = (req: IncomingMessage, res: ServerResponse, next?: () => void) => void;
@@ -101,7 +101,7 @@ function preParsedBody(req: IncomingMessage): string | Uint8Array<ArrayBuffer> |
 }
 
 export type NodeHandlerOptions = {
-  /** Receives unexpected failures (answered 500, or the response is destroyed). Default: silent. */
+  /** Receives unexpected failures (answered 500, or the response is destroyed). Default: the hub's logger. */
   logger?: HubLogger;
 };
 
@@ -113,8 +113,11 @@ export type NodeHandlerOptions = {
  * hub's (an unknown one answers the hub's 404). Mount it before body parsers: a body a parser already
  * consumed is rebuilt from `req.body` as a fallback (parsed JSON is re-serialized).
  */
-export function toNodeHandler(hub: Pick<Hub, 'handle' | 'basePath'>, opts: NodeHandlerOptions = {}): NodeHandler {
-  const logger = opts.logger ?? silentLogger;
+export function toNodeHandler(
+  hub: Pick<Hub, 'handle' | 'basePath'> & Partial<Pick<Hub, 'logger'>>,
+  opts: NodeHandlerOptions = {},
+): NodeHandler {
+  const logger = opts.logger ?? hub.logger ?? silentLogger;
   return (req, res, next) => {
     void handle(hub, req, res, logger, next);
   };

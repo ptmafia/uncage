@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { decide as decideTx } from './approvals.js';
 import { memoryBus } from './bus/index.js';
 import { createHub, type Hub, type HubOptions } from './hub.js';
 import { pgliteHubStore } from './node/index.js';
@@ -139,7 +140,6 @@ describe('approvals', () => {
 
 describe('decide race', () => {
   it('a decision that lost the race answers approval_already_decided even when the run ended', async () => {
-    const { decide: decideTx } = await import('./approvals.js');
     const base0 = { id: 'a1', sessionId: 's1', runId: 'r1', machineId: 'm1', title: 't', createdAt: AT };
     const decided = { ...base0, decision: 'deny' as const, decidedBy: 'u2', decidedAt: AT };
     let locked = false;

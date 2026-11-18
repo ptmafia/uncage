@@ -192,4 +192,21 @@ describe('toNodeHandler', () => {
     await readAll(res);
     expect(warned).toEqual([['uncage hub: node request failed', expect.objectContaining({ error: 'Error: boom' })]]);
   });
+
+  it("logs through the hub's logger when given none", async () => {
+    const warned: string[] = [];
+    const handler = toNodeHandler({
+      handle: async () => {
+        throw new Error('boom');
+      },
+      basePath: '/uncage',
+      logger: { warn: (msg) => void warned.push(msg) },
+    });
+    server = createServer((req, res) => handler(req, res));
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+    const res = await get(`http://127.0.0.1:${(server.address() as AddressInfo).port}/uncage/x`);
+    expect(res.statusCode).toBe(500);
+    await readAll(res);
+    expect(warned).toEqual(['uncage hub: node request failed']);
+  });
 });

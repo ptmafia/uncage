@@ -183,8 +183,14 @@ describe('attachWebSocket', () => {
     const ws = connect();
     await opened(ws);
     const closed = closedWith(ws);
+    const order: string[] = [];
+    const reply = nextMessage(ws).then((m) => (order.push('reply'), m));
+    void closed.then(() => order.push('close'));
     ws.send(JSON.stringify({ v: PROTOCOL.max, t: 'pull', id: 'p1', after: 0 }));
     expect((await closed).code).toBe(AGENT_WS_CLOSE.policy);
+    // the error reply goes out before the socket closes
+    expect(await reply).toMatchObject({ t: 'error', id: 'p1', status: 400 });
+    expect(order).toEqual(['reply', 'close']);
   });
 
   it('hub.close() closes sockets 1001', async () => {
