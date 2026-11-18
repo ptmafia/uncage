@@ -1,41 +1,46 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { RuntimeEventSchema, type RuntimeEvent } from '@uncage/protocol';
+import { MAX_EXTENSIONS_BYTES, RuntimeEventSchema, type RuntimeEvent } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
 import executionError from './fixtures/execution-error.json' with { type: 'json' };
 import toolError from './fixtures/tool-error.json' with { type: 'json' };
 import unknown from './fixtures/unknown.json' with { type: 'json' };
-import { categorize, createMapper, DENIED_MESSAGE } from './map.js';
+import { claudeKind, createMapper, withExtensions, type MapperOptions } from './map.js';
+import { DENIED_MESSAGE } from './runtime.js';
 import { FIXTURES, fixture } from './test-utils.js';
 
-const mapAll = (messages: SDKMessage[], denials?: Map<string, string>): RuntimeEvent[] => {
-  const map = createMapper(denials);
+const mapAll = (messages: SDKMessage[], o?: MapperOptions): RuntimeEvent[] => {
+  const map = createMapper(o);
   const events = messages.flatMap((m) => map(m));
   for (const e of events) expect(RuntimeEventSchema.safeParse(e).success).toBe(true);
   return events;
 };
 
 describe('createMapper', () => {
-  it('init → native.session', () => {
+  it('init → session.ref', () => {
     const events = mapAll(FIXTURES.text);
-    const sessions = events.filter((e) => e.type === 'native.session');
-    expect(sessions).toEqual([{ type: 'native.session', ref: '5f1c2b9e-8a3d-4c7e-9b1a-2d6f0e4c8a17' }]);
+    const sessions = events.filter((e) => e.type === 'session.ref');
+    expect(sessions).toEqual([{ type: 'session.ref', ref: '5f1c2b9e-8a3d-4c7e-9b1a-2d6f0e4c8a17' }]);
   });
 
-  it('emits native.session only once per run', () => {
+  it('emits session.ref only once per run', () => {
     const init = FIXTURES.text.find((m) => m.type === 'system' && m.subtype === 'init')!;
-    expect(mapAll([init, init]).filter((e) => e.type === 'native.session')).toHaveLength(1);
+    expect(mapAll([init, init]).filter((e) => e.type === 'session.ref')).toHaveLength(1);
   });
 
   it('text deltas concatenate', () => {
     const events = mapAll(FIXTURES.text);
     expect(events).toEqual([
-      { type: 'native.session', ref: '5f1c2b9e-8a3d-4c7e-9b1a-2d6f0e4c8a17' },
+      { type: 'session.ref', ref: '5f1c2b9e-8a3d-4c7e-9b1a-2d6f0e4c8a17' },
       { type: 'message.started', messageId: 'msg_01Text' },
       { type: 'message.delta', messageId: 'msg_01Text', text: 'Hello' },
       { type: 'message.delta', messageId: 'msg_01Text', text: ', ' },
       { type: 'message.delta', messageId: 'msg_01Text', text: 'world!' },
       { type: 'message.completed', messageId: 'msg_01Text', text: 'Hello, world!' },
-      { type: 'run.completed' },
+      {
+        type: 'run.ended',
+        outcome: 'completed',
+        extensions: { usage: expect.objectContaining({ input_tokens: expect.any(Number) }), totalCostUsd: expect.any(Number), numTurns: 1 },
+      },
     ]);
   });
 
@@ -47,7 +52,7 @@ describe('createMapper', () => {
       toolId: 'toolu_01WriteHello',
       name: 'Write',
       title: '/tmp/uncage-fixture/hello.txt',
-      category: 'file',
+      kind: 'edit',
       input: { file_path: '/tmp/uncage-fixture/hello.txt', content: 'hi' },
     });
     expect(completed).toMatchObject({
@@ -61,7 +66,7 @@ describe('createMapper', () => {
       { type: 'message.delta', messageId: 'msg_02Done', text: 'hello.txt.' },
       { type: 'message.completed', messageId: 'msg_02Done', text: 'Created hello.txt.' },
     ]);
-    expect(events.at(-1)).toEqual({ type: 'run.completed' });
+    expect(events.at(-1)).toMatchObject({ type: 'run.ended', outcome: 'completed' });
   });
 
   it('is_error result → tool.failed', () => {
@@ -69,7 +74,7 @@ describe('createMapper', () => {
     expect(events.find((e) => e.type === 'tool.started')).toMatchObject({
       toolId: 'toolu_01BashFail',
       title: 'cat missing.txt',
-      category: 'shell',
+      kind: 'shell',
     });
     expect(events.find((e) => e.type === 'tool.failed')).toEqual({
       type: 'tool.failed',
@@ -79,7 +84,7 @@ describe('createMapper', () => {
     expect(events.some((e) => e.type === 'tool.completed')).toBe(false);
   });
 
-  it('tool_result carrying the deny message we sent → tool.failed declined', () => {
+  it('a failed result of a tool the adapter denied → tool.failed declined', () => {
     const denied = (content: string): SDKMessage[] =>
       FIXTURES.toolWrite.map((m) =>
         m.type === 'user'
@@ -93,9 +98,9 @@ describe('createMapper', () => {
           : m,
       );
     const failed = (events: RuntimeEvent[]) => events.find((e) => e.type === 'tool.failed');
-    const sent = (message: string) => new Map([['toolu_01WriteHello', message]]);
-    expect(failed(mapAll(denied(DENIED_MESSAGE), sent(DENIED_MESSAGE)))).toMatchObject({ declined: true });
-    expect(failed(mapAll(denied('Not in this repo'), sent('Not in this repo')))).toMatchObject({ declined: true });
+    const ours = { denied: new Set(['toolu_01WriteHello']) };
+    expect(failed(mapAll(denied(DENIED_MESSAGE), ours))).toMatchObject({ declined: true });
+    expect(failed(mapAll(denied('Not in this repo'), ours))).toMatchObject({ declined: true });
     expect(failed(mapAll(denied('Permission to use Write has been denied.')))).not.toHaveProperty('declined');
   });
 
@@ -112,7 +117,7 @@ describe('createMapper', () => {
             } as SDKMessage)
           : m,
       ),
-      new Map([['toolu_other', 'Run cancelled.']]),
+      { denied: new Set(['toolu_other']) },
     );
     expect(events.find((e) => e.type === 'tool.failed')).not.toHaveProperty('declined');
   });
@@ -167,26 +172,44 @@ describe('createMapper', () => {
     expect(started).toMatchObject({ title: cmd.slice(0, 80) });
   });
 
-  it('auth error → run.failed auth_required', () => {
+  it('auth error → run.ended failed auth_required', () => {
     const events = mapAll(FIXTURES.authError);
-    expect(events.at(-1)).toEqual({
-      type: 'run.failed',
-      error: {
-        code: 'auth_required',
-        message: 'Not logged in · Please run /login',
-        hint: 'Run `claude` and log in',
-        retryable: false,
-      },
+    expect(events.at(-1)).toMatchObject({
+      type: 'run.ended',
+      outcome: 'failed',
+      error: { code: 'auth_required', message: 'Not logged in · Please run /login' },
     });
-    expect(events.filter((e) => e.type === 'run.failed' || e.type === 'run.completed')).toHaveLength(1);
+    expect(events.filter((e) => e.type === 'run.ended')).toHaveLength(1);
   });
 
-  it('result error subtype → run.failed internal_error', () => {
+  it('result error subtype → run.ended failed runtime_error', () => {
     const last = mapAll(fixture(executionError)).at(-1);
-    expect(last).toMatchObject({
-      type: 'run.failed',
-      error: { code: 'internal_error', message: 'Claude Code process exited with code 1', retryable: false },
+    expect(last).toMatchObject({ type: 'run.ended', outcome: 'failed', error: { code: 'runtime_error', message: 'Claude Code process exited with code 1' } });
+  });
+
+  it('a missing conversation is native_session_lost only while resuming', () => {
+    expect(mapAll(FIXTURES.resumeMissing, { resuming: true }).at(-1)).toMatchObject({
+      type: 'run.ended',
+      outcome: 'failed',
+      error: { code: 'native_session_lost', message: expect.stringMatching(/No conversation found/) },
     });
+    expect(mapAll(FIXTURES.resumeMissing).at(-1)).toMatchObject({ outcome: 'failed', error: { code: 'runtime_error' } });
+  });
+
+  it('site tools: kind site, name without the mcp__site__ prefix; other MCP tools: kind mcp', () => {
+    const withTool = (name: string) =>
+      fixture(toolError).map((m) =>
+        m.type === 'assistant' ? ({ ...m, message: { ...m.message, content: [{ type: 'tool_use', id: 'toolu_s', name, input: { a: 1 } }] } } as SDKMessage) : m,
+      );
+    expect(mapAll(withTool('mcp__site__lookup')).find((e) => e.type === 'tool.started')).toMatchObject({ name: 'lookup', kind: 'site', title: 'lookup' });
+    expect(mapAll(withTool('mcp__github__issue')).find((e) => e.type === 'tool.started')).toMatchObject({ name: 'mcp__github__issue', kind: 'mcp' });
+  });
+
+  it('oversized extensions are dropped with a warning', () => {
+    const big = { blob: 'x'.repeat(MAX_EXTENSIONS_BYTES) };
+    const out = withExtensions({ type: 'run.ended', outcome: 'completed' }, big);
+    expect(out).toEqual([expect.objectContaining({ type: 'warning', code: 'extensions_dropped' }), { type: 'run.ended', outcome: 'completed' }]);
+    expect(withExtensions({ type: 'run.ended', outcome: 'completed' }, { a: 1 })).toEqual([{ type: 'run.ended', outcome: 'completed', extensions: { a: 1 } }]);
   });
 
   it('unknown message types ignored', () => {
@@ -201,19 +224,23 @@ describe('createMapper', () => {
   });
 });
 
-describe('categorize', () => {
+describe('claudeKind', () => {
   it.each([
     ['Bash', 'shell'],
-    ['Write', 'file'],
-    ['Edit', 'file'],
-    ['MultiEdit', 'file'],
-    ['NotebookEdit', 'file'],
+    ['PowerShell', 'shell'],
+    ['Write', 'edit'],
+    ['Edit', 'edit'],
+    ['NotebookEdit', 'edit'],
+    ['Read', 'read'],
+    ['Glob', 'read'],
+    ['Grep', 'read'],
     ['WebFetch', 'network'],
     ['WebSearch', 'network'],
+    ['mcp__site__echo', 'site'],
     ['mcp__github__create_issue', 'mcp'],
-    ['Read', 'other'],
     ['Task', 'other'],
-  ])('%s → %s', (tool, category) => {
-    expect(categorize(tool)).toBe(category);
+    ['Skill', 'other'],
+  ])('%s → %s', (tool, kind) => {
+    expect(claudeKind(tool)).toBe(kind);
   });
 });

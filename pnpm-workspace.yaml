@@ -3,3 +3,4 @@ packages:
   - 'packages/hub'
   - 'packages/agent'
   - 'packages/testkit'
+  - 'packages/runtime-claude'
