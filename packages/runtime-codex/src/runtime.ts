@@ -12,7 +12,7 @@ import {
   type SiteMcpEndpoint,
   type SpawnSpec,
 } from '@uncage/protocol';
-import { KILL_GRACE_MS, LINGER_KILL_MS, killTree, killTreeAfter, materializeSkills, resolveCommand, spawnRun, waitExit, withArgs } from '@uncage/protocol/node';
+import { KILL_GRACE_MS, LINGER_KILL_MS, STOP_WAIT_MS, killTree, killTreeAfter, materializeSkills, resolveCommand, spawnRun, waitExit, withArgs } from '@uncage/protocol/node';
 import pkg from '../package.json' with { type: 'json' };
 import { CODEX_EFFORTS, codexCapabilities, DEFAULT_MODEL, toModelOptions } from './capabilities.js';
 import { JsonRpcError, JsonRpcPeer, METHOD_NOT_FOUND } from './jsonrpc.js';
@@ -605,11 +605,15 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
       }
     } finally {
       ctx.signal.removeEventListener('abort', onAbort);
-      // Aborted, or the consumer stopped early: stop Codex and wait for it to exit (killed after
-      // `KILL_GRACE_MS`), so the run ends only once its backend is gone.
       if (!ended) {
+        // Aborted, or the consumer stopped early: stop Codex and wait for it to exit (SIGTERM after
+        // `KILL_GRACE_MS`, SIGKILL after another), so the run ends only once its backend is gone.
         stop();
-        await waitExit(child, KILL_GRACE_MS + 1000);
+        await waitExit(child, STOP_WAIT_MS);
+      } else {
+        // Ended: stdin is closed and Codex exits by itself; the run ends once it did (killed after
+        // lingering `lingerKillMs`).
+        await waitExit(child, lingerKillMs + KILL_GRACE_MS + 1000);
       }
     }
   }

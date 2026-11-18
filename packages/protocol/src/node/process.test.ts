@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SpawnSpec } from '../runtime.js';
-import { killTree, killTreeAfter, spawnRun } from './index.js';
+import { KILL_GRACE_MS, STOP_WAIT_MS, killTree, killTreeAfter, spawnRun } from './index.js';
 import { killTreeWith, reapGroupWith, spawnRunOptions, type KillOps } from './process.js';
 
 const tmp = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'uncage-proc-')));
@@ -209,5 +209,12 @@ describe('spawnRunOptions', () => {
     expect(spawnRunOptions({ file: 'C:\\x.exe', args: ['a'] }, o, 'win32')).not.toHaveProperty('windowsVerbatimArguments');
     expect(spawnRunOptions(line, o, 'linux')).not.toHaveProperty('windowsVerbatimArguments');
     expect(spawnRunOptions({ file: '/bin/x', args: [] }, o, 'linux')).toMatchObject({ detached: true });
+  });
+});
+
+describe('STOP_WAIT_MS', () => {
+  it('covers SIGTERM after the grace, SIGKILL after another grace, and 1 s for the exit', () => {
+    expect(STOP_WAIT_MS).toBe(2 * KILL_GRACE_MS + 1_000);
+    expect(STOP_WAIT_MS).toBe(7_000);
   });
 });

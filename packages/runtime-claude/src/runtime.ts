@@ -11,7 +11,7 @@ import {
   type SpawnOptions,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { ApprovalAnswer, RunContext, RunExec, RunInput, Runtime, RuntimeCapabilities, RuntimeEvent, RuntimeMeta } from '@uncage/protocol';
-import { KILL_GRACE_MS, LINGER_KILL_MS, findCommand, killTree, reapGroup, resolveCommand, spawnRun, waitExit } from '@uncage/protocol/node';
+import { KILL_GRACE_MS, LINGER_KILL_MS, STOP_WAIT_MS, findCommand, killTree, reapGroup, resolveCommand, spawnRun, waitExit } from '@uncage/protocol/node';
 import pkg from '../package.json' with { type: 'json' };
 import { CLAUDE_EFFORTS, CLAUDE_FALLBACK_MODELS, claudeCapabilities, toModelOptions } from './capabilities.js';
 import { buildPrompt } from './input.js';
@@ -453,12 +453,16 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
       yield runFailed(resuming && isResumeFailure(message) ? 'native_session_lost' : 'runtime_disconnected', message);
     } finally {
       ctx.signal.removeEventListener('abort', stop);
-      // Aborted, or the consumer stopped early: shut Claude Code down and wait for it to exit
-      // (killed after `KILL_GRACE_MS`), so the run ends only once its backend is gone.
+      const child = launch.child();
       if (!ended) {
+        // Aborted, or the consumer stopped early: shut Claude Code down and wait for it to exit
+        // (SIGTERM after `KILL_GRACE_MS`, SIGKILL after another), so the run ends only once its backend is gone.
         stop();
-        const child = launch.child();
-        if (child) await waitExit(child, KILL_GRACE_MS + 1000);
+        if (child) await waitExit(child, STOP_WAIT_MS);
+      } else if (child) {
+        // Ended: Claude Code may still be writing its session; the run ends once it exited (killed
+        // after lingering `lingerKillMs`).
+        await waitExit(child, lingerKillMs + KILL_GRACE_MS + 1000);
       }
     }
   }

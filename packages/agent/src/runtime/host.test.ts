@@ -1,5 +1,6 @@
 /* eslint-disable require-yield -- scripted runtimes that only call host services are still async generators */
-import { mkdtemp } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -12,6 +13,7 @@ import {
   type SiteMcpEndpoint,
   type ToolDescriptor,
 } from '@uncage/protocol';
+import { LINGER_KILL_MS, STOP_WAIT_MS } from '@uncage/protocol/node';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuditLog, readAudit } from '../audit.js';
 import { unrestrictedGrantGuard, type GrantGuard } from '../grants.js';
@@ -416,9 +418,9 @@ describe('RuntimeHost', () => {
     expect(h.host.active()).toEqual(['r1']);
     await vi.advanceTimersByTimeAsync(1);
     expect(h.terminal()).toEqual(['run.cancelled']);
-    // The runtime is still running: cleanup waits for it, at most settleMs (5 s by default).
+    // The runtime is still running: cleanup waits for it, at most settleMs (STOP_WAIT_MS by default).
     expect(h.env.cleanedUp).toEqual([]);
-    await vi.advanceTimersByTimeAsync(4999);
+    await vi.advanceTimersByTimeAsync(STOP_WAIT_MS - 1);
     expect(h.env.cleanedUp).toEqual([]);
     await vi.advanceTimersByTimeAsync(1);
     vi.useRealTimers();
@@ -536,6 +538,7 @@ describe('RuntimeHost', () => {
     expect(h.types().at(-1)).toBe('run.completed');
     const audits = await h.auditEntries();
     expect(audits.map((a) => [a.action, a.decision])).toEqual([
+      ['run.started', 'info'],
       ['runtime.edit', 'allow'],
       ['approval.decide', 'allow'],
     ]);
@@ -579,10 +582,11 @@ describe('RuntimeHost', () => {
     expect(h.types()).toEqual(['run.started', 'run.completed']);
     const audits = await h.auditEntries();
     expect(audits.map((a) => [a.action, a.decision])).toEqual([
+      ['run.started', 'info'],
       ['runtime.shell', 'allow'],
       ['approval.auto', 'allow'],
     ]);
-    expect(audits[1]).toMatchObject({ sessionId: 's1', runId: 'r1', grantRef: 'g-grant', detail: { kind: 'shell' } });
+    expect(audits[2]).toMatchObject({ sessionId: 's1', runId: 'r1', grantRef: 'g-grant', detail: { kind: 'shell' } });
     expect(JSON.stringify(audits)).not.toContain('make build');
   });
 
@@ -604,6 +608,7 @@ describe('RuntimeHost', () => {
     expect(outcomes).toEqual([{ ok: true, result: 'bought' }]);
     expect(h.types()).not.toContain('approval.requested');
     expect((await h.auditEntries()).map((a) => [a.action, a.decision])).toEqual([
+      ['run.started', 'info'],
       ['tool.buy', 'allow'],
       ['runtime.site', 'allow'],
       ['approval.auto', 'allow'],
@@ -632,6 +637,7 @@ describe('RuntimeHost', () => {
       expect(h.types()).toEqual(['run.started', 'run.completed']);
       const audits = await h.auditEntries();
       expect(audits).toEqual([
+        expect.objectContaining({ action: 'run.started', decision: 'info' }),
         expect.objectContaining({ action: 'runtime.shell', decision: 'deny', grantRef: 'g-3', detail: { runtime: 'fake', code: 'grant_denied' } }),
       ]);
     }
@@ -768,6 +774,7 @@ describe('RuntimeHost', () => {
     ]);
     const audits = await h.auditEntries();
     expect(audits.map((a) => [a.action, a.decision])).toEqual([
+      ['run.started', 'info'],
       ['tool.buy', 'allow'],
       ['runtime.site', 'allow'],
       ['approval.decide', 'allow'], // the guard allowed the site's decision, which was deny
@@ -872,10 +879,13 @@ describe('RuntimeHost', () => {
     await h.start({ runId: 'r1' });
     await vi.waitFor(() => expect(h.terminal('r1')).toEqual(['run.completed']));
     expect(h.host.active()).toContain('r1');
+    // Accepted (not session_busy); it starts once r1's runtime has ended (N1, bounded wait).
     await h.start({ runId: 'r2' });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(h.env.prepared.map((p) => p.runId)).toEqual(['r1']);
+    release.open();
     await h.ended('r2');
     expect(h.terminal('r2')).toEqual(['run.completed']);
-    release.open();
     await h.ended('r1');
   });
 
@@ -1061,6 +1071,7 @@ describe('RuntimeHost', () => {
     const audits = await h.auditEntries();
     expect(audits.map((a) => a.action)).toEqual([
       'command.run.start',
+      'run.started',
       'runtime.shell',
       'approval.decide',
       'tool.lookup',
@@ -1068,7 +1079,7 @@ describe('RuntimeHost', () => {
       'approval.decide',
     ]);
     expect(audits[0]?.detail).toMatchObject({ promptLength: 13 });
-    expect(audits[3]?.detail).toMatchObject({ inputBytes: JSON.stringify({ secret: 'tool-input-secret' }).length });
+    expect(audits[4]?.detail).toMatchObject({ inputBytes: JSON.stringify({ secret: 'tool-input-secret' }).length });
     const rawAudit = JSON.stringify(audits);
     for (const secret of ['prompt-secret', 'tool-input-secret', 'command-secret', 'path-secret', 'desc-secret', 'title-secret']) {
       expect(rawAudit).not.toContain(secret);
@@ -1295,5 +1306,171 @@ describe('RuntimeHost', () => {
       expect(h.terminal()).toEqual(['run.cancelled']);
       await expect(fetch(endpoint!.url, { method: 'POST' })).rejects.toThrow();
     });
+  });
+});
+
+describe('RuntimeHost: lingering backends (phase-3 N1, N3, A13)', () => {
+  it('a resumed run waits for the previous backend of the same session', async () => {
+    const order: string[] = [];
+    const rt = scripted('fake', async function* (input) {
+      try {
+        if (input.runId === 'r1') yield { type: 'session.ref', ref: 'native-1' };
+        yield { type: 'run.ended', outcome: 'completed' };
+      } finally {
+        if (input.runId === 'r1') {
+          // The backend keeps flushing its native history for 300 ms after run.ended.
+          await new Promise((r) => setTimeout(r, 300));
+          order.push('stream r1 ended');
+        }
+      }
+    });
+    const h = await setup([rt]);
+    const prepare = h.env.prepare.bind(h.env);
+    h.env.prepare = async (a) => {
+      order.push(`prepare ${a.runId}`);
+      return prepare(a);
+    };
+    await h.start();
+    await vi.waitFor(() => expect(h.terminal('r1')).toEqual(['run.completed']));
+    expect(h.state.session('s1')?.nativeRef).toBe('native-1');
+    await h.start({ runId: 'r2' });
+    await h.ended('r2');
+    expect(rt.inputs[1]?.nativeRef).toBe('native-1');
+    expect(order).toEqual(['prepare r1', 'stream r1 ended', 'prepare r2']);
+  });
+
+  it('a resumed run starts after STOP_WAIT_MS even if the old backend never ends', async () => {
+    const rt = scripted('fake', async function* (input) {
+      yield { type: 'session.ref', ref: 'native-1' };
+      yield { type: 'run.ended', outcome: 'completed' };
+      // r1's backend never ends: it ignores the abort and return().
+      if (input.runId === 'r1') await new Promise(() => {});
+    });
+    const h = await setup([rt]);
+    await h.start();
+    await vi.waitFor(() => expect(h.terminal('r1')).toEqual(['run.completed']));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await h.start({ runId: 'r2' });
+    await vi.advanceTimersByTimeAsync(STOP_WAIT_MS - 1);
+    expect(h.env.prepared.map((p) => p.runId)).toEqual(['r1']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.env.prepared.map((p) => p.runId)).toEqual(['r1', 'r2']);
+    vi.useRealTimers();
+    await vi.waitFor(() => expect(h.terminal('r2')).toEqual(['run.completed']));
+  });
+
+  it('cancelling a run that waits for the previous backend cancels it at once, without preparing', async () => {
+    const rt = scripted('fake', async function* (input) {
+      yield { type: 'run.ended', outcome: 'completed' };
+      if (input.runId === 'r1') await new Promise(() => {});
+    });
+    const h = await setup([rt]);
+    await h.start();
+    await vi.waitFor(() => expect(h.terminal('r1')).toEqual(['run.completed']));
+    await h.start({ runId: 'r2' });
+    await vi.waitFor(() => expect(h.types('r2')).toEqual(['run.started']));
+    h.host.cancelRun('r2');
+    await vi.waitFor(() => expect(h.terminal('r2')).toEqual(['run.cancelled']), { timeout: 1000 });
+    expect(h.env.prepared.map((p) => p.runId)).toEqual(['r1']);
+  });
+
+  it('a run in another session does not wait for a lingering backend', async () => {
+    const rt = scripted('fake', async function* (input) {
+      yield { type: 'run.ended', outcome: 'completed' };
+      if (input.runId === 'r1') await new Promise(() => {});
+    });
+    const h = await setup([rt]);
+    await h.start();
+    await vi.waitFor(() => expect(h.terminal('r1')).toEqual(['run.completed']));
+    await h.start({ runId: 'r2', sessionId: 's2' });
+    await vi.waitFor(() => expect(h.terminal('r2')).toEqual(['run.completed']), { timeout: 1000 });
+  });
+
+  it('scratch dir survives until the backend stream ends', async () => {
+    const backendGone = gate();
+    const rt = scripted('fake', async function* () {
+      try {
+        yield { type: 'run.ended', outcome: 'completed' };
+      } finally {
+        await backendGone.p;
+      }
+    });
+    const h = await setup([rt]);
+    const prepare = h.env.prepare.bind(h.env);
+    let scratch = '';
+    h.env.prepare = async (a) => {
+      const p = await prepare(a);
+      scratch = p.scratchDir;
+      await mkdir(scratch, { recursive: true });
+      return p;
+    };
+    await h.start();
+    await vi.waitFor(() => expect(h.terminal()).toEqual(['run.completed']));
+    // The backend lingers past the old 5 s settle bound, still within LINGER_KILL_MS.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await vi.advanceTimersByTimeAsync(LINGER_KILL_MS - 1);
+    expect(h.env.cleanedUp).toEqual([]);
+    vi.useRealTimers();
+    expect(existsSync(scratch)).toBe(true);
+    backendGone.open();
+    await h.ended();
+    expect(h.env.cleanedUp).toEqual(['r1']);
+    expect(existsSync(scratch)).toBe(false);
+  });
+
+  it('stopAll is bounded by STOP_WAIT_MS for a completed run whose backend lingers', async () => {
+    const rt = scripted('fake', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+      await new Promise(() => {});
+    });
+    const h = await setup([rt]);
+    await h.start();
+    await vi.waitFor(() => expect(h.terminal()).toEqual(['run.completed']));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let stopped = false;
+    void h.host.stopAll('agent_stopped').then(() => (stopped = true));
+    await vi.advanceTimersByTimeAsync(STOP_WAIT_MS - 1);
+    expect(stopped).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    vi.useRealTimers();
+    await vi.waitFor(() => expect(stopped).toBe(true));
+    expect(h.env.cleanedUp).toEqual(['r1']);
+  });
+
+  it('isolation reported comes from PreparedExec', async () => {
+    const rt = scripted('fake', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const stub = await stubEnvironment();
+    // The forecast at hello says shared; the run's prepared environment is isolated.
+    const environment: RunEnvironment = {
+      ...stub,
+      isolation: () => 'shared',
+      prepare: async (a) => ({ ...(await stub.prepare(a)), isolation: 'isolated' }),
+    };
+    const h = await setup([rt], { environment });
+    expect(h.host.describeRuntimes()).toEqual([expect.objectContaining({ id: 'fake', isolation: 'shared' })]);
+    await h.start();
+    await h.ended();
+    const started = (await h.auditEntries()).filter((a) => a.action === 'run.started');
+    expect(started).toEqual([
+      expect.objectContaining({ sessionId: 's1', runId: 'r1', decision: 'info', detail: { runtime: 'fake', isolation: 'isolated' } }),
+    ]);
+    const warning = h.events().find((e) => e.type === 'system.warning');
+    expect(warning?.payload).toMatchObject({ code: 'isolation_changed' });
+    expect(String((warning?.payload as { message: string }).message)).toMatch(/isolated/);
+    expect(h.types()).toEqual(['run.started', 'system.warning', 'run.completed']);
+  });
+
+  it('a run whose isolation matches the forecast reports no warning', async () => {
+    const rt = scripted('fake', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const h = await setup([rt]);
+    h.host.describeRuntimes();
+    await h.start();
+    await h.ended();
+    expect(h.types()).toEqual(['run.started', 'run.completed']);
+    expect((await h.auditEntries()).find((a) => a.action === 'run.started')?.detail).toEqual({ runtime: 'fake', isolation: 'shared' });
   });
 });

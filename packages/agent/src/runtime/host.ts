@@ -20,6 +20,7 @@ import {
   type SkillSpec,
   type ToolDescriptor,
 } from '@uncage/protocol';
+import { LINGER_KILL_MS, STOP_WAIT_MS } from '@uncage/protocol/node';
 import { jsonBytes, type AuditEntry, type AuditLog } from '../audit.js';
 import type { GrantAction, GrantDecision, GrantGuard } from '../grants.js';
 import { silentLogger, type AgentLogger } from '../logger.js';
@@ -54,10 +55,16 @@ export const MAX_TOOL_INPUT_BYTES = MAX_REPORTS_BODY_BYTES - 64 * 1024;
 /** Events a runtime yields after `run.ended` that are still read (and dropped) before the host stops reading. */
 const MAX_DRAIN_EVENTS = 1000;
 /**
- * How long a run's end waits for the runtime's iterator to finish (its backend has exited) before the
- * host cleans up anyway: the adapters' `KILL_GRACE_MS` (3 s) plus 2 s.
+ * How long a stopped run (cancel, stop, cut off) waits for the runtime's iterator to finish (its
+ * backend has exited) before the host cleans up anyway, and how long a run of a session waits for
+ * the previous run's backend: `STOP_WAIT_MS` (SIGTERM after 3 s, SIGKILL after 6 s, plus 1 s).
  */
-export const DEFAULT_SETTLE_MS = 5000;
+export const DEFAULT_SETTLE_MS = STOP_WAIT_MS;
+/**
+ * How long a run whose runtime reported its end waits for the runtime's iterator to finish before
+ * the host cleans up anyway: the backend may linger `LINGER_KILL_MS`, then is stopped like an abort.
+ */
+export const DEFAULT_LINGER_MS = LINGER_KILL_MS + STOP_WAIT_MS;
 /** How long the host keeps reading (and dropping) a runtime's events after `run.ended`: `LINGER_KILL_MS`. */
 export const DEFAULT_DRAIN_MS = 10_000;
 
@@ -99,6 +106,14 @@ type ActiveRun = {
    */
   settled: Promise<void>;
   settle(): void;
+  /** The previous run of the same session, until its runtime has ended: this run waits for it (bounded). */
+  previous?: Promise<void>;
+  /** The runtime reported the run's end itself (not stopped): its backend may linger (`lingerMs`). */
+  reportedEnd: boolean;
+  /** `stopAll` cut the wait for the runtime's end down to `settleMs`. */
+  hurried: boolean;
+  /** Set while the run's end waits for its runtime: arms the `settleMs` bound (`stopAll`). */
+  hurry?: () => void;
 };
 
 const CANCELLED = (runId: string): Terminal => ({ type: 'run.cancelled', payload: { runId } });
@@ -170,10 +185,18 @@ export class RuntimeHost {
   private readonly logger: AgentLogger;
   private readonly cancelGraceMs: number;
   private readonly settleMs: number;
+  private readonly lingerMs: number;
   private readonly drainMs: number;
   private readonly now: () => Date;
 
   private readonly runs = new Map<string, ActiveRun>();
+  /**
+   * Per session, the newest run's `settled` until its runtime has ended: the next run of the session
+   * (which may resume the same native session) waits for it before it prepares (bounded by `settleMs`).
+   */
+  private readonly streams = new Map<string, Promise<void>>();
+  /** The state isolation each runtime was announced with (`describeRuntimes`, sent in `hello`). */
+  private readonly forecasts = new Map<string, 'isolated' | 'shared'>();
   private readonly approvals = new Map<string, Waiter<ApprovalAnswer> & { run: ActiveRun }>();
   private readonly toolCalls = new Map<string, Waiter<SiteToolOutcome> & { run: ActiveRun }>();
   /**
@@ -196,8 +219,13 @@ export class RuntimeHost {
     sink: ReportSink;
     logger?: AgentLogger;
     cancelGraceMs?: number;
-    /** Bound on waiting for a runtime to end before cleanup (default `DEFAULT_SETTLE_MS`). */
+    /**
+     * Bound on waiting for a stopped run's runtime to end before cleanup, and for the previous run
+     * of the same session (default `DEFAULT_SETTLE_MS`).
+     */
     settleMs?: number;
+    /** Bound on waiting for the runtime of a run that reported its end, before cleanup (default `DEFAULT_LINGER_MS`). */
+    lingerMs?: number;
     /** Bound on reading a runtime's events after `run.ended` (default `DEFAULT_DRAIN_MS`). */
     drainMs?: number;
     now?: () => Date;
@@ -214,20 +242,24 @@ export class RuntimeHost {
     this.logger = o.logger ?? silentLogger;
     this.cancelGraceMs = o.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
     this.settleMs = o.settleMs ?? DEFAULT_SETTLE_MS;
+    this.lingerMs = o.lingerMs ?? DEFAULT_LINGER_MS;
     this.drainMs = o.drainMs ?? DEFAULT_DRAIN_MS;
     this.now = o.now ?? (() => new Date());
   }
 
   /**
    * The runtimes as this site sees them (what `hello.runtimes` carries): each loaded runtime with its
-   * state `isolation`, and unavailable (shown, never degraded, §6.4) when the site's shell is `none`
-   * and the runtime cannot enforce it.
+   * state `isolation` (a forecast: each run's isolation is the one its prepared environment reports,
+   * and a run that differs warns `isolation_changed`), and unavailable (shown, never degraded, §6.4)
+   * when the site's shell is `none` and the runtime cannot enforce it.
    */
   describeRuntimes(): RuntimeInfo[] {
     return this.registry.describe().map((info) => {
       const entry = this.registry.get(info.id);
       if (!entry) return info;
-      const out: RuntimeInfo = { ...info, isolation: this.environment.isolation(entry.runtime.meta) };
+      const isolation = this.environment.isolation(entry.runtime.meta);
+      this.forecasts.set(info.id, isolation);
+      const out: RuntimeInfo = { ...info, isolation };
       const gated = this.shellGate(info.id, entry.caps);
       if (gated) {
         out.available = false;
@@ -424,17 +456,20 @@ export class RuntimeHost {
 
   /**
    * Abort every run and report `run.incomplete { runId, reason, droppedReports: 0 }` as its terminal
-   * event. Resolves once every run's runtime has ended (each bounded by `settleMs`) and its
-   * environment is cleaned up.
+   * event. Resolves once every run's runtime has ended and its environment is cleaned up. Each wait
+   * is bounded by `settleMs`, also for a run that already ended and whose backend still lingers.
    */
   async stopAll(reason: string): Promise<void> {
     if (!this.halted) this.halted = { reason, silent: false };
     await Promise.all(
-      [...this.runs.values()].map((run) =>
-        run.ended
-          ? run.done
-          : this.finish(run, { type: 'run.incomplete', payload: { runId: run.runId, reason, droppedReports: 0 } }),
-      ),
+      [...this.runs.values()].map((run) => {
+        if (!run.ended) return this.finish(run, { type: 'run.incomplete', payload: { runId: run.runId, reason, droppedReports: 0 } });
+        if (!run.hurried) {
+          run.hurried = true;
+          run.hurry?.();
+        }
+        return run.done;
+      }),
     );
   }
 
@@ -453,6 +488,7 @@ export class RuntimeHost {
       run.cut.abort();
     }
     this.runs.clear();
+    this.streams.clear();
   }
 
   /** The session and run of a pending site tool call, when this host issued it. */
@@ -484,9 +520,17 @@ export class RuntimeHost {
     }
     let settle!: () => void;
     const settled = new Promise<void>((r) => (settle = r));
+    const previous = this.streams.get(a.sessionId);
+    this.streams.set(a.sessionId, settled);
+    void settled.then(() => {
+      if (this.streams.get(a.sessionId) === settled) this.streams.delete(a.sessionId);
+    });
     const run: ActiveRun = {
       settled,
       settle,
+      ...(previous !== undefined && { previous }),
+      reportedEnd: false,
+      hurried: false,
       runId: a.runId,
       sessionId: a.sessionId,
       runtime: a.runtime,
@@ -510,6 +554,21 @@ export class RuntimeHost {
 
   private async drive(run: ActiveRun, { runtime, caps }: { runtime: Runtime; caps: RuntimeCapabilities }, a: StartRunArgs): Promise<void> {
     this.report(run, 'run.started', { run: { id: run.runId, sessionId: run.sessionId, prompt: a.prompt } });
+
+    if (run.previous) {
+      // The previous run of this session may still be flushing the native session this run resumes.
+      await this.waitPrevious(run, run.previous);
+      delete run.previous;
+      if (run.ended) {
+        run.settle();
+        return;
+      }
+      if (run.cancelled) {
+        run.settle();
+        await this.finish(run, CANCELLED(run.runId));
+        return;
+      }
+    }
 
     let prepared: PreparedExec;
     try {
@@ -548,6 +607,22 @@ export class RuntimeHost {
       run.settle();
       await this.finish(run, FAILED(run.runId, { code: 'runtime_unavailable', message: `runtime "${run.runtime}" cannot enforce shell: none` }));
       return;
+    }
+    // The run's state isolation is the one its prepared environment has (the hello value is a forecast).
+    await this.audit.append({
+      sessionId: run.sessionId,
+      runId: run.runId,
+      action: 'run.started',
+      grantRef: null,
+      decision: 'info',
+      detail: { runtime: run.runtime, isolation: prepared.isolation },
+    });
+    const forecast = this.forecasts.get(run.runtime) ?? this.environment.isolation(runtime.meta);
+    if (prepared.isolation !== forecast) {
+      this.report(run, 'system.warning', {
+        code: 'isolation_changed',
+        message: `runtime "${run.runtime}" runs with ${prepared.isolation} state, not ${forecast} as announced`,
+      });
     }
 
     let mcp: SiteMcpEndpoint | null = null;
@@ -628,6 +703,8 @@ export class RuntimeHost {
         }
         const terminal = await this.onEvent(run, step.value);
         if (terminal) {
+          // The runtime ended the run itself: its backend may linger a while (`lingerMs`).
+          run.reportedEnd = !run.cancelled;
           // A failure reported in response to a cancel is still a cancellation. `finish` waits for
           // the drain below (the runtime's end) before it cleans up.
           ending = this.finish(run, run.cancelled ? CANCELLED(run.runId) : terminal);
@@ -926,17 +1003,41 @@ export class RuntimeHost {
     return run.done;
   }
 
-  /** Wait until the run's runtime has ended, at most `settleMs`. */
+  /**
+   * Wait until the run's runtime has ended: at most `lingerMs` when the runtime reported the end
+   * itself, else (or once `stopAll` hurries it) at most `settleMs`.
+   */
   private async waitSettled(run: ActiveRun): Promise<void> {
+    const ms = run.reportedEnd && !run.hurried ? this.lingerMs : this.settleMs;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    let timeUp!: () => void;
+    const late = new Promise<true>((r) => (timeUp = () => r(true)));
+    const arm = (after: number) => timers.push(setTimeout(timeUp, after));
+    arm(ms);
+    run.hurry = () => arm(this.settleMs);
+    const wasLate = await Promise.race([run.settled.then(() => false), late]);
+    delete run.hurry;
+    for (const t of timers) clearTimeout(t);
+    if (wasLate) this.logger.warn('runtime did not end in time; cleaning up anyway', { runId: run.runId, waitedMs: ms });
+  }
+
+  /** Wait (at most `settleMs`, or until the run is cancelled or cut off) for the previous run of the session to end. */
+  private async waitPrevious(run: ActiveRun, previous: Promise<void>): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onCut: (() => void) | undefined;
     const late = await Promise.race([
-      run.settled.then(() => false),
+      previous.then(() => false),
       new Promise<boolean>((r) => {
         timer = setTimeout(() => r(true), this.settleMs);
+        onCut = () => r(false);
+        run.ac.signal.addEventListener('abort', onCut, { once: true });
       }),
     ]);
     clearTimeout(timer);
-    if (late) this.logger.warn('runtime did not end in time; cleaning up anyway', { runId: run.runId, settleMs: this.settleMs });
+    if (onCut) run.ac.signal.removeEventListener('abort', onCut);
+    if (late) {
+      this.logger.warn('the previous run of this session did not end in time; starting anyway', { runId: run.runId, settleMs: this.settleMs });
+    }
   }
 
   /** Enqueue one event of `run`. */

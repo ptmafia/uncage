@@ -209,14 +209,15 @@ describe('createClaudeRuntime', () => {
     async () => {
       const sq = scriptedQuery();
       const runtime = createClaudeRuntime({ executable: '/scripted/claude', query: sq.query, lingerKillMs: 500 });
+      const startedAt = Date.now();
       const events = await collect(runtime.run(contractInput({ prompt: 'linger', dir }), contractContext()));
-      const endedAt = Date.now();
       expect(ended(events)).toMatchObject({ outcome: 'completed' });
       const pid = lastRun(sq.calls).process!.pid!;
-      expect(isAlive(pid)).toBe(true);
-      // Killed by the adapter itself, well before the SDK's own forwarded abort (2 s after it) would.
-      await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 1_500, interval: 50 });
-      expect(Date.now() - endedAt).toBeGreaterThanOrEqual(400);
+      // The iterable ends only once the lingering Claude Code is gone: killed by the adapter itself
+      // after `lingerKillMs`, well before the SDK's own forwarded abort (2 s after it) would.
+      expect(isAlive(pid)).toBe(false);
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(400);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
     },
     10_000,
   );

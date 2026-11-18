@@ -1,3 +1,4 @@
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PROTOCOL, type AgentHelloRequest } from '@uncage/protocol';
 import { AuditLog } from './audit.js';
@@ -172,14 +173,24 @@ export class SiteLink {
    * Opens the site's state, audit log and outbox, reports runs left over by a previous process as
    * `run.incomplete` (`agent_restarted`), and starts the connection loop. Resolves once the loop
    * has started (not once connected).
+   *
+   * With `sweepRuns` (the caller holds the agent lock, so no other agent process uses this home),
+   * the run scratch dirs a crashed process left under `<site dir>/runs/` are removed first, before
+   * any command is accepted.
    */
-  start(): Promise<void> {
-    this.starting ??= this.open();
+  start(o: { sweepRuns?: boolean } = {}): Promise<void> {
+    this.starting ??= this.open(o.sweepRuns ?? false);
     return this.starting;
   }
 
-  private async open(): Promise<void> {
+  private async open(sweepRuns: boolean): Promise<void> {
     const { logger } = this.o;
+    if (sweepRuns) {
+      // No run of this process has started yet: everything here was left by a previous one.
+      await rm(join(this.dir, 'runs'), { recursive: true, force: true }).catch((e: unknown) => {
+        logger.warn('could not remove run dirs left by a previous agent process', { site: this.key, error: shortError(e) });
+      });
+    }
     this.state = await SiteState.open(this.dir);
     this.audit = new AuditLog(join(this.dir, 'audit.jsonl'), this.key, {
       onError: (e) => logger.error('audit: write failed', { site: this.key, error: shortError(e) }),
@@ -229,7 +240,8 @@ export class SiteLink {
 
   /**
    * Stops the link: every active run ends as `run.incomplete` (`agent_stopped`) and its runtime is
-   * waited for (each at most 5 s, so its backend has exited before the process may exit), queued reports are
+   * waited for (each at most `STOP_WAIT_MS`, so its backend has exited before the process may exit;
+   * also a run that already ended and whose backend lingers), queued reports are
    * flushed for up to 2 s while online, then the transport is closed. A command being processed is
    * waited for up to 5 s first.
    */

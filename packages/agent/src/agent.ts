@@ -1,9 +1,12 @@
+import { open, readFile, rm } from 'node:fs/promises';
 import { homedir, hostname, release } from 'node:os';
+import { join } from 'node:path';
 import type { RuntimeInfo } from '@uncage/protocol';
 import pkg from '../package.json' with { type: 'json' };
+import { ensureDir } from './fsutil.js';
 import type { GrantGuard } from './grants.js';
 import { silentLogger, type AgentLogger } from './logger.js';
-import { siteKey } from './paths.js';
+import { agentDir, siteKey } from './paths.js';
 import { defaultRunEnvironment, type RunEnvironment } from './runtime/environment.js';
 import type { RuntimeSource } from './runtime/load.js';
 import { RuntimeRegistry } from './runtime/registry.js';
@@ -41,14 +44,78 @@ export type AgentOptions = {
 };
 
 export type Agent = {
-  /** Loads the runtimes once, then starts every site link (resolves once each loop has started, not once connected). */
+  /**
+   * Loads the runtimes once, takes the agent lock (`<home>/.uncage/agent.lock`) and starts every site
+   * link (resolves once each loop has started, not once connected). Only while holding the lock
+   * does a link remove the run scratch dirs a crashed process left behind.
+   */
   start(): Promise<void>;
-  /** Stops every site link (active runs end as `run.incomplete`, queued reports flushed best-effort). */
+  /**
+   * Stops every site link (active runs end as `run.incomplete`, queued reports flushed best-effort),
+   * then releases the agent lock. Resolves once every run's backend has exited or `STOP_WAIT_MS`
+   * passed, and its environment is cleaned up.
+   */
   stop(): Promise<void>;
   status(): SiteStatus[];
   /** Every runtime source's status (empty until `start()` has loaded them). */
   runtimes(): RuntimeInfo[];
 };
+
+/** Agent lock files held by this process. */
+const heldLocks = new Set<string>();
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Takes `<home>/.uncage/agent.lock` (a pid file, 0600), so one agent at a time owns the home's run
+ * dirs. A lock whose process is gone is taken over. Returns its release, or null when another live
+ * agent (another process, or another agent of this process) holds it, or it cannot be written.
+ */
+async function takeAgentLock(home: string, logger: AgentLogger): Promise<(() => Promise<void>) | null> {
+  const file = join(agentDir(home), 'agent.lock');
+  if (heldLocks.has(file)) {
+    logger.warn('another agent in this process uses this home; run dirs are not swept', { lock: file });
+    return null;
+  }
+  try {
+    await ensureDir(agentDir(home));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const fh = await open(file, 'wx', 0o600);
+        try {
+          await fh.writeFile(`${process.pid}\n`);
+        } finally {
+          await fh.close();
+        }
+        heldLocks.add(file);
+        return async () => {
+          heldLocks.delete(file);
+          const holder = await readFile(file, 'utf8').catch(() => '');
+          if (holder.trim() === String(process.pid)) await rm(file, { force: true }).catch(() => {});
+        };
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      }
+      const holder = Number.parseInt((await readFile(file, 'utf8').catch(() => '')).trim(), 10);
+      if (Number.isInteger(holder) && holder > 0 && holder !== process.pid && pidAlive(holder)) {
+        logger.warn('another agent process uses this home; run dirs are not swept', { lock: file, pid: holder });
+        return null;
+      }
+      // Stale: its process is gone (a crash), or it names this process without being held here.
+      await rm(file, { force: true });
+    }
+  } catch (e) {
+    logger.warn('could not take the agent lock; run dirs are not swept', { lock: file, error: e instanceof Error ? e.message : String(e) });
+  }
+  return null;
+}
 
 /** An agent connecting one machine's runtimes to one or more hubs. Throws if two sites share a `siteKey`. */
 export function createAgent(opts: AgentOptions): Agent {
@@ -87,17 +154,23 @@ export function createAgent(opts: AgentOptions): Agent {
       }),
   );
   let starting: Promise<void> | undefined;
+  let releaseLock: (() => Promise<void>) | null = null;
   return {
     start() {
       starting ??= (async () => {
         await registry.load();
-        await Promise.all(links.map((l) => l.start()));
+        releaseLock = await takeAgentLock(home, logger);
+        const sweepRuns = releaseLock !== null;
+        await Promise.all(links.map((l) => l.start({ sweepRuns })));
       })();
       return starting;
     },
     async stop() {
       await starting?.catch(() => {});
       await Promise.all(links.map((l) => l.stop()));
+      const release = releaseLock;
+      releaseLock = null;
+      await release?.();
     },
     status: () => links.map((l) => l.status()),
     runtimes: () => registry.describe(),

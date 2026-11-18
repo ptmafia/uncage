@@ -25,7 +25,7 @@ import type {
   RuntimeProbe,
   SpawnSpec,
 } from '@uncage/protocol';
-import { KILL_GRACE_MS, LINGER_KILL_MS, killTreeAfter, resolveCommand, waitExit } from '@uncage/protocol/node';
+import { KILL_GRACE_MS, LINGER_KILL_MS, STOP_WAIT_MS, killTreeAfter, resolveCommand, waitExit } from '@uncage/protocol/node';
 import { CANCELLED, NO_ALLOW_ONCE_WARNING, permissionDecision, toPermissionResponse } from './approvals.js';
 import { siteMcpServer } from './bridge.js';
 import { createAcpMapper, runFailed, withExtensions } from './map.js';
@@ -653,11 +653,15 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
       }
     } finally {
       ctx.signal.removeEventListener('abort', onAbort);
-      // Aborted, or the consumer stopped early: stop the agent and wait for it to exit (killed after
-      // `KILL_GRACE_MS`), so the run ends only once its backend is gone.
       if (!ended) {
+        // Aborted, or the consumer stopped early: stop the agent and wait for it to exit (SIGTERM
+        // after `KILL_GRACE_MS`, SIGKILL after another), so the run ends only once its backend is gone.
         stop();
-        await waitExit(agent.child, KILL_GRACE_MS + 1000);
+        await waitExit(agent.child, STOP_WAIT_MS);
+      } else {
+        // Ended: stdin is closed and the agent exits by itself; the run ends once it did (killed
+        // after lingering `lingerKillMs`).
+        await waitExit(agent.child, lingerKillMs + KILL_GRACE_MS + 1000);
       }
     }
   }

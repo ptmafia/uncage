@@ -1,4 +1,5 @@
-import { mkdtemp } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHub, hashToken, type Hub, type HubStore } from '@uncage/hub';
@@ -252,6 +253,32 @@ describe('SiteLink', () => {
     await new Promise((r) => setTimeout(r, 300));
     expect(rt.calls).toBe(1);
     expect(l2.status().activeRuns).toBe(0);
+  });
+
+  it('start sweeps run scratch dirs left by a crash', async () => {
+    const th = await startHub();
+    const home = await newHome();
+    const runs = join(siteDir(home, siteKey(HUB_URL)), 'runs');
+    await mkdir(join(runs, 'left-by-crash', 'nested'), { recursive: true });
+    await writeFile(join(runs, 'left-by-crash', 'nested', 'f.txt'), 'x');
+    const rt = scripted(chatty);
+    const l = link(th, home, await registryOf(rt));
+    await l.start({ sweepRuns: true });
+    expect(existsSync(join(runs, 'left-by-crash'))).toBe(false);
+    // Runs still work afterwards (the environment makes the runs dir again).
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+  });
+
+  it('start without sweepRuns leaves run dirs alone (another agent may own them)', async () => {
+    const th = await startHub();
+    const home = await newHome();
+    const runs = join(siteDir(home, siteKey(HUB_URL)), 'runs');
+    await mkdir(join(runs, 'someone-elses'), { recursive: true });
+    const l = link(th, home, await registryOf(scripted(chatty)));
+    await l.start();
+    expect(existsSync(join(runs, 'someone-elses'))).toBe(true);
   });
 
   it('reports queued while the hub is down are delivered after restart', async () => {

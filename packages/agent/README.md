@@ -71,8 +71,13 @@ it; no `commandResult` is sent.
 
 If the agent restarts while runs were active, each one is reported `run.incomplete` with reason
 `agent_restarted`; on `agent.stop()` active runs end `run.incomplete` with `agent_stopped`, and
-`stop()` resolves only after each run's runtime has ended (at most 5 s per run) and its scratch dir
-is removed.
+`stop()` resolves only after each run's runtime has ended (at most `STOP_WAIT_MS`, 7 s, per run,
+also for a run that already ended and whose backend still lingers) and its scratch dir is removed.
+
+`agent.start()` takes `<home>/.uncage/agent.lock` (a pid file; one whose process is gone is taken
+over) and releases it on `stop()`. Only while holding it does each site link remove the run scratch
+dirs a crashed process left under `<home>/.uncage/sites/<siteKey>/runs/`, before it accepts any
+command; when another live agent holds the lock, nothing is swept.
 
 Command ids from the hub (`sessionId`, `runId`, `approvalId`, `toolCallId`) must be letters,
 digits, `_` and `-` (1–128 characters, `ID_PATTERN` in `@uncage/protocol`); any other id answers
@@ -190,7 +195,16 @@ over 16 KiB are dropped with one `system.warning`, and a runtime that ends witho
 throws fails `runtime_error`. On cancel the runtime's signal aborts; a runtime that ignores it is cut
 off after the cancel grace and reported `run.cancelled`. After `run.ended` the host keeps reading
 (and dropping) the runtime's events for at most 10 s, then asks it to return. A run's cleanup waits
-for its runtime to end, at most 5 s.
+for its runtime to end (the adapters end their iterable only once the backend process has exited):
+at most `LINGER_KILL_MS + STOP_WAIT_MS` (17 s) when the runtime reported the end itself, at most
+`STOP_WAIT_MS` (7 s) for a cancelled or stopped run. The next run of the same session waits (at most
+`STOP_WAIT_MS`) for the previous run's runtime to end before it prepares, so it never resumes a
+native session the old backend is still writing.
+
+Each run writes one audit entry `run.started` (`decision: info`, `detail: { runtime, isolation }`)
+with the isolation of its prepared environment (`PreparedExec.isolation`). The isolation in
+`hello.runtimes` is a forecast (`RunEnvironment.isolation`); a run whose prepared isolation differs
+reports `system.warning` `isolation_changed`.
 
 ## Grants
 

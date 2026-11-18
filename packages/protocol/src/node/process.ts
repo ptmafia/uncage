@@ -6,6 +6,11 @@ import { isCmdLine, systemTool } from './exe.js';
 export const KILL_GRACE_MS = 3_000;
 /** After a run's terminal event: how long a backend may linger before its tree is killed. */
 export const LINGER_KILL_MS = 10_000;
+/**
+ * On abort: the longest anyone waits for a backend to be gone. Adapters interrupt, SIGTERM after
+ * `KILL_GRACE_MS` and SIGKILL after another `KILL_GRACE_MS`, plus 1 s for the exit to arrive.
+ */
+export const STOP_WAIT_MS = 2 * KILL_GRACE_MS + 1_000;
 
 /**
  * Starts a run's backend: `wrap(spec)` when a wrapper (the OS sandbox) is set, else `spec`, with
