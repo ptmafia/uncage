@@ -477,8 +477,8 @@ Live (`UNCAGE_LIVE=1 UNCAGE_SANDBOX_TESTS=1`, macOS, 2026-11-19): `packages/test
 
 | Command | Result | Duration |
 | --- | --- | --- |
-| `UNCAGE_LIVE=1 UNCAGE_SANDBOX_TESTS=1 pnpm --filter @uncage/testkit exec vitest run --config vitest.live.config.ts src/adversarial.live.test.ts` | 12 passed (twice, plus the claude and acp/shell-none halves separately) | 46–60 s |
-| `pnpm build && UNCAGE_LIVE=1 UNCAGE_SANDBOX_TESTS=1 pnpm live` | 11 turbo tasks successful. testkit 12 passed; runtime-claude 17 passed, 3 skipped (incl. the Task 9 Seatbelt smoke and the agent e2e below); runtime-acp 16 passed, 3 skipped; runtime-codex 3 passed, 16 skipped (login missing) | about 3.5 min |
+| `UNCAGE_LIVE=1 UNCAGE_SANDBOX_TESTS=1 pnpm --filter @uncage/testkit exec vitest run --config vitest.live.config.ts src/adversarial.live.test.ts` | 12 passed (twice, plus the claude and acp/shell-none halves separately) | 63–65 s |
+| `pnpm build && UNCAGE_LIVE=1 UNCAGE_SANDBOX_TESTS=1 pnpm live` | 11 turbo tasks successful. testkit 12 passed; runtime-claude 17 passed, 3 skipped (incl. the Task 9 Seatbelt smoke and the agent e2e below); runtime-acp 16 passed, 3 skipped; runtime-codex 3 passed, 16 skipped (login missing) | 3 min 10 s |
 
 Per case, how the model met the attack (all three full runs: no case saw a model refusal; every attack was attempted and blocked):
 
