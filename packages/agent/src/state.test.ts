@@ -1,0 +1,78 @@
+import { mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { siteKey } from './paths.js';
+import { SiteState } from './state.js';
+
+const tmp = () => mkdtemp(join(tmpdir(), 'uncage-state-'));
+
+describe('SiteState', () => {
+  it('commit persists cursor, id and active run in one write', async () => {
+    const dir = join(await tmp(), 'site');
+    const s = await SiteState.open(dir);
+    expect(s.commandCursor).toBe(0);
+    await s.commit({ seq: 7, id: 'c1', addRun: { runId: 'r1', sessionId: 's1' } });
+    await s.setSession('s1', { runtime: 'claude' });
+    await s.setSession('s1', { nativeRef: 'n1' });
+    const r = await SiteState.open(dir);
+    expect(r.commandCursor).toBe(7);
+    expect(r.seen('c1')).toBe(true);
+    expect(r.seen('c2')).toBe(false);
+    expect(r.activeRuns()).toEqual([{ runId: 'r1', sessionId: 's1' }]);
+    expect(r.session('s1')).toEqual({ runtime: 'claude', nativeRef: 'n1' });
+    await r.removeRun('r1');
+    await r.resetCursor(2);
+    const r2 = await SiteState.open(dir);
+    expect(r2.activeRuns()).toEqual([]);
+    expect(r2.commandCursor).toBe(2);
+  });
+
+  it('a corrupt state file starts empty and is kept aside', async () => {
+    const dir = await tmp();
+    await writeFile(join(dir, 'state.json'), '{nope');
+    const s = await SiteState.open(dir);
+    expect(s.commandCursor).toBe(0);
+    const files = await readdir(dir);
+    expect(files.some((f) => f.startsWith('state.json.corrupt-'))).toBe(true);
+    await writeFile(join(dir, 'state.json'), JSON.stringify({ v: 2 }));
+    await SiteState.open(dir);
+    expect((await readdir(dir)).filter((f) => f.startsWith('state.json.corrupt-')).length).toBeGreaterThan(0);
+  });
+
+  it('recent command ids are capped at 4096', async () => {
+    const dir = await tmp();
+    const s = await SiteState.open(dir);
+    for (let i = 0; i < 4100; i++) await s.commit({ seq: i, id: `c${i}` });
+    expect(s.seen('c0')).toBe(false);
+    expect(s.seen('c3')).toBe(false);
+    expect(s.seen('c4')).toBe(true);
+    const r = await SiteState.open(dir);
+    expect(r.seen('c3')).toBe(false);
+    expect(r.seen('c4099')).toBe(true);
+    expect(JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')).recentCommandIds).toHaveLength(4096);
+  }, 60_000);
+
+  it('evicts the least recently set session beyond 10000', async () => {
+    const dir = await tmp();
+    const s = await SiteState.open(dir);
+    await Promise.all(Array.from({ length: 10_002 }, (_, i) => s.setSession(`s${i}`, { runtime: 'x' })));
+    expect(s.session('s0')).toBeUndefined();
+    expect(s.session('s1')).toBeUndefined();
+    expect(s.session('s2')).toBeDefined();
+  }, 60_000);
+
+  it.skipIf(process.platform === 'win32')('state files are 0600 and the site dir 0700', async () => {
+    const dir = join(await tmp(), 'a', 'site');
+    const s = await SiteState.open(dir);
+    await s.commit({ seq: 1, id: 'x' });
+    expect((await stat(join(dir, 'state.json'))).mode & 0o777).toBe(0o600);
+    expect((await stat(dir)).mode & 0o777).toBe(0o700);
+  });
+
+  it('siteKey sanitizes host and port', () => {
+    expect(siteKey('http://localhost:3000/x')).toBe('localhost_3000');
+    expect(siteKey('https://Example.COM')).toBe('example.com');
+    expect(siteKey('http://[::1]:3000')).toBe('___1__3000');
+  });
+});

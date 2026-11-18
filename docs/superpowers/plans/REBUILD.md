@@ -1,13 +1,13 @@
 # Rebuild: which phase brings each package back
 
-On `design/1.0` the pnpm workspace contains only `protocol`, `hub` and `testkit`. Everything else stays on disk untouched but is outside `pnpm-workspace.yaml` until its phase. Old 0.4 code stays on `main` and in history; later phases port from there.
+On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit` and (from phase 2) `agent`. Everything else stays on disk untouched but is outside `pnpm-workspace.yaml` until its phase. Old 0.4 code stays on `main` and in history; later phases port from there.
 
 | Package / app | Phase |
 | --- | --- |
 | `packages/protocol` | 1 (rebuilt) |
 | `packages/hub` | 1 (rebuilt) |
 | `packages/testkit` | 1 (rebuilt) |
-| `packages/agent` | 2 |
+| `packages/agent` | 2 (back on design/1.0; `@uncage/testkit` depends on `@uncage/agent`, so contracts and e2e run in testkit) |
 | `packages/runtime-claude` | 3 |
 | `packages/runtime-codex` | 3 |
 | `packages/runtime-acp` | 3 |

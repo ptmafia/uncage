@@ -1,0 +1,86 @@
+import { appendFile, chmod, readFile, rename, stat } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { ensureDir } from './fsutil.js';
+
+/** One audited command or runtime action. Never contains prompt text or tool inputs (lengths only). */
+export type AuditEntry = {
+  at: string;
+  site: string;
+  sessionId?: string;
+  runId?: string;
+  action: string;
+  grantRef: string | null;
+  decision: 'allow' | 'deny' | 'info';
+  detail?: Record<string, string | number | boolean | null>;
+};
+
+/** Append-only JSONL audit log; at `maxBytes` the file moves to `<file>.1` (one generation kept). */
+export class AuditLog {
+  private readonly maxBytes: number;
+  private readonly now: () => Date;
+  private readonly onError: (e: unknown) => void;
+  private chain: Promise<void> = Promise.resolve();
+  private size: number | undefined;
+
+  constructor(
+    private readonly file: string,
+    private readonly site: string,
+    opts: { maxBytes?: number; now?: () => Date; onError?: (e: unknown) => void } = {},
+  ) {
+    this.maxBytes = opts.maxBytes ?? 10 * 1024 * 1024;
+    this.now = opts.now ?? (() => new Date());
+    this.onError = opts.onError ?? (() => {});
+  }
+
+  /** Queue an entry. Write failures go to `onError`; this never rejects. */
+  append(e: Omit<AuditEntry, 'at' | 'site'>): Promise<void> {
+    const line = `${JSON.stringify({ at: this.now().toISOString(), site: this.site, ...e })}\n`;
+    const run = this.chain.then(async () => {
+      try {
+        await ensureDir(dirname(this.file));
+        if (this.size === undefined) {
+          this.size = await stat(this.file).then((s) => s.size, () => 0);
+        }
+        const bytes = Buffer.byteLength(line);
+        if (this.size > 0 && this.size + bytes > this.maxBytes) {
+          await rename(this.file, `${this.file}.1`);
+          this.size = 0;
+        }
+        await appendFile(this.file, line, { mode: 0o600 });
+        if (process.platform !== 'win32' && this.size === 0) await chmod(this.file, 0o600);
+        this.size += bytes;
+      } catch (err) {
+        this.size = undefined;
+        this.onError(err);
+      }
+    });
+    this.chain = run;
+    return run;
+  }
+
+  /** Resolve once every queued entry is written. */
+  flush(): Promise<void> {
+    return this.chain;
+  }
+}
+
+/** Read an audit file; unparsable lines (e.g. a torn last line) are skipped, a missing file gives `[]`. */
+export async function readAudit(file: string): Promise<AuditEntry[]> {
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw e;
+  }
+  const out: AuditEntry[] = [];
+  for (const line of raw.split('\n')) {
+    if (!line) continue;
+    try {
+      out.push(JSON.parse(line) as AuditEntry);
+    } catch {
+      /* skip */
+    }
+  }
+  return out;
+}

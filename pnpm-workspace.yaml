@@ -1,4 +1,5 @@
 packages:
   - 'packages/protocol'
   - 'packages/hub'
+  - 'packages/agent'
   - 'packages/testkit'

@@ -1,7 +1,7 @@
 {
   "name": "@uncage/agent",
-  "version": "0.4.0",
-  "description": "Uncage agent: the Connected Mode daemon on the user's machine. Dials out to one or more website hubs and runs their sessions through @uncage/core",
+  "version": "1.0.0-next.0",
+  "description": "Uncage 1.0 agent: runs your local coding agents and connects them to an Uncage hub",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -21,26 +21,19 @@
   },
   "scripts": {
     "build": "tsup",
-    "test": "vitest run",
+    "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
     "lint": "eslint ."
   },
   "dependencies": {
-    "@uncage/core": "workspace:^",
     "@uncage/protocol": "workspace:^",
-    "pino": "^10.4.0",
     "ws": "^8.18.3",
-    "yaml": "^2.8.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/ioredis-mock": "^8.2.8",
+    "@electric-sql/pglite": "^0.5.15",
     "@types/ws": "^8.18.1",
-    "@uncage/hub": "workspace:*",
-    "@uncage/runtime-acp": "workspace:*",
-    "@uncage/testkit": "workspace:*",
-    "ioredis": "^5.11.1",
-    "ioredis-mock": "^8.13.1"
+    "@uncage/hub": "workspace:^"
   },
   "license": "MIT",
   "repository": {
@@ -51,9 +44,7 @@
   "keywords": [
     "uncage",
     "agent",
-    "ai-agent",
-    "daemon",
-    "claude-code"
+    "ai-agent"
   ],
   "publishConfig": {
     "access": "public"
