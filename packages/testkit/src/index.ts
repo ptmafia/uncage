@@ -17,3 +17,4 @@ export {
 } from './fake-agent.js';
 export { startNodeHub, type NodeHub, type NodeHubServerOptions } from './node-hub.js';
 export { transportContract, type TransportTarget } from './transport-contract.js';
+export { fakeRuntime, fakeRuntimeSource, type FakeRuntime, type FakeRuntimeStep } from './fake-runtime.js';
