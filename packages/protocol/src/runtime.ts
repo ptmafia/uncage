@@ -101,13 +101,19 @@ export function parseRuntimeEvent(raw: unknown): Decoded<RuntimeEvent> {
   return decodeTolerant<RuntimeEvent>(raw, 'type', RuntimeEventSchemas as unknown as Record<string, z.ZodType<RuntimeEvent>>);
 }
 
-/** What a runtime asks the user (through `RuntimeHost`: guard + audit, I4) before acting. */
+/**
+ * What a runtime asks the user (through `RuntimeHost`: guard + audit, I4) before acting. `host` /
+ * `url` name a network target (a network approval, a web fetch) so a grant-backed guard can check it
+ * against the site's network allowlist; adapters set them when they know it (optional).
+ */
 export type ApprovalRequest = {
   toolId?: string;
   kind: ToolKind;
   title: string;
   command?: string;
   path?: string;
+  host?: string;
+  url?: string;
   description?: string;
   extensions?: Extensions;
 };
@@ -209,6 +215,11 @@ export interface RunContext {
  * Static facts about a runtime. `stateEnv` is the env var that relocates native state
  * (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`); `credentialEnv` lists env vars carrying a login usable from
  * an isolated state dir; `modelHosts` lists the model API hosts the proxy must let through.
+ *
+ * The optional path lists are for the OS sandbox profile (phase 4), which must allow exactly them
+ * (`~` stands for the user's home): `credentialPaths` the runtime reads its login from (e.g.
+ * `~/.codex/auth.json`), `installPaths` its executable or install dir, `sharedStatePaths` its
+ * default state dir used in `shared` isolation (e.g. `~/.claude`).
  */
 export type RuntimeMeta = {
   id: string;
@@ -217,11 +228,17 @@ export type RuntimeMeta = {
   credentialEnv: string[];
   requiredEnv: string[];
   modelHosts: string[];
+  credentialPaths?: string[];
+  installPaths?: string[];
+  sharedStatePaths?: string[];
 };
 
 export type RuntimeProbe = { available: boolean; version?: string; login: 'ok' | 'missing' | 'unknown'; reason?: string; hint?: string };
 
-/** The native mode a tier maps to. `exact: false`: mapped to a stricter native mode (§7.4). */
+/**
+ * The native mode a tier maps to. `exact: false`: mapped to a stricter native mode (§7.4), or the
+ * backend's own rules (user config, MCP servers, exec policy) may let it act without asking.
+ */
 export type PermissionMapping = { native: string; exact: boolean };
 
 /**

@@ -173,3 +173,16 @@ export function killTreeAfter(child: ChildProcess, ms: number): void {
     reapGroup(child);
   });
 }
+
+/** Resolves once `child` has exited, or after `ms` (never rejects; the timer never keeps the process alive). */
+export function waitExit(child: ChildProcess, ms: number): Promise<void> {
+  if (exited(child)) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref();
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
