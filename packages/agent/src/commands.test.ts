@@ -174,6 +174,20 @@ describe('processCommand', () => {
     expect((await t.auditEntries()).map((e) => e.action)).toEqual(['command.createSession', 'command.startRun']);
   });
 
+  it('a path-like runId or sessionId answers invalid_request and never launches', async () => {
+    const t = await setup();
+    await t.run('startRun', { ...startArgs, runId: '../../..' });
+    await t.run('startRun', { ...startArgs, sessionId: '../x' });
+    await t.run('cancelRun', { runId: '..' });
+    expect(t.results()).toMatchObject([
+      { commandId: 'c1', ok: false, error: { code: 'invalid_request' } },
+      { commandId: 'c2', ok: false, error: { code: 'invalid_request' } },
+      { commandId: 'c3', ok: false, error: { code: 'invalid_request' } },
+    ]);
+    expect(t.fake.inputs).toHaveLength(0);
+    expect(t.state.commandCursor).toBe(3);
+  });
+
   it('updateSettings merges settings and grantUpdate reaches the guard', async () => {
     const updates: unknown[] = [];
     const guard: GrantGuard = { check: () => ({ allow: true, grantRef: null }), update: async (_s, a) => void updates.push(a) };

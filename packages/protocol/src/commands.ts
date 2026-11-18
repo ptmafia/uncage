@@ -19,11 +19,18 @@ export type CommandOp =
  */
 export type Command = { seq: number; id: string; op: string; args: unknown; at: string; stale?: true };
 
+/**
+ * An id the hub hands the agent (session, run, approval, tool call): letters, digits, `_` and `-`,
+ * 1–128 characters. The agent may use ids in names and paths, so nothing else is accepted.
+ */
+export const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+export const IdSchema = z.string().regex(ID_PATTERN);
+
 export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
-  createSession: z.looseObject({ sessionId: z.string(), runtime: z.string(), title: z.string().optional() }),
+  createSession: z.looseObject({ sessionId: IdSchema, runtime: z.string(), title: z.string().optional() }),
   startRun: z.looseObject({
-    sessionId: z.string(),
-    runId: z.string(),
+    sessionId: IdSchema,
+    runId: IdSchema,
     prompt: z.string(),
     permission: z.enum(RUN_PERMISSIONS),
     tools: z.array(ToolDescriptorSchema),
@@ -33,15 +40,15 @@ export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
     /** The site's skills for this run. */
     skills: z.array(SkillSpecSchema).max(64).default([]),
   }),
-  cancelRun: z.looseObject({ runId: z.string() }),
-  decide: z.looseObject({ approvalId: z.string(), decision: z.enum(['allow', 'deny']) }),
+  cancelRun: z.looseObject({ runId: IdSchema }),
+  decide: z.looseObject({ approvalId: IdSchema, decision: z.enum(['allow', 'deny']) }),
   toolResult: z.looseObject({
-    toolCallId: z.string(),
+    toolCallId: IdSchema,
     ok: z.boolean(),
     result: z.unknown().optional(),
     error: ErrorBodySchema.optional(),
   }),
-  updateSettings: z.looseObject({ sessionId: z.string(), settings: z.record(z.string(), z.unknown()) }),
+  updateSettings: z.looseObject({ sessionId: IdSchema, settings: z.record(z.string(), z.unknown()) }),
   // Placeholders until phase 4.
   grantUpdate: z.looseObject({}),
   revoke: z.looseObject({}),

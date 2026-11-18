@@ -53,3 +53,18 @@ describe('CommandArgsSchemas.startRun runtime and settings', () => {
     expect(CommandArgsSchemas.startRun.safeParse({ ...startRun, settings: 'x' }).success).toBe(false);
   });
 });
+
+describe('CommandArgsSchemas ids', () => {
+  it('accept hub-style ids and refuse path-like or oversized ids', () => {
+    expect(CommandArgsSchemas.startRun.safeParse({ ...startRun, runId: 'run_AbC9-x' }).success).toBe(true);
+    for (const bad of ['', '..', '../../..', 'a/b', 'a\\b', '/etc', 'a.b', 'x'.repeat(129)]) {
+      expect(CommandArgsSchemas.startRun.safeParse({ ...startRun, runId: bad }).success, bad).toBe(false);
+      expect(CommandArgsSchemas.startRun.safeParse({ ...startRun, sessionId: bad }).success, bad).toBe(false);
+      expect(CommandArgsSchemas.cancelRun.safeParse({ runId: bad }).success, bad).toBe(false);
+      expect(CommandArgsSchemas.decide.safeParse({ approvalId: bad, decision: 'allow' }).success, bad).toBe(false);
+      expect(CommandArgsSchemas.toolResult.safeParse({ toolCallId: bad, ok: true }).success, bad).toBe(false);
+      expect(CommandArgsSchemas.createSession.safeParse({ sessionId: bad, runtime: 'x' }).success, bad).toBe(false);
+      expect(CommandArgsSchemas.updateSettings.safeParse({ sessionId: bad, settings: {} }).success, bad).toBe(false);
+    }
+  });
+});
