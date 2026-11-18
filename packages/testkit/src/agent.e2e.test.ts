@@ -19,7 +19,7 @@ import { defineTool } from '@uncage/hub';
 import type { HubEvent } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { fakeRuntime, fakeRuntimeSource, type FakeRuntimeStep } from './fake-runtime.js';
+import { FAKE_CAPABILITIES, fakeRuntime, fakeRuntimeSource, type FakeRuntimeStep } from './fake-runtime.js';
 import { startNodeHub, type NodeHub } from './node-hub.js';
 
 const USER = 'u1';
@@ -29,8 +29,10 @@ const WAIT = { timeout: 5_000, interval: 20 };
 type SessionView = { id: string; status: string; lastSeq: number };
 
 const delta = (chunkIndex: number, text = `chunk ${chunkIndex} `): FakeRuntimeStep => ({
-  emit: { type: 'message.delta', payload: { messageId: 'msg_1', chunkIndex, text } },
+  emit: { type: 'message.delta', messageId: 'msg_1', text },
 });
+const started: FakeRuntimeStep = { emit: { type: 'message.started', messageId: 'msg_1' } };
+const completed = (text: string): FakeRuntimeStep => ({ emit: { type: 'message.completed', messageId: 'msg_1', text } });
 
 describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (transport) => {
   let home: string;
@@ -139,11 +141,12 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
     const echo = vi.fn(async (input: { text: string }) => ({ echoed: input.text }));
     const rt = fakeRuntime({
       script: () => [
-        { emit: { type: 'message.started', payload: { messageId: 'msg_1', role: 'assistant' } } },
+        started,
         delta(0, 'Echoing '),
-        { approval: 'Call echo?' },
+        { approval: { kind: 'site', title: 'Call echo?', command: 'echo({"text":"hello"})' } },
         { tool: 'echo', input: { text: 'hello' } },
-        { emit: { type: 'message.completed', payload: { messageId: 'msg_1', text: 'Echoing hello' } } },
+        completed('Echoing hello'),
+        { end: 'completed' },
       ],
     });
     const s = await setup({ runtimes: [fakeRuntimeSource(rt)], echo });
@@ -169,7 +172,7 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
 
     expect(rt.runs).toHaveLength(1);
     expect(rt.runs[0]).toMatchObject({ sessionId: session.id, runId, prompt: 'echo hello' });
-    expect(rt.runs[0]!.tools.map((t) => t.name)).toEqual(['echo']);
+    expect(rt.runs[0]!.siteTools.tools.map((t) => t.name)).toEqual(['echo']);
     expect(rt.approvals).toEqual(['allow']);
     expect(echo).toHaveBeenCalledTimes(1);
     expect(echo.mock.calls[0]![0]).toEqual({ text: 'hello' });
@@ -195,18 +198,21 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
 
     const audit = await readAudit(s.auditFile);
     const actions = audit.map((e) => e.action);
-    expect(actions).toEqual(expect.arrayContaining(['command.createSession', 'command.startRun', 'tool.echo', 'approval.decide', 'command.toolResult']));
+    expect(actions).toEqual(
+      expect.arrayContaining(['command.createSession', 'command.startRun', 'runtime.site', 'tool.echo', 'approval.decide', 'command.toolResult']),
+    );
     expect(audit.find((e) => e.action === 'command.startRun')).toMatchObject({ runId, sessionId: session.id, decision: 'allow' });
     expect(audit.find((e) => e.action === 'tool.echo')).toMatchObject({ runId, decision: 'allow' });
     expect(audit.find((e) => e.action === 'approval.decide')).toMatchObject({ runId, decision: 'allow' });
     // No prompt text or tool input in the audit log.
     expect(JSON.stringify(audit)).not.toContain('echo hello');
     expect(JSON.stringify(audit)).not.toContain('"hello"');
+    expect(JSON.stringify(audit)).not.toContain('echo({');
   });
 
   it('cancel from the browser ends the run cancelled within 2 s', async () => {
     const rt = fakeRuntime({
-      script: () => [{ emit: { type: 'message.started', payload: { messageId: 'msg_1', role: 'assistant' } } }, { waitForCancel: true }],
+      script: () => [started, { waitForCancel: true }],
     });
     const s = await setup({ runtimes: [fakeRuntimeSource(rt)] });
     const session = await s.createSession('fake');
@@ -247,13 +253,14 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
       Array.from({ length: to - from }, (_, i): FakeRuntimeStep[] => [delta(from + i), { sleepMs: 20 }]).flat();
     const rt = fakeRuntime({
       script: () => [
-        { emit: { type: 'message.started', payload: { messageId: 'msg_1', role: 'assistant' } } },
+        started,
         ...deltas(0, 10),
         { waitFor: () => first },
         ...deltas(10, 20),
         { waitFor: () => second },
         ...deltas(20, CHUNKS),
-        { emit: { type: 'message.completed', payload: { messageId: 'msg_1', text: 'done' } } },
+        completed('done'),
+        { end: 'completed' },
       ],
     });
     const s = await setup({ runtimes: [fakeRuntimeSource(rt)], ...(transport === 'http' && { fetch: lossyFetch }) });
@@ -288,10 +295,10 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
     const gate = new Promise<void>((resolve) => (openGate = resolve));
     const rt = fakeRuntime({
       script: () => [
-        { emit: { type: 'message.started', payload: { messageId: 'msg_1', role: 'assistant' } } },
+        started,
         { waitFor: () => gate },
         ...Array.from({ length: 300 }, (_, i) => delta(i, `${String(i).padStart(4, '0')} ${'x'.repeat(95)}`)),
-        { emit: { type: 'message.completed', payload: { messageId: 'msg_1', text: 'all of it' } } },
+        completed('all of it'),
       ],
     });
     const s = await setup({ runtimes: [fakeRuntimeSource(rt)], outbox: { maxBytes: 8 * 1024 } });
@@ -369,7 +376,7 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
       return fetch(input, init);
     };
     const rt = fakeRuntime({
-      script: () => [{ emit: { type: 'message.completed', payload: { messageId: 'msg_1', text: 'fine' } } }],
+      script: () => [completed('fine')],
     });
     const s = await setup({
       runtimes: [importRuntime('broken', pathToFileURL(brokenFile).href), fakeRuntimeSource(rt)],
@@ -378,7 +385,14 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
 
     const expected = [
       { id: 'broken', available: false, reason: expect.stringContaining('broken runtime: failed at import') },
-      { id: 'fake', available: true, version: expect.any(String) },
+      {
+        id: 'fake',
+        displayName: 'Fake runtime',
+        available: true,
+        version: expect.any(String),
+        login: 'ok',
+        capabilities: FAKE_CAPABILITIES,
+      },
     ];
     expect(s.a.runtimes()).toEqual(expected);
     if (transport === 'http') {
@@ -403,17 +417,19 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
       script: (input) =>
         input.prompt === 'fail'
           ? [{ fail: { code: 'runtime_error', message: 'scripted failure' } }]
-          : [{ throw: 'scripted throw' }],
+          : input.prompt === 'throw'
+            ? [{ throw: 'scripted throw' }]
+            : [{ returnWithoutEnd: true }],
     });
     const s = await setup({ runtimes: [fakeRuntimeSource(rt)] });
     const session = await s.createSession('fake');
-    for (const prompt of ['fail', 'throw']) {
+    for (const prompt of ['fail', 'throw', 'silent']) {
       const runId = await s.startRun(session.id, prompt);
       await s.waitRunState(runId, 'failed');
       const failed = (await s.stored(session.id)).filter((e) => e.type === 'run.failed').at(-1);
       expect(failed?.payload).toMatchObject({ runId, error: { code: 'runtime_error' } });
     }
-    expect(rt.finished).toHaveLength(2);
+    expect(rt.finished).toHaveLength(3);
   });
 
   it('revocation stops the agent', async () => {

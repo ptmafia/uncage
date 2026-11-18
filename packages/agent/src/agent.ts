@@ -1,10 +1,11 @@
 import { homedir, hostname, release } from 'node:os';
+import type { RuntimeInfo } from '@uncage/protocol';
 import pkg from '../package.json' with { type: 'json' };
 import type { GrantGuard } from './grants.js';
 import { silentLogger, type AgentLogger } from './logger.js';
 import { siteKey } from './paths.js';
+import type { RuntimeSource } from './runtime/load.js';
 import { RuntimeRegistry } from './runtime/registry.js';
-import type { RuntimeInfo, RuntimeSource } from './runtime/types.js';
 import { SiteLink, type SiteLinkOptions, type SiteOptions, type SiteStatus } from './site-link.js';
 
 /** This package's version, sent in `hello` by default. */

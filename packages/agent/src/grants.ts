@@ -1,10 +1,12 @@
-import type { RunPermission } from '@uncage/protocol';
+import type { RunPermission, ToolKind } from '@uncage/protocol';
 
 /** An action the agent is about to take on behalf of the hub or a runtime; every one passes the guard (I4). */
 export type GrantAction =
   | { kind: 'command'; op: string; sessionId?: string; runId?: string; runtime?: string; permission?: RunPermission }
   | { kind: 'siteTool'; name: string; sessionId: string; runId: string }
-  | { kind: 'approval'; approvalId: string; decision: 'allow' | 'deny'; sessionId: string; runId: string };
+  | { kind: 'approval'; approvalId: string; decision: 'allow' | 'deny'; sessionId: string; runId: string }
+  /** A runtime asks to act (an approval request): `category` is what the action touches. */
+  | { kind: 'runtimeAction'; category: ToolKind; sessionId: string; runId: string; runtime: string };
 
 /** The guard's answer. `grantRef` names the grant that decided it (`null` when none applies). */
 export type GrantDecision =

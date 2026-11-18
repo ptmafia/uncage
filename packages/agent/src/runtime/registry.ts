@@ -1,11 +1,12 @@
+import { RuntimeCapabilitiesSchema, type Runtime, type RuntimeCapabilities, type RuntimeInfo } from '@uncage/protocol';
 import { silentLogger, type AgentLogger } from '../logger.js';
-import type { HostedRuntime, RuntimeInfo, RuntimeSource } from './types.js';
+import type { RuntimeSource } from './load.js';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
-/** Longest runtime `reason` kept: it travels in the hello body, which the hub caps (64 KiB). */
+/** Longest runtime `reason` (and `hint`) kept: it travels in the hello body, which the hub caps (64 KiB). */
 export const MAX_REASON_CHARS = 512;
 
-type Entry = { info: RuntimeInfo; runtime?: HostedRuntime };
+type Entry = { info: RuntimeInfo; runtime?: Runtime; caps?: RuntimeCapabilities };
 
 const clip = (s: string): string => (s.length > MAX_REASON_CHARS ? `${s.slice(0, MAX_REASON_CHARS - 3)}...` : s);
 const reasonOf = (e: unknown): string => clip(e instanceof Error ? e.message : String(e));
@@ -20,12 +21,11 @@ function within<T>(p: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
- * Phase-2 internal runtime interface (unstable; its runtime seam is replaced by the protocol
- * `Runtime` contract in phase 3).
- *
- * The runtimes this agent can host. Each source is loaded and probed in isolation (§7.3): a throw
- * from `load` or `probe`, a timeout, or `available: false` marks only that runtime unavailable,
- * with a `reason`. A second source with an id already seen is unavailable and never loaded.
+ * The runtimes this agent can host. Each source is loaded, probed and asked for its capabilities in
+ * isolation (§7.3), each step bounded by the timeout: a throw, a timeout, `available: false`, a
+ * `meta.id` other than the source's id (`id mismatch`) or capabilities that fail the protocol schema
+ * (`invalid capabilities: <first issue>`) mark only that runtime unavailable, with a `reason`. A
+ * second source with an id already seen is unavailable and never loaded.
  */
 export class RuntimeRegistry {
   private entries: Entry[] = [];
@@ -41,7 +41,7 @@ export class RuntimeRegistry {
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
-  /** Load and probe every source concurrently (each bounded by the timeout). Never rejects. */
+  /** Load, probe and read the capabilities of every source concurrently. Never rejects. */
   async load(): Promise<void> {
     const seen = new Set<string>();
     this.entries = await Promise.all(
@@ -52,20 +52,9 @@ export class RuntimeRegistry {
         }
         seen.add(s.id);
         try {
-          const runtime = await within(
-            Promise.resolve().then(() => s.load()),
-            this.timeoutMs,
-          );
-          const probe = await within(
-            Promise.resolve().then(() => runtime.probe()),
-            this.timeoutMs,
-          );
-          const info: RuntimeInfo = { id: s.id, available: probe.available === true };
-          if (probe.version !== undefined) info.version = clip(String(probe.version));
-          if (!info.available) info.reason = clip(String(probe.reason ?? 'unavailable'));
-          else if (probe.reason !== undefined) info.reason = clip(String(probe.reason));
-          this.logger.info('runtime: loaded', { runtime: s.id, available: info.available, reason: info.reason });
-          return info.available ? { info, runtime } : { info };
+          const entry = await this.loadOne(s);
+          this.logger.info('runtime: loaded', { runtime: s.id, available: entry.info.available, reason: entry.info.reason });
+          return entry;
         } catch (e) {
           const reason = reasonOf(e);
           this.logger.warn('runtime: unavailable', { runtime: s.id, reason });
@@ -75,9 +64,34 @@ export class RuntimeRegistry {
     );
   }
 
-  /** The loaded, available runtime with this id. */
-  get(id: string): HostedRuntime | undefined {
-    return this.entries.find((e) => e.info.id === id && e.runtime)?.runtime;
+  private async loadOne(s: RuntimeSource): Promise<Entry> {
+    const step = <T>(f: () => T | Promise<T>): Promise<T> => within(Promise.resolve().then(f), this.timeoutMs);
+    const runtime = await step(() => s.load());
+    if (runtime.meta.id !== s.id) throw new Error(`id mismatch: the runtime says "${clip(String(runtime.meta.id))}"`);
+    const probe = await step(() => runtime.probe());
+    const info: RuntimeInfo = { id: s.id, available: probe.available === true };
+    if (typeof runtime.meta.displayName === 'string') info.displayName = clip(runtime.meta.displayName);
+    if (probe.version !== undefined) info.version = clip(String(probe.version));
+    if (probe.login !== undefined) info.login = probe.login;
+    if (!info.available) info.reason = clip(String(probe.reason ?? 'unavailable'));
+    else if (probe.reason !== undefined) info.reason = clip(String(probe.reason));
+    if (probe.hint !== undefined) info.hint = clip(String(probe.hint));
+    if (!info.available) return { info };
+    const raw = await step(() => runtime.capabilities());
+    const parsed = RuntimeCapabilitiesSchema.safeParse(raw);
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const where = issue && issue.path.length > 0 ? `${issue.path.join('.')}: ` : '';
+      throw new Error(`invalid capabilities: ${where}${issue?.message ?? 'unknown issue'}`);
+    }
+    const caps = parsed.data as RuntimeCapabilities;
+    return { info: { ...info, capabilities: caps }, runtime, caps };
+  }
+
+  /** The loaded, available runtime with this id, with its validated capabilities. */
+  get(id: string): { runtime: Runtime; caps: RuntimeCapabilities } | undefined {
+    const e = this.entries.find((x) => x.info.id === id && x.runtime);
+    return e?.runtime && e.caps ? { runtime: e.runtime, caps: e.caps } : undefined;
   }
 
   /** Every source's status, in source order. */

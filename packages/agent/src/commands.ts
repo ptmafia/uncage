@@ -1,4 +1,12 @@
-import { CommandArgsSchemas, type Command, type CommandOp, type ErrorBody, type RunPermission, type ToolDescriptor } from '@uncage/protocol';
+import {
+  CommandArgsSchemas,
+  type Command,
+  type CommandOp,
+  type ErrorBody,
+  type RunPermission,
+  type SkillSpec,
+  type ToolDescriptor,
+} from '@uncage/protocol';
 import { jsonBytes, type AuditLog } from './audit.js';
 import type { GrantGuard } from './grants.js';
 import type { AgentLogger } from './logger.js';
@@ -26,6 +34,7 @@ type Args = {
     tools: ToolDescriptor[];
     runtime?: string;
     settings?: Record<string, unknown>;
+    skills: SkillSpec[];
   };
   cancelRun: { runId: string };
   decide: { approvalId: string; decision: 'allow' | 'deny' };
@@ -157,6 +166,7 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
         tools: a.tools,
         runtime,
         settings: a.settings ?? ref?.settings ?? {},
+        skills: a.skills,
       });
       if (!started.ok) {
         await answer(false, started.error);

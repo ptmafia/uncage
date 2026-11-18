@@ -3,14 +3,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHub, hashToken, type Hub, type HubStore } from '@uncage/hub';
 import { pgliteHubStore } from '@uncage/hub/node';
-import type { HubEvent } from '@uncage/protocol';
+import type { HubEvent, RunContext, RunInput, Runtime, RuntimeEvent } from '@uncage/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createAgent } from './agent.js';
 import { readAudit } from './audit.js';
 import { unrestrictedGrantGuard, type GrantGuard } from './grants.js';
 import { siteDir, siteKey } from './paths.js';
 import { RuntimeRegistry } from './runtime/registry.js';
-import type { HostedRuntime, HostRunContext, HostRunInput, HostRuntimeEvent } from './runtime/types.js';
+import { scriptedRuntime, TEST_CAPABILITIES } from './runtime/test-support.js';
 import { SiteLink } from './site-link.js';
 import { SiteState } from './state.js';
 
@@ -114,29 +114,28 @@ async function startHub(): Promise<TestHub> {
   return th;
 }
 
-type Script = (input: HostRunInput, ctx: HostRunContext) => AsyncIterable<HostRuntimeEvent>;
+type Script = (input: RunInput, ctx: RunContext) => AsyncIterable<RuntimeEvent>;
 
-function scripted(script: Script): HostedRuntime & { calls: number } {
-  const rt = {
-    id: 'fake',
-    calls: 0,
-    probe: async () => ({ available: true, version: '1' }),
-    run(input: HostRunInput, ctx: HostRunContext) {
+function scripted(script: Script): Runtime & { calls: number } {
+  const rt = Object.assign(
+    scriptedRuntime('fake', (input, ctx) => {
       rt.calls++;
       return script(input, ctx);
-    },
-  };
+    }),
+    { calls: 0 },
+  );
   return rt;
 }
 
-async function* chatty(): AsyncIterable<HostRuntimeEvent> {
-  yield { type: 'message.started', payload: { messageId: 'm', role: 'assistant' } };
-  for (let i = 0; i < 3; i++) yield { type: 'message.delta', payload: { messageId: 'm', chunkIndex: i, text: `t${i}` } };
-  yield { type: 'message.completed', payload: { messageId: 'm', text: 't0t1t2' } };
+async function* chatty(): AsyncIterable<RuntimeEvent> {
+  yield { type: 'message.started', messageId: 'm' };
+  for (let i = 0; i < 3; i++) yield { type: 'message.delta', messageId: 'm', text: `t${i}` };
+  yield { type: 'message.completed', messageId: 'm', text: 't0t1t2' };
+  yield { type: 'run.ended', outcome: 'completed' };
 }
 
-async function* blocking(_input: HostRunInput, ctx: HostRunContext): AsyncIterable<HostRuntimeEvent> {
-  yield { type: 'message.started', payload: { messageId: 'm', role: 'assistant' } };
+async function* blocking(_input: RunInput, ctx: RunContext): AsyncIterable<RuntimeEvent> {
+  yield { type: 'message.started', messageId: 'm' };
   await new Promise<void>((resolve) => ctx.signal.addEventListener('abort', () => resolve(), { once: true }));
 }
 
@@ -144,8 +143,8 @@ async function newHome(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'uncage-link-'));
 }
 
-async function registryOf(rt: HostedRuntime): Promise<RuntimeRegistry> {
-  const registry = new RuntimeRegistry([{ id: rt.id, load: async () => rt }]);
+async function registryOf(rt: Runtime): Promise<RuntimeRegistry> {
+  const registry = new RuntimeRegistry([{ id: rt.meta.id, load: async () => rt }]);
   await registry.load();
   return registry;
 }
@@ -435,9 +434,10 @@ describe('SiteLink: final review fixes', () => {
     const th = await startHub();
     let big = true;
     const rt = scripted(async function* () {
-      yield { type: 'tool.started', payload: { toolId: 't1', name: 'Bash' } };
-      if (big) yield { type: 'tool.completed', payload: { toolId: 't1', output: 'o'.repeat(5 * 1024 * 1024) } };
-      else yield { type: 'tool.completed', payload: { toolId: 't1', output: 'small' } };
+      yield { type: 'tool.started', toolId: 't1', name: 'Bash', kind: 'shell' };
+      if (big) yield { type: 'tool.completed', toolId: 't1', output: 'o'.repeat(5 * 1024 * 1024) };
+      else yield { type: 'tool.completed', toolId: 't1', output: 'small' };
+      yield { type: 'run.ended', outcome: 'completed' };
     });
     const l = link(th, await newHome(), await registryOf(rt));
     await l.start();
@@ -558,7 +558,9 @@ describe('createAgent', () => {
     });
     closers.push(() => agent.stop());
     await agent.start();
-    expect(agent.runtimes()).toEqual([{ id: 'fake', available: true, version: '1' }]);
+    expect(agent.runtimes()).toEqual([
+      { id: 'fake', displayName: 'fake', available: true, version: '1', login: 'ok', capabilities: TEST_CAPABILITIES },
+    ]);
     const sessionId = await readySession(th);
     const runId = await startRun(th, sessionId);
     await expect.poll(runState(th, runId), poll).toBe('completed');

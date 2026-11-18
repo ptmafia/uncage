@@ -181,6 +181,17 @@ export class SiteState {
     });
   }
 
+  /** Forget a session's native ref (the runtime lost that native session); the next run starts a new one. */
+  clearNativeRef(id: string): Promise<void> {
+    return this.write((d) => {
+      const prev = d.sessions.get(id);
+      if (!prev || prev.nativeRef === undefined) return;
+      const next = { ...prev };
+      delete next.nativeRef;
+      d.sessions.set(id, next);
+    });
+  }
+
   /**
    * Copy-on-write: mutate a copy, persist it (fsynced), and only then make it current. On failure
    * memory stays unchanged and the returned promise rejects. Writes are serialized, one in flight;

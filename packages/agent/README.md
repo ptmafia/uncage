@@ -112,21 +112,22 @@ queued: an event keeps its small payload fields (ids, names; long strings become
 
 ## Audit log
 
-Every command and every runtime action (a site tool call, an approval decision) passes the grant
-guard and is appended to `audit.jsonl` as `{ at, site, sessionId?, runId?, action, grantRef,
-decision, detail? }` with `decision` of `allow`, `deny` or `info`. Entries never contain prompt text
-or tool inputs, only lengths. The file rotates to `audit.jsonl.1` at 10 MiB (one generation kept).
+Every command and every runtime action (a site tool call, an approval request, an approval
+decision) passes the grant guard and is appended to `audit.jsonl` as `{ at, site, sessionId?,
+runId?, action, grantRef, decision, detail? }` with `decision` of `allow`, `deny` or `info`. Entries
+never contain prompt text, tool inputs, commands or paths, only kinds, names, lengths and codes. The file rotates to `audit.jsonl.1` at 10 MiB (one generation kept).
 
 ## Runtimes
 
-`runtimes` is a list of sources `{ id, load() }`. `importRuntime(id, specifier, exportName?)` loads
-a module with `import()`; the export (default `default`) is a runtime or a factory returning one.
-Pass a package name or file URL. Each source is loaded and probed in isolation, with a timeout: one
-that throws, times out or reports `available: false` is marked unavailable with a reason and does not
-affect the others or the agent. The statuses are in `agent.runtimes()` and in `hello`.
-
-The runtime interface in this phase (`HostedRuntime`, `RuntimeSource`, ...) is **unstable**: phase 3
-replaces it with the neutral `Runtime` contract in `@uncage/protocol`.
+`runtimes` is a list of sources `{ id, load() }` that load a `Runtime` (the neutral contract in
+`@uncage/protocol`). `importRuntime(id, specifier, { exportName?, options? })` loads a module with
+`import()`; the export (default `default`) is a runtime or a factory `(options) => runtime` (possibly
+async). Pass a resolved package specifier or a file URL. Each source is loaded, probed and asked for
+its capabilities in isolation, each step with a 15 s timeout: one that throws, times out, reports
+`available: false`, has a `meta.id` other than `id` (`id mismatch`) or declares capabilities that
+fail the protocol schema (`invalid capabilities: …`) is marked unavailable with a reason and does not
+affect the others or the agent. The statuses (with capabilities) are in `agent.runtimes()` and in
+`hello`.
 
 ## Grants
 
@@ -135,15 +136,23 @@ audited and answered with the matching error (a denied `updateSettings` answers 
 { ok: false }`). `cancelRun` is applied first and audited after, never blocked: stopping work is the
 fail-safe direction, and a slow guard does not delay it.
 A site tool call the run was not offered is audited as a deny (`tool.<name>`, code
-`tool_not_offered`) without asking the guard. `unrestrictedGrantGuard()` allows everything and is a
-phase-2 placeholder for tests and development: **it must not be the default of a shipped CLI**.
+`tool_not_offered`) without asking the guard.
+
+A runtime's approval request is checked as `runtime.<kind>` first: a denial answers the runtime
+`deny` and nothing reaches the site. In the `grant` tier an allowed request is answered `allow` at
+once (audited `approval.auto`); otherwise the site gets `approval.requested` and decides. A site tool
+marked `requiresConfirmation` asks the same way before its call; a refusal answers the runtime
+`tool_declined` and the call never reaches the site.
+
+`unrestrictedGrantGuard()` allows everything and is a phase-2 placeholder for tests and development:
+**it must not be the default of a shipped CLI**.
 Phase 4 provides the real, grant-backed guard.
 
 ## Status
 
 Phase 2 of the 1.0 rebuild: agent core, transports, outbox, audit and runtime hosting, tested end to
-end against the hub over HTTP and WebSocket in `@uncage/testkit` (including a fake runtime). Not yet
-implemented: grants (phase 4), the neutral runtime contract and real runtimes (phase 3), the CLI
-(phase 6). CI also runs this package's tests on Windows.
+end against the hub over HTTP and WebSocket in `@uncage/testkit` (including a fake runtime), now on
+the neutral `Runtime` contract. Not yet implemented: grants (phase 4), real runtimes (phase 3), the
+CLI (phase 6). CI also runs this package's tests on Windows.
 
 MIT licensed. Docs: https://uncage-dev.vercel.app/docs/

@@ -11,22 +11,29 @@ import { silentLogger } from './logger.js';
 import type { OutgoingReport } from './outbox.js';
 import { RuntimeHost } from './runtime/host.js';
 import { RuntimeRegistry } from './runtime/registry.js';
-import type { HostedRuntime, HostRunInput } from './runtime/types.js';
+import { scriptedRuntime, stubEnvironment } from './runtime/test-support.js';
 import { SiteState } from './state.js';
 
-function fakeRuntime(id: string, available = true): HostedRuntime & { inputs: HostRunInput[] } {
-  const inputs: HostRunInput[] = [];
-  return {
+type Fake = ReturnType<typeof scriptedRuntime>;
+
+function fakeRuntime(id: string, available = true): Fake {
+  return scriptedRuntime(
     id,
-    inputs,
-    probe: async () => (available ? { available: true } : { available: false, reason: 'not installed' }),
-    async *run(input) {
-      inputs.push(input);
+    async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
     },
-  };
+    available ? {} : { probe: { available: false, login: 'unknown', reason: 'not installed' } },
+  );
 }
 
-async function setup(o: { guard?: GrantGuard; fake?: HostedRuntime & { inputs: HostRunInput[] } } = {}) {
+/** A runtime that waits until the run is aborted. */
+function blockingRuntime(): Fake {
+  return scriptedRuntime('fake', async function* (_input, ctx) {
+    await new Promise<void>((r) => ctx.signal.addEventListener('abort', () => r(), { once: true }));
+  });
+}
+
+async function setup(o: { guard?: GrantGuard; fake?: Fake } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'uncage-cmd-'));
   const state = await SiteState.open(join(dir, 'site'));
   const auditFile = join(dir, 'audit.jsonl');
@@ -40,7 +47,8 @@ async function setup(o: { guard?: GrantGuard; fake?: HostedRuntime & { inputs: H
   const reports: OutgoingReport[] = [];
   const sink = { enqueue: async (r: OutgoingReport) => reports.push(r) };
   const guard = o.guard ?? unrestrictedGrantGuard();
-  const host = new RuntimeHost({ site: 'site1', registry, guard, audit, state, sink });
+  const environment = await stubEnvironment();
+  const host = new RuntimeHost({ site: 'site1', siteKey: 'site1', registry, environment, guard, audit, state, sink });
   let seq = 0;
   const run = async (op: string, args: unknown, id?: string, extra: { stale?: true } = {}) => {
     seq++;
@@ -89,7 +97,16 @@ describe('processCommand', () => {
       'run.completed',
     ]);
     expect(t.fake.inputs).toHaveLength(1);
+    expect(t.fake.inputs[0]?.skills).toEqual([]);
     await expect.poll(() => t.state.activeRuns()).toEqual([]);
+  });
+
+  it('startRun hands the command skills to the runtime', async () => {
+    const t = await setup();
+    const skills = [{ name: 'greet', description: 'Greets', markdown: '# Greet', files: [{ path: 'a.txt', content: 'a' }] }];
+    await t.run('startRun', { ...startArgs, skills });
+    await expect.poll(() => t.fake.inputs.length).toBe(1);
+    expect(t.fake.inputs[0]?.skills).toEqual(skills);
   });
 
   it('startRun falls back to the stored session runtime', async () => {
@@ -190,16 +207,8 @@ describe('processCommand', () => {
   });
 
   it('cancelRun is never blocked by the guard: audited deny, the run is cancelled anyway', async () => {
-    const inputs: HostRunInput[] = [];
-    const blocking: HostedRuntime & { inputs: HostRunInput[] } = {
-      id: 'fake',
-      inputs,
-      probe: async () => ({ available: true }),
-      async *run(input, ctx) {
-        inputs.push(input);
-        await new Promise<void>((r) => ctx.signal.addEventListener('abort', () => r(), { once: true }));
-      },
-    };
+    const blocking = blockingRuntime();
+    const { inputs } = blocking;
     const guard: GrantGuard = {
       check: (_site, a) =>
         a.kind === 'command' && a.op === 'cancelRun'
@@ -215,16 +224,8 @@ describe('processCommand', () => {
   });
 
   it('cancelRun is applied even while the guard hangs', async () => {
-    const inputs: HostRunInput[] = [];
-    const blocking: HostedRuntime & { inputs: HostRunInput[] } = {
-      id: 'fake',
-      inputs,
-      probe: async () => ({ available: true }),
-      async *run(input, ctx) {
-        inputs.push(input);
-        await new Promise<void>((r) => ctx.signal.addEventListener('abort', () => r(), { once: true }));
-      },
-    };
+    const blocking = blockingRuntime();
+    const { inputs } = blocking;
     const guard: GrantGuard = {
       check: (_site, a) =>
         a.kind === 'command' && a.op === 'cancelRun' ? new Promise<never>(() => {}) : { allow: true, grantRef: null },

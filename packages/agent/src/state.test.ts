@@ -167,4 +167,15 @@ describe('SiteState', () => {
     await s.setSession('s', { nativeRef: undefined });
     expect(s.session('s')).toEqual({ runtime: 'x', nativeRef: 'n' });
   });
+
+  it('clearNativeRef forgets only the native ref, durably', async () => {
+    const dir = await tmp();
+    const s = await SiteState.open(dir);
+    await s.setSession('s', { runtime: 'x', nativeRef: 'n', settings: { model: 'm' } });
+    await s.clearNativeRef('s');
+    await s.clearNativeRef('unknown');
+    expect(s.session('s')).toEqual({ runtime: 'x', settings: { model: 'm' } });
+    expect(s.session('unknown')).toBeUndefined();
+    expect((await SiteState.open(dir)).session('s')).toEqual({ runtime: 'x', settings: { model: 'm' } });
+  });
 });

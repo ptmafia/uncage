@@ -1,12 +1,31 @@
 import { randomUUID } from 'node:crypto';
-import { MAX_REPORTS_BODY_BYTES, type ErrorBody, type RunPermission, type ToolDescriptor } from '@uncage/protocol';
+import {
+  MAX_EXTENSIONS_BYTES,
+  MAX_REPORTS_BODY_BYTES,
+  compactArgs,
+  parseRuntimeEvent,
+  type ApprovalAnswer,
+  type ApprovalRequest,
+  type ErrorBody,
+  type RunContext,
+  type RunExec,
+  type RunInput,
+  type RunPermission,
+  type Runtime,
+  type RuntimeCapabilities,
+  type RuntimeEvent,
+  type RuntimeInfo,
+  type SiteToolOutcome,
+  type SkillSpec,
+  type ToolDescriptor,
+} from '@uncage/protocol';
 import { jsonBytes, type AuditEntry, type AuditLog } from '../audit.js';
 import type { GrantAction, GrantDecision, GrantGuard } from '../grants.js';
 import { silentLogger, type AgentLogger } from '../logger.js';
 import type { OutgoingReport } from '../outbox.js';
 import type { SiteState } from '../state.js';
+import type { PreparedExec, RunEnvironment } from './environment.js';
 import type { RuntimeRegistry } from './registry.js';
-import type { HostedRuntime, HostRunContext, HostRunInput, HostRuntimeEvent, SiteToolOutcome } from './types.js';
 
 /** Where the host puts its reports (the site's `Outbox`). */
 export type ReportSink = { enqueue(r: OutgoingReport): Promise<number> };
@@ -21,6 +40,7 @@ export type StartRunArgs = {
   tools: ToolDescriptor[];
   runtime: string;
   settings: Record<string, unknown>;
+  skills: SkillSpec[];
 };
 
 /** Safe scalar audit detail (never prompt text or tool inputs, only lengths). */
@@ -29,18 +49,8 @@ export type AuditDetail = NonNullable<AuditEntry['detail']>;
 const DEFAULT_CANCEL_GRACE_MS = 5000;
 /** Largest site tool call input (JSON bytes): its report must fit a report batch with room to spare. */
 export const MAX_TOOL_INPUT_BYTES = MAX_REPORTS_BODY_BYTES - 64 * 1024;
-
-/** Runtime event types forwarded to the hub as-is (§7.1: a fixed set; extras go in payload fields). */
-const FORWARDED: ReadonlySet<string> = new Set([
-  'message.started',
-  'message.delta',
-  'message.completed',
-  'tool.started',
-  'tool.updated',
-  'tool.completed',
-  'tool.failed',
-  'system.warning',
-]);
+/** Events a runtime yields after `run.ended` that are still read (and dropped) before the host stops reading. */
+const MAX_DRAIN_EVENTS = 1000;
 
 type Terminal = { type: 'run.completed' | 'run.failed' | 'run.cancelled' | 'run.incomplete'; payload: Record<string, unknown> };
 
@@ -49,47 +59,77 @@ type Waiter<T> = { resolve(v: T): void; reject(e: unknown): void };
 type ActiveRun = {
   runId: string;
   sessionId: string;
+  runtime: string;
+  permission: RunPermission;
   tools: ToolDescriptor[];
   startedAt: number;
+  /** The runtime's signal (`RunContext.signal`): aborted on cancel and at the terminal event. */
   ac: AbortController;
+  /** Aborted when the host stops reading the runtime's events (the one listener per run, P2-T8). */
+  cut: AbortController;
   /** Set once cancel was asked for; the terminal event becomes `run.cancelled`. */
   cancelled: boolean;
   /** Set once the terminal event is decided; later runtime events are dropped. */
   ended: boolean;
-  /** Resolves when the host stops consuming the runtime's iterator. */
-  abandon: () => void;
-  abandoned: Promise<void>;
   graceTimer?: ReturnType<typeof setTimeout>;
   approvals: Set<string>;
   toolCalls: Set<string>;
+  /** The run's environment, once prepared (cleaned up after the terminal event). */
+  prepared?: PreparedExec;
+  /** Next `chunkIndex` per message id. */
+  chunks: Map<string, number>;
+  /** An `extensions_dropped` warning was reported for this run. */
+  extensionsDropped: boolean;
   /** Resolves when the terminal event is enqueued and the run is removed from state. */
   done?: Promise<void>;
 };
 
+const CANCELLED = (runId: string): Terminal => ({ type: 'run.cancelled', payload: { runId } });
+const FAILED = (runId: string, error: ErrorBody): Terminal => ({ type: 'run.failed', payload: { runId, error } });
+
 const abortError = (): Error => new DOMException('run is no longer active', 'AbortError');
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const isErrorBody = (v: unknown): v is ErrorBody =>
-  isRecord(v) && typeof v.code === 'string' && typeof v.message === 'string';
+const errMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 const unavailableRuntime = (id: string, why: string): ErrorBody => ({
   code: 'runtime_unavailable',
   message: `runtime "${id}": ${why}`,
 });
 
+/** Audit name of an action. */
+function actionName(action: GrantAction): string {
+  switch (action.kind) {
+    case 'command':
+      return `command.${action.op}`;
+    case 'siteTool':
+      return `tool.${action.name}`;
+    case 'approval':
+      return 'approval.decide';
+    case 'runtimeAction':
+      return `runtime.${String(action.category).slice(0, 64)}`;
+  }
+}
+
+/** Whether the runtime's own sandbox runs inside this run (`standalone-only`: only without an outer sandbox). */
+export function innerSandboxFor(caps: RuntimeCapabilities, outerSandbox: boolean): boolean {
+  const mode = caps.enforcement.innerSandbox;
+  return mode === 'nests' || (mode === 'standalone-only' && !outerSandbox);
+}
+
 /**
- * Phase-2 internal runtime interface (unstable; its runtime seam is replaced by the protocol
- * `Runtime` contract in phase 3).
+ * Drives runtimes (the protocol `Runtime` contract) for one site: prepares each run's environment,
+ * starts runs, maps their events to reports, brokers approvals and site tool calls, and passes
+ * every runtime action through the `GrantGuard` with one audit entry (I4).
  *
- * Drives runtimes for one site: starts runs, maps their events to reports, brokers approvals and
- * site tool calls, and passes every runtime action through the `GrantGuard` with one audit entry.
- *
- * Each run reports `run.started`, the runtime's events, then exactly one terminal event, and is
+ * Each run reports `run.started`, the mapped runtime events, then exactly one terminal event, and is
  * removed from `SiteState` after that terminal event is enqueued. Every event carries `runId`.
  */
 export class RuntimeHost {
   /** The site this host acts for (the name grants and audit entries use). */
   readonly site: string;
+  /** The site's directory key (`siteKey(hubUrl)`). */
+  readonly siteKey: string;
   private readonly registry: RuntimeRegistry;
+  private readonly environment: RunEnvironment;
   private readonly guard: GrantGuard;
   private readonly audit: AuditLog;
   private readonly state: SiteState;
@@ -99,7 +139,7 @@ export class RuntimeHost {
   private readonly now: () => Date;
 
   private readonly runs = new Map<string, ActiveRun>();
-  private readonly approvals = new Map<string, Waiter<'allow' | 'deny'> & { run: ActiveRun }>();
+  private readonly approvals = new Map<string, Waiter<ApprovalAnswer> & { run: ActiveRun }>();
   private readonly toolCalls = new Map<string, Waiter<SiteToolOutcome> & { run: ActiveRun }>();
   /**
    * Set by `stopAll` (reason) or `discardAll` (silent): a run launched afterwards never reaches its
@@ -111,7 +151,9 @@ export class RuntimeHost {
 
   constructor(o: {
     site: string;
+    siteKey: string;
     registry: RuntimeRegistry;
+    environment: RunEnvironment;
     guard: GrantGuard;
     audit: AuditLog;
     state: SiteState;
@@ -121,7 +163,9 @@ export class RuntimeHost {
     now?: () => Date;
   }) {
     this.site = o.site;
+    this.siteKey = o.siteKey;
     this.registry = o.registry;
+    this.environment = o.environment;
     this.guard = o.guard;
     this.audit = o.audit;
     this.state = o.state;
@@ -131,10 +175,15 @@ export class RuntimeHost {
     this.now = o.now ?? (() => new Date());
   }
 
+  /** The runtimes as this site sees them (what `hello.runtimes` carries). */
+  describeRuntimes(): RuntimeInfo[] {
+    return this.registry.describe();
+  }
+
   /**
-   * Ask the guard about `action` and write one audit entry (`command.<op>`, `tool.<name>` or
-   * `approval.decide`). A guard that throws counts as a `grant_denied` deny (fail closed).
-   * `ctx.detail` must hold only safe scalars (lengths, never prompt text or tool inputs).
+   * Ask the guard about `action` and write one audit entry (`command.<op>`, `tool.<name>`,
+   * `approval.decide` or `runtime.<category>`). A guard that throws counts as a `grant_denied` deny
+   * (fail closed). `ctx.detail` must hold only safe scalars (lengths, never prompt text or tool inputs).
    */
   async check(
     action: GrantAction,
@@ -144,23 +193,22 @@ export class RuntimeHost {
     try {
       d = await this.guard.check(this.site, action);
     } catch (e) {
-      this.logger.error('grant guard threw; denying', { error: e instanceof Error ? e.message : String(e) });
+      this.logger.error('grant guard threw; denying', { error: errMessage(e) });
       d = { allow: false, grantRef: null, code: 'grant_denied', message: 'grant check failed' };
     }
     const detail: AuditDetail = { ...ctx.detail };
-    let name: string;
     switch (action.kind) {
       case 'command':
-        name = `command.${action.op}`;
         if (action.runtime !== undefined) detail.runtime = action.runtime;
         if (action.permission !== undefined) detail.permission = action.permission;
         break;
-      case 'siteTool':
-        name = `tool.${action.name}`;
-        break;
       case 'approval':
-        name = 'approval.decide';
         detail.requested = action.decision;
+        break;
+      case 'runtimeAction':
+        detail.runtime = action.runtime;
+        break;
+      case 'siteTool':
         break;
     }
     if (!d.allow) detail.code = d.code;
@@ -169,7 +217,7 @@ export class RuntimeHost {
     await this.audit.append({
       ...(sessionId !== undefined && { sessionId }),
       ...(runId !== undefined && { runId }),
-      action: name,
+      action: actionName(action),
       grantRef: d.grantRef,
       decision: d.allow ? 'allow' : 'deny',
       ...(Object.keys(detail).length > 0 && { detail }),
@@ -194,13 +242,12 @@ export class RuntimeHost {
     decision: 'deny' | 'info',
     ctx: { sessionId?: string; runId?: string; detail?: AuditDetail },
   ): Promise<void> {
-    const name = action.kind === 'command' ? `command.${action.op}` : action.kind === 'siteTool' ? `tool.${action.name}` : 'approval.decide';
     const sessionId = ctx.sessionId ?? action.sessionId;
     const runId = ctx.runId ?? action.runId;
     await this.audit.append({
       ...(sessionId !== undefined && { sessionId }),
       ...(runId !== undefined && { runId }),
-      action: name,
+      action: actionName(action),
       grantRef: null,
       decision,
       ...(ctx.detail && Object.keys(ctx.detail).length > 0 && { detail: ctx.detail }),
@@ -221,8 +268,8 @@ export class RuntimeHost {
    * calls `launch()`, which runs the run in the background and never throws.
    */
   startRun(a: StartRunArgs): { ok: true; launch: () => void } | { ok: false; error: ErrorBody } {
-    const runtime = this.registry.get(a.runtime);
-    if (!runtime) return { ok: false, error: this.runtimeError(a.runtime) ?? unavailableRuntime(a.runtime, 'unavailable') };
+    const entry = this.registry.get(a.runtime);
+    if (!entry) return { ok: false, error: this.runtimeError(a.runtime) ?? unavailableRuntime(a.runtime, 'unavailable') };
     if (this.runs.has(a.runId)) {
       return { ok: false, error: { code: 'invalid_request', message: `run ${a.runId} is already active` } };
     }
@@ -237,7 +284,7 @@ export class RuntimeHost {
       launch: () => {
         if (launched) return;
         launched = true;
-        this.launch(runtime, a);
+        this.launch(entry, a);
       },
     };
   }
@@ -262,7 +309,7 @@ export class RuntimeHost {
     run.graceTimer = setTimeout(() => {
       if (run.ended) return;
       this.logger.warn('runtime ignored cancel; cutting it off', { runId, graceMs: this.cancelGraceMs });
-      void this.finish(run, { type: 'run.cancelled', payload: { runId } });
+      void this.finish(run, CANCELLED(runId));
     }, this.cancelGraceMs);
   }
 
@@ -331,7 +378,7 @@ export class RuntimeHost {
       clearTimeout(run.graceTimer);
       run.ac.abort();
       this.rejectWaits(run);
-      run.abandon();
+      run.cut.abort();
     }
     this.runs.clear();
   }
@@ -342,7 +389,7 @@ export class RuntimeHost {
     return w ? { sessionId: w.run.sessionId, runId: w.run.runId } : undefined;
   }
 
-  private launch(runtime: HostedRuntime, a: StartRunArgs): void {
+  private launch(entry: { runtime: Runtime; caps: RuntimeCapabilities }, a: StartRunArgs): void {
     if (this.halted) {
       if (this.halted.silent) return;
       // Stopped between validation and launch: the run never starts; end it so the hub does not wait.
@@ -358,67 +405,105 @@ export class RuntimeHost {
           at: this.now().toISOString(),
         });
         await this.state.removeRun(a.runId).catch((e: unknown) => {
-          this.logger.error('could not remove run from state', { runId: a.runId, error: e instanceof Error ? e.message : String(e) });
+          this.logger.error('could not remove run from state', { runId: a.runId, error: errMessage(e) });
         });
       })();
       return;
     }
-    let abandon!: () => void;
-    const abandoned = new Promise<void>((r) => (abandon = r));
     const run: ActiveRun = {
       runId: a.runId,
       sessionId: a.sessionId,
+      runtime: a.runtime,
+      permission: a.permission,
       tools: a.tools,
       startedAt: Date.now(),
       ac: new AbortController(),
+      cut: new AbortController(),
       cancelled: false,
       ended: false,
-      abandon,
-      abandoned,
       approvals: new Set(),
       toolCalls: new Set(),
+      chunks: new Map(),
+      extensionsDropped: false,
     };
     this.runs.set(run.runId, run);
-    const nativeRef = this.state.session(a.sessionId)?.nativeRef;
-    const input: HostRunInput = {
-      sessionId: a.sessionId,
-      runId: a.runId,
-      prompt: a.prompt,
-      permission: a.permission,
-      tools: a.tools,
-      settings: a.settings,
-      ...(nativeRef !== undefined && { nativeRef }),
-    };
-    void this.drive(run, runtime, input).catch((e: unknown) => {
-      this.logger.error('run driver failed', { runId: run.runId, error: e instanceof Error ? e.message : String(e) });
+    void this.drive(run, entry, a).catch((e: unknown) => {
+      this.logger.error('run driver failed', { runId: run.runId, error: errMessage(e) });
     });
   }
 
-  private async drive(run: ActiveRun, runtime: HostedRuntime, input: HostRunInput): Promise<void> {
-    void this.emit({
-      kind: 'event',
+  private async drive(run: ActiveRun, { runtime, caps }: { runtime: Runtime; caps: RuntimeCapabilities }, a: StartRunArgs): Promise<void> {
+    this.report(run, 'run.started', { run: { id: run.runId, sessionId: run.sessionId, prompt: a.prompt } });
+
+    let prepared: PreparedExec;
+    try {
+      prepared = await this.environment.prepare({
+        site: this.site,
+        siteKey: this.siteKey,
+        runtime: runtime.meta,
+        caps,
+        sessionId: run.sessionId,
+        runId: run.runId,
+        permission: run.permission,
+      });
+    } catch (e) {
+      this.logger.error('could not prepare the run environment', { runId: run.runId, error: errMessage(e) });
+      await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: 'could not prepare the run environment' }));
+      return;
+    }
+    if (run.ended) {
+      // Cut off (stopAll, cancel grace) while preparing: finish already ran without it.
+      await this.cleanup(run.runId, prepared);
+      return;
+    }
+    run.prepared = prepared;
+    if (run.cancelled) {
+      await this.finish(run, CANCELLED(run.runId));
+      return;
+    }
+
+    const nativeRef = this.state.session(run.sessionId)?.nativeRef;
+    const exec: RunExec = {
+      workspace: prepared.workspace,
+      scratchDir: prepared.scratchDir,
+      stateDir: prepared.stateDir,
+      env: prepared.env,
+      shell: prepared.shell,
+      network: prepared.network,
+      proxy: prepared.proxy,
+      innerSandbox: innerSandboxFor(caps, prepared.outerSandbox),
+      wrap: prepared.wrap,
+    };
+    const input: RunInput = {
       sessionId: run.sessionId,
       runId: run.runId,
-      type: 'run.started',
-      payload: { run: { id: run.runId, sessionId: run.sessionId, prompt: input.prompt } },
-      at: this.now().toISOString(),
-    });
-    const ctx: HostRunContext = {
+      prompt: a.prompt,
+      attachments: [],
+      siteTools: { tools: a.tools, mcp: null },
+      skills: a.skills,
+      permission: run.permission,
+      settings: a.settings,
+      ...(nativeRef !== undefined && { nativeRef }),
+      exec,
+    };
+    const ctx: RunContext = {
       signal: run.ac.signal,
       requestApproval: (req) => this.requestApproval(run, req),
       callSiteTool: (name, toolInput) => this.callSiteTool(run, name, toolInput),
     };
-    let iterator: AsyncIterator<HostRuntimeEvent> | undefined;
+
+    let iterator: AsyncIterator<RuntimeEvent> | undefined;
     const CUT = Symbol('cut');
-    // One listener per run on `abandoned` (not one per event): it ends whichever step is pending.
+    // One listener per run on `cut` (not one per event, P2-T8): it ends whichever read is pending.
     let cutStep: (() => void) | undefined;
-    void run.abandoned.then(() => cutStep?.());
+    run.cut.signal.addEventListener('abort', () => cutStep?.(), { once: true });
+    let endedByRuntime = false;
     try {
       iterator = runtime.run(input, ctx)[Symbol.asyncIterator]();
       const it = iterator;
       for (;;) {
         if (run.ended) break;
-        const step = await new Promise<IteratorResult<HostRuntimeEvent> | typeof CUT>((resolve, reject) => {
+        const step = await new Promise<IteratorResult<RuntimeEvent> | typeof CUT>((resolve, reject) => {
           cutStep = () => resolve(CUT);
           it.next().then(resolve, reject);
         });
@@ -427,24 +512,24 @@ export class RuntimeHost {
         if (step.done) break;
         const terminal = await this.onEvent(run, step.value);
         if (terminal) {
+          endedByRuntime = true;
           // A failure reported in response to a cancel is still a cancellation.
-          await this.finish(run, run.cancelled ? { type: 'run.cancelled', payload: { runId: run.runId } } : terminal);
+          await this.finish(run, run.cancelled ? CANCELLED(run.runId) : terminal);
           break;
         }
       }
     } catch (e) {
       if (!run.ended) {
-        if (run.cancelled) {
-          await this.finish(run, { type: 'run.cancelled', payload: { runId: run.runId } });
-        } else {
-          const message = e instanceof Error ? e.message : String(e);
-          await this.finish(run, { type: 'run.failed', payload: { runId: run.runId, error: { code: 'runtime_error', message } } });
-        }
+        await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: errMessage(e) }));
       }
       return;
     }
+    if (endedByRuntime && iterator) {
+      this.drain(run.runId, iterator);
+      return;
+    }
     if (run.ended) {
-      // Cut off (cancel grace, stopAll, runtime run.failed): stop the runtime best-effort, don't wait for it.
+      // Cut off (cancel grace, stopAll): stop the runtime best-effort, don't wait for it.
       if (iterator?.return) {
         try {
           void Promise.resolve(iterator.return()).catch(() => {});
@@ -456,78 +541,127 @@ export class RuntimeHost {
     }
     await this.finish(
       run,
-      run.cancelled
-        ? { type: 'run.cancelled', payload: { runId: run.runId } }
-        : { type: 'run.completed', payload: { runId: run.runId, durationMs: Date.now() - run.startedAt } },
+      run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: 'runtime ended without a result' }),
     );
   }
 
-  /** Map one runtime event; returns a terminal event when the runtime reported a failure. */
-  private async onEvent(run: ActiveRun, ev: HostRuntimeEvent): Promise<Terminal | undefined> {
-    const type: unknown = isRecord(ev) ? ev.type : undefined;
-    if (type === 'native.ref') {
-      const ref = (ev as { ref?: unknown }).ref;
-      if (typeof ref === 'string' && ref) {
-        try {
-          await this.state.setSession(run.sessionId, { nativeRef: ref });
-        } catch (e) {
-          this.logger.error('could not store native ref', { runId: run.runId, error: e instanceof Error ? e.message : String(e) });
+  /**
+   * After `run.ended`, read the rest of the runtime's events so it ends normally; they are dropped
+   * (logged once). Stops after `MAX_DRAIN_EVENTS` and asks the runtime to return.
+   */
+  private drain(runId: string, it: AsyncIterator<RuntimeEvent>): void {
+    void (async () => {
+      for (let n = 0; ; n++) {
+        if (n >= MAX_DRAIN_EVENTS) {
+          await it.return?.();
+          return;
         }
-      } else {
-        this.logger.warn('runtime sent a native.ref without a ref; dropped', { runId: run.runId });
+        const step = await it.next();
+        if (step.done) return;
+        if (n === 0) this.logger.warn('runtime sent events after run.ended; dropped', { runId });
       }
-      return undefined;
-    }
-    if (type === 'run.failed') {
-      const error = (ev as { error?: unknown }).error;
-      return {
-        type: 'run.failed',
-        payload: {
-          runId: run.runId,
-          error: isErrorBody(error) ? error : { code: 'runtime_error', message: 'runtime failed' },
-        },
-      };
-    }
-    if (typeof type !== 'string' || !FORWARDED.has(type)) {
-      this.logger.warn('runtime sent an event type the host does not forward; dropped', {
+    })().catch((e: unknown) => {
+      this.logger.debug('runtime failed after run.ended', { runId, error: errMessage(e) });
+    });
+  }
+
+  /** Map one runtime event to its report; returns the terminal event for `run.ended`. */
+  private async onEvent(run: ActiveRun, raw: unknown): Promise<Terminal | undefined> {
+    const decoded = parseRuntimeEvent(raw);
+    if (decoded.kind !== 'known') {
+      this.logger.warn('runtime sent an invalid or unknown event; dropped', {
         runId: run.runId,
-        type: typeof type === 'string' ? type.slice(0, 128) : typeof type,
+        ...(decoded.kind === 'unknown' ? { type: decoded.type.slice(0, 128) } : { error: decoded.error.slice(0, 256) }),
       });
       return undefined;
     }
-    const payload = (ev as { payload?: unknown }).payload;
-    if (!isRecord(payload)) {
-      this.logger.warn('runtime event without an object payload; dropped', { runId: run.runId, type });
-      return undefined;
+    let ev: RuntimeEvent = decoded.value;
+    if (ev.extensions !== undefined) {
+      const bytes = jsonBytes(ev.extensions);
+      if (bytes < 0 || bytes > MAX_EXTENSIONS_BYTES) {
+        const rest: Partial<RuntimeEvent> = { ...ev };
+        delete rest.extensions;
+        ev = rest as RuntimeEvent;
+        if (!run.extensionsDropped) {
+          run.extensionsDropped = true;
+          this.report(run, 'system.warning', {
+            code: 'extensions_dropped',
+            message: `runtime event extensions over ${MAX_EXTENSIONS_BYTES} bytes were dropped`,
+          });
+        }
+      }
     }
-    void this.emit({
-      kind: 'event',
-      sessionId: run.sessionId,
-      runId: run.runId,
-      type,
-      payload,
-      at: this.now().toISOString(),
-    });
-    return undefined;
+    const ext = ev.extensions !== undefined ? { extensions: ev.extensions } : {};
+    switch (ev.type) {
+      case 'message.started':
+        this.report(run, ev.type, { messageId: ev.messageId, role: 'assistant', ...ext });
+        return undefined;
+      case 'message.delta': {
+        const chunkIndex = run.chunks.get(ev.messageId) ?? 0;
+        run.chunks.set(ev.messageId, chunkIndex + 1);
+        this.report(run, ev.type, { messageId: ev.messageId, chunkIndex, text: ev.text, ...ext });
+        return undefined;
+      }
+      case 'message.completed':
+      case 'tool.started':
+      case 'tool.updated':
+      case 'tool.completed':
+      case 'tool.failed': {
+        const { type, ...payload } = ev;
+        this.report(run, type, payload);
+        return undefined;
+      }
+      case 'warning':
+        this.report(run, 'system.warning', { code: ev.code, message: ev.message, ...ext });
+        return undefined;
+      case 'session.ref':
+        if (ev.ref) await this.setNativeRef(run, ev.ref);
+        else this.logger.warn('runtime sent an empty session.ref; dropped', { runId: run.runId });
+        return undefined;
+      case 'run.ended':
+        if (ev.outcome === 'completed') {
+          return { type: 'run.completed', payload: { runId: run.runId, durationMs: Date.now() - run.startedAt, ...ext } };
+        }
+        if (ev.error.code === 'native_session_lost') await this.setNativeRef(run, undefined);
+        return FAILED(run.runId, ev.error);
+    }
   }
 
-  private requestApproval(run: ActiveRun, req: { title: string; detail?: unknown }): Promise<'allow' | 'deny'> {
-    if (run.ended || run.cancelled) return Promise.reject(abortError());
+  private async setNativeRef(run: ActiveRun, ref: string | undefined): Promise<void> {
+    try {
+      if (ref === undefined) await this.state.clearNativeRef(run.sessionId);
+      else await this.state.setSession(run.sessionId, { nativeRef: ref });
+    } catch (e) {
+      this.logger.error('could not store the native session ref', { runId: run.runId, error: errMessage(e) });
+    }
+  }
+
+  /**
+   * A runtime asks before acting: guard (`runtime.<kind>`), then auto-allow in the `grant` tier
+   * (audited `approval.auto`), else ask the site (`approval.requested`) and wait for `decide`.
+   */
+  private async requestApproval(run: ActiveRun, req: ApprovalRequest): Promise<ApprovalAnswer> {
+    if (run.ended || run.cancelled) throw abortError();
+    const kind = String(req.kind).slice(0, 64);
+    const ids = { sessionId: run.sessionId, runId: run.runId };
+    const d = await this.check({ kind: 'runtimeAction', category: req.kind, ...ids, runtime: run.runtime }, ids);
+    if (!d.allow) return 'deny';
+    if (run.ended || run.cancelled) throw abortError();
+    if (run.permission === 'grant') {
+      await this.audit.append({ ...ids, action: 'approval.auto', grantRef: d.grantRef, decision: 'allow', detail: { kind } });
+      return 'allow';
+    }
     const id = `apr_${randomUUID()}`;
-    const p = new Promise<'allow' | 'deny'>((resolve, reject) => {
+    const p = new Promise<ApprovalAnswer>((resolve, reject) => {
       this.approvals.set(id, { resolve, reject, run });
       run.approvals.add(id);
     });
-    const reported = this.emit({
-      kind: 'event',
-      sessionId: run.sessionId,
-      runId: run.runId,
-      type: 'approval.requested',
-      payload: {
-        approval: { id, runId: run.runId, title: req.title, ...(req.detail !== undefined && { detail: req.detail }) },
-      },
-      at: this.now().toISOString(),
-    });
+    const detail = {
+      ...(req.command !== undefined && { command: req.command }),
+      ...(req.path !== undefined && { path: req.path }),
+      ...(req.description !== undefined && { description: req.description }),
+    };
+    const reported = this.report(run, 'approval.requested', { approval: { id, runId: run.runId, title: req.title, kind, detail } });
     void reported.then((ok) => {
       const w = this.approvals.get(id);
       if (ok || !w) return;
@@ -542,7 +676,8 @@ export class RuntimeHost {
     if (run.ended || run.cancelled) throw abortError();
     const action: GrantAction = { kind: 'siteTool', name, sessionId: run.sessionId, runId: run.runId };
     const inputBytes = jsonBytes(input);
-    if (!run.tools.some((t) => t.name === name)) {
+    const descriptor = run.tools.find((t) => t.name === name);
+    if (!descriptor) {
       await this.refuse(action, 'tool_not_offered', { detail: { inputBytes } });
       return { ok: false, error: { code: 'tool_not_offered', message: `tool "${name}" was not offered to this run` } };
     }
@@ -551,11 +686,16 @@ export class RuntimeHost {
       await this.refuse(action, 'invalid_request', { detail: { inputBytes } });
       return { ok: false, error: { code: 'invalid_request', message: 'tool input too large' } };
     }
-    const d = await this.check(
-      action,
-      { sessionId: run.sessionId, runId: run.runId, detail: { inputBytes } },
-    );
+    const d = await this.check(action, { sessionId: run.sessionId, runId: run.runId, detail: { inputBytes } });
     if (!d.allow) return { ok: false, error: { code: d.code, message: d.message } };
+    if (descriptor.requiresConfirmation) {
+      const answer = await this.requestApproval(run, {
+        kind: 'site',
+        title: descriptor.description || name,
+        command: `${name}(${compactArgs(input)})`,
+      });
+      if (answer !== 'allow') return { ok: false, error: { code: 'tool_declined', message: `site tool "${name}" was declined` } };
+    }
     if (run.ended || run.cancelled) throw abortError();
     const toolCallId = `tc_${randomUUID()}`;
     const p = new Promise<SiteToolOutcome>((resolve, reject) => {
@@ -594,34 +734,38 @@ export class RuntimeHost {
     run.toolCalls.clear();
   }
 
-  /** End a run once: enqueue its terminal event, stop the runtime, then forget the run. */
+  private async cleanup(runId: string, prepared: PreparedExec): Promise<void> {
+    try {
+      await prepared.cleanup();
+    } catch (e) {
+      this.logger.error('could not clean up the run environment', { runId, error: errMessage(e) });
+    }
+  }
+
+  /** End a run once: enqueue its terminal event, stop the runtime, clean up, then forget the run. */
   private finish(run: ActiveRun, terminal: Terminal): Promise<void> {
     if (run.ended) return run.done ?? Promise.resolve();
     run.ended = true;
     clearTimeout(run.graceTimer);
     run.ac.abort();
     this.rejectWaits(run);
-    run.abandon();
+    run.cut.abort();
     run.done = (async () => {
-      await this.emit({
-        kind: 'event',
-        sessionId: run.sessionId,
-        runId: run.runId,
-        type: terminal.type,
-        payload: terminal.payload,
-        at: this.now().toISOString(),
-      });
+      await this.report(run, terminal.type, terminal.payload);
+      if (run.prepared) await this.cleanup(run.runId, run.prepared);
       try {
         await this.state.removeRun(run.runId);
       } catch (e) {
-        this.logger.error('could not remove finished run from state', {
-          runId: run.runId,
-          error: e instanceof Error ? e.message : String(e),
-        });
+        this.logger.error('could not remove finished run from state', { runId: run.runId, error: errMessage(e) });
       }
       this.runs.delete(run.runId);
     })();
     return run.done;
+  }
+
+  /** Enqueue one event of `run`. */
+  private report(run: ActiveRun, type: string, payload: Record<string, unknown>): Promise<boolean> {
+    return this.emit({ kind: 'event', sessionId: run.sessionId, runId: run.runId, type, payload, at: this.now().toISOString() });
   }
 
   /** Enqueue a report after every earlier one; resolves `false` (logged, never thrown) if the sink failed. */
@@ -634,7 +778,7 @@ export class RuntimeHost {
         this.logger.error('could not enqueue report', {
           kind: r.kind,
           type: r.kind === 'event' ? r.type : undefined,
-          error: e instanceof Error ? e.message : String(e),
+          error: errMessage(e),
         });
         return false;
       },
