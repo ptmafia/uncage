@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { SiteMcpEndpoint, SiteToolOutcome, ToolDescriptor } from '@uncage/protocol';
+import pkg from '../../package.json' with { type: 'json' };
 import { silentLogger, type AgentLogger } from '../logger.js';
 
 /** The MCP protocol version this server speaks when the client asks for one it does not support. */
@@ -62,10 +63,11 @@ export async function startSiteMcpServer(o: {
 }): Promise<SiteMcpEndpoint & { close(): Promise<void> }> {
   const logger = o.logger ?? silentLogger;
   const token = randomBytes(32).toString('base64url');
-  const expected = sha256(`Bearer ${token}`);
+  const expected = sha256(token);
+  // The auth scheme is case-insensitive (RFC 9110 §11.1); the token is compared in constant time.
   const authorized = (req: IncomingMessage): boolean => {
-    const h = req.headers.authorization;
-    return typeof h === 'string' && timingSafeEqual(sha256(h), expected);
+    const m = /^bearer +(\S+)\s*$/i.exec(req.headers.authorization ?? '');
+    return m !== null && timingSafeEqual(sha256(m[1]!), expected);
   };
 
   let ended = o.signal.aborted;
@@ -95,7 +97,7 @@ export async function startSiteMcpServer(o: {
         return {
           protocolVersion: typeof asked === 'string' && SUPPORTED_VERSIONS.has(asked) ? asked : SITE_MCP_PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: 'uncage-site', version: '1.0.0' },
+          serverInfo: { name: 'uncage-site', version: pkg.version },
         };
       }
       case 'ping':

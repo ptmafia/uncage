@@ -15,13 +15,12 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuditLog, readAudit } from '../audit.js';
 import { unrestrictedGrantGuard, type GrantGuard } from '../grants.js';
-import type { AgentLogger } from '../logger.js';
+import { silentLogger, type AgentLogger } from '../logger.js';
 import type { OutgoingReport } from '../outbox.js';
 import { SiteState } from '../state.js';
 import type { RunEnvironment } from './environment.js';
-import { MAX_TOOL_INPUT_BYTES, RuntimeHost, innerSandboxFor, type StartRunArgs } from './host.js';
+import { MAX_TOOL_INPUT_BYTES, RuntimeHost, innerSandboxFor, withProxyEnv, type StartRunArgs } from './host.js';
 import { processCommand } from '../commands.js';
-import { silentLogger } from '../logger.js';
 import { RuntimeRegistry } from './registry.js';
 import { TEST_CAPABILITIES, scriptedRuntime, stubEnvironment, type Script } from './test-support.js';
 
@@ -964,17 +963,28 @@ describe('RuntimeHost', () => {
     const stub = await stubEnvironment();
     const environment: RunEnvironment = {
       ...stub,
-      prepare: async (a) => ({ ...(await stub.prepare(a)), env: { PATH: '/bin' }, proxy: { url: 'http://127.0.0.1:9' } }),
+      prepare: async (a) => ({
+        ...(await stub.prepare(a)),
+        env: { PATH: '/bin', https_proxy: 'http://user:1', Http_Proxy: 'http://user:2', no_proxy: '*', ALL_PROXY: 'socks://u', all_proxy: 'socks://u' },
+        proxy: { url: 'http://127.0.0.1:9' },
+      }),
     };
     const h = await setup([rt], { environment });
     await h.start();
     await h.ended();
+    const url = 'http://127.0.0.1:9';
+    const loopback = '127.0.0.1,localhost';
+    // The user's own proxy variables (any case, ALL_PROXY too) never survive: nothing goes around the agent's proxy.
     expect(rt.inputs[0]?.exec.env).toEqual({
       PATH: '/bin',
-      HTTPS_PROXY: 'http://127.0.0.1:9',
-      HTTP_PROXY: 'http://127.0.0.1:9',
-      NO_PROXY: '127.0.0.1,localhost',
+      HTTPS_PROXY: url,
+      https_proxy: url,
+      HTTP_PROXY: url,
+      http_proxy: url,
+      NO_PROXY: loopback,
+      no_proxy: loopback,
     });
+    expect(withProxyEnv({ A: '1' }, url)).toEqual({ A: '1', HTTPS_PROXY: url, https_proxy: url, HTTP_PROXY: url, http_proxy: url, NO_PROXY: loopback, no_proxy: loopback });
   });
 
   describe('site MCP', () => {

@@ -113,6 +113,20 @@ function actionName(action: GrantAction): string {
   }
 }
 
+const PROXY_VARS = new Set(['https_proxy', 'http_proxy', 'no_proxy', 'all_proxy']);
+
+/**
+ * `env` routed through the agent's proxy: every case variant of the user's own proxy variables
+ * (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `ALL_PROXY`) is dropped, so a tool preferring either
+ * case cannot go around it, then both cases are set. `NO_PROXY` keeps the loopback site MCP server
+ * reachable.
+ */
+export function withProxyEnv(env: Record<string, string>, url: string): Record<string, string> {
+  const out = Object.fromEntries(Object.entries(env).filter(([k]) => !PROXY_VARS.has(k.toLowerCase())));
+  const noProxy = '127.0.0.1,localhost';
+  return { ...out, HTTPS_PROXY: url, https_proxy: url, HTTP_PROXY: url, http_proxy: url, NO_PROXY: noProxy, no_proxy: noProxy };
+}
+
 /** Whether the runtime's own sandbox runs inside this run (`standalone-only`: only without an outer sandbox). */
 export function innerSandboxFor(caps: RuntimeCapabilities, outerSandbox: boolean): boolean {
   const mode = caps.enforcement.innerSandbox;
@@ -513,10 +527,7 @@ export class RuntimeHost {
     }
 
     const nativeRef = this.state.session(run.sessionId)?.nativeRef;
-    // The loopback site MCP server must stay reachable past the proxy.
-    const env = prepared.proxy
-      ? { ...prepared.env, HTTPS_PROXY: prepared.proxy.url, HTTP_PROXY: prepared.proxy.url, NO_PROXY: '127.0.0.1,localhost' }
-      : prepared.env;
+    const env = prepared.proxy ? withProxyEnv(prepared.env, prepared.proxy.url) : prepared.env;
     const exec: RunExec = {
       workspace: prepared.workspace,
       scratchDir: prepared.scratchDir,

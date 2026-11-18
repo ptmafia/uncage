@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { SiteToolOutcome, ToolDescriptor } from '@uncage/protocol';
+import pkg from '../../package.json' with { type: 'json' };
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MAX_SITE_MCP_BODY_BYTES, startSiteMcpServer } from './site-mcp.js';
 
@@ -50,7 +51,7 @@ describe('startSiteMcpServer', () => {
     expect(server).toMatchObject({ name: 'site', url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/) });
     expect(server.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
     const client = await connect(server.url, server.token);
-    expect(client.getServerVersion()).toMatchObject({ name: 'uncage-site' });
+    expect(client.getServerVersion()).toEqual({ name: 'uncage-site', version: pkg.version });
     await client.ping();
     const listed = await client.listTools();
     expect(listed.tools).toEqual([
@@ -100,7 +101,11 @@ describe('startSiteMcpServer', () => {
     expect((await post(server.url, body, { authorization: server.token })).status).toBe(401);
     await expect(connect(server.url, 'wrong')).rejects.toThrow();
     expect(call).not.toHaveBeenCalled();
+    expect((await post(server.url, body, { authorization: `Bearer ${server.token}x` })).status).toBe(401);
+    expect(call).not.toHaveBeenCalled();
     expect((await post(server.url, body, { authorization: `Bearer ${server.token}` })).status).toBe(200);
+    // The scheme is case-insensitive.
+    expect((await post(server.url, body, { authorization: `bearer ${server.token}` })).status).toBe(200);
   });
 
   it('site MCP: an abort answers in-flight calls run_ended and closes the server', async () => {
