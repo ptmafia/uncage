@@ -40,23 +40,33 @@ WebSocket transport (`ws` is an optional peer: install it to use `attachWebSocke
 import { createServer } from 'node:http';
 import { attachWebSocket, toNodeHandler } from '@uncage/hub/node';
 
-const server = createServer(toNodeHandler(hub)); // or app.use(toNodeHandler(hub)): non-hub paths go to next()
+const server = createServer(toNodeHandler(hub)); // or app.use(toNodeHandler(hub)) before body parsers
 const detach = await attachWebSocket(hub, server); // agents connect to <base>/agent/ws
 server.listen(3000);
 // shutdown: await detach(); await hub.close();
 ```
 
-`toNodeHandler(hub)` returns `(req, res, next?)`. It streams responses chunk by chunk (SSE flushes
-per event) and aborts the request's signal when the client disconnects. Paths outside `hub.basePath`
-(and paths the hub does not own) go to `next()` when given, as Express/Connect middleware, else
-answer 404. It routes on `req.originalUrl` when present, so a mount prefix is not a problem.
+`toNodeHandler(hub, opts?)` returns `(req, res, next?)`. It streams responses chunk by chunk (SSE
+flushes per event) and aborts the request's signal when the client disconnects. Only paths outside
+`hub.basePath` go to `next()` when given, as Express/Connect middleware (else they answer 404); every
+path under `basePath` is the hub's, and one it does not know gets the hub's 404. It routes on
+`req.originalUrl` when present, so a mount prefix is not a problem. Mount it before body parsers: the
+hub reads the raw body itself. If a parser (e.g. `express.json()`) already consumed it, the body is
+rebuilt from `req.body` as a fallback (parsed JSON is re-serialized). `opts.logger` receives
+unexpected failures (answered 500).
 
 `attachWebSocket(hub, server, opts?)` is async (it loads `ws` lazily and throws a clear error if it
-is missing) and resolves to `detach()`, which stops accepting upgrades and closes its sockets with
-1001. It upgrades `<basePath>/agent/ws` (override with `path`), authenticates the machine token
-before upgrading (a refusal is a plain HTTP response, e.g. 401), pings every 30 s (`heartbeatMs`) and
-drops a socket that misses two pongs. Frames are limited to `MAX_AGENT_FRAME_BYTES`. HTTP agents keep
-working without it.
+is missing) and resolves to `detach()`, which stops accepting upgrades, closes its sockets with 1001
+and waits (up to 2 s) for their channels to end. It upgrades `<basePath>/agent/ws` (override with
+`path`), authenticates the machine token before upgrading (a refusal is a plain HTTP response, e.g.
+401), pings every 30 s (`heartbeatMs`) and drops a socket that misses two pongs. An upgrade on another
+path is left to the server's other `upgrade` listeners; when there is none it is answered 404.
+Frames are limited to `MAX_AGENT_FRAME_BYTES`; one channel serves at most 16 requests in flight (a
+frame over that is answered 429 `rate_limited`). `opts.logger` receives unexpected upgrade failures.
+HTTP agents keep working without it.
+
+`hub.close()` waits (up to 5 s in all) for agent operations already in flight (a reports ingest, a
+hello) and then for the site tool calls they started.
 
 ## Delivery model
 
