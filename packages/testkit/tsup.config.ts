@@ -1,9 +1,11 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: { index: 'src/index.ts' },
+  // The scripted Codex app-server and ACP agent are standalone executables (`dist/fake-codex/server.js`,
+  // `dist/fake-acp/server.js`); esbuild keeps their `#!/usr/bin/env node` line.
+  entry: { index: 'src/index.ts', 'fake-codex/server': 'src/fake-codex/server.ts', 'fake-acp/server': 'src/fake-acp/server.ts' },
   format: ['esm'],
-  dts: true,
+  dts: { entry: { index: 'src/index.ts' } },
   clean: true,
   target: 'node22',
 });

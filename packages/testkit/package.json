@@ -1,7 +1,7 @@
 {
   "name": "@uncage/testkit",
   "version": "1.0.0-next.0",
-  "description": "Test kit for Uncage 1.0: hub store and bus contracts, agent transport contract, hub harness, Node hub with WebSocket, fake agent and fake runtime",
+  "description": "Test kit for Uncage 1.0: hub store and bus contracts, agent transport contract, hub harness, Node hub with WebSocket, fake agent, fake runtime, the runtime contract suite and scripted Codex / ACP backends",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -25,7 +25,9 @@
     "lint": "eslint ."
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "2.7.0",
     "@electric-sql/pglite": "^0.5.15",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@uncage/agent": "workspace:^",
     "@uncage/hub": "workspace:^",
     "@uncage/protocol": "workspace:^",
@@ -36,6 +38,7 @@
   "private": true,
   "devDependencies": {
     "@types/pg": "^8.23.1",
+    "esbuild": "^0.28.2",
     "pg": "^8.23.1"
   }
 }

@@ -18,3 +18,24 @@ export {
 export { startNodeHub, type NodeHub, type NodeHubServerOptions } from './node-hub.js';
 export { transportContract, type TransportTarget } from './transport-contract.js';
 export { FAKE_CAPABILITIES, fakeRuntime, fakeRuntimeSource, type FakeRuntime, type FakeRuntimeStep } from './fake-runtime.js';
+export {
+  FAKE_RECORD_ENV,
+  fakeAcpCommand,
+  fakeCodexCommand,
+  readObservations,
+  splitSkillsPreamble,
+  startRecording,
+  type BackendObservation,
+  type ObservationRecorder,
+} from './fake-backends.js';
+export {
+  collect,
+  contractContext,
+  contractExec,
+  contractInput,
+  contractRecordFile,
+  recordingTarget,
+  runtimeContract,
+  STANDARD_ENV_ADDITIONS,
+  type ContractTarget,
+} from './runtime-contract.js';
