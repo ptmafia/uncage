@@ -4,3 +4,4 @@ packages:
   - 'packages/agent'
   - 'packages/testkit'
   - 'packages/runtime-claude'
+  - 'packages/runtime-codex'

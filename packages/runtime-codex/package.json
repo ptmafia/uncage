@@ -1,6 +1,6 @@
 {
   "name": "@uncage/runtime-codex",
-  "version": "0.4.0",
+  "version": "1.0.0-next.0",
   "description": "Uncage runtime adapter for Codex via the Codex App Server (stdio JSON-RPC)",
   "type": "module",
   "engines": {
@@ -30,6 +30,10 @@
     "@uncage/protocol": "workspace:^"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.5.15",
+    "@openai/codex": "0.170.0",
+    "@uncage/agent": "workspace:^",
+    "@uncage/hub": "workspace:^",
     "@uncage/testkit": "workspace:*"
   },
   "license": "MIT",
