@@ -8,7 +8,7 @@ import { collect, contractContext, contractExec, contractInput, contractRecordFi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { bridgePath, SITE_TOKEN_ENV } from './bridge.js';
 import { CLAUDE_ACP_SESSION_META } from './presets.js';
-import { acpRuntimeFromPreset, createAcpRuntime, type AcpRuntimeOptions } from './runtime.js';
+import { acpRuntimeFromPreset, createAcpRuntime, isSessionNotFound, type AcpRuntimeOptions } from './runtime.js';
 
 // The scripted ACP agent (testkit's fake, on the official SDK) plays the contract scenarios, one
 // real process per run. The custom env is declared as env additions (ledger X6).
@@ -184,6 +184,40 @@ describe('acp runtime', () => {
     const ref = (first.find((e) => e.type === 'session.ref') as { ref: string }).ref;
     const second = await collect(runtime().run(traced('recall', { nativeRef: ref }, { UNCAGE_FAKE_ACP_CAPS: '{"loadSession":true}' }), contractContext()));
     expect(second.filter((e) => e.type === 'message.completed').map((e) => (e as { text: string }).text)).toEqual(['remembered banana']);
+  });
+
+  it('a resume or load that fails for another reason, or times out, is runtime_error (the ref is kept)', async () => {
+    for (const caps of ['{"sessionCapabilities":{"resume":{}}}', '{"loadSession":true}']) {
+      const events = await collect(runtime().run(traced('recall', { nativeRef: 'sess_x' }, { UNCAGE_FAKE_ACP_CAPS: caps, UNCAGE_FAKE_ACP_RESUME: 'fail' }), contractContext()));
+      expect(last(events)).toMatchObject({ type: 'run.ended', outcome: 'failed', error: { code: 'runtime_error', message: expect.stringMatching(/resume is broken/) } });
+    }
+    const started = Date.now();
+    const hung = await collect(
+      runtime({ requestTimeoutMs: 300 }).run(traced('recall', { nativeRef: 'sess_x' }, { UNCAGE_FAKE_ACP_CAPS: '{"sessionCapabilities":{"resume":{}}}', UNCAGE_FAKE_ACP_RESUME: 'hang' }), contractContext()),
+    );
+    expect(last(hung)).toMatchObject({ type: 'run.ended', outcome: 'failed', error: { code: 'runtime_error', message: expect.stringMatching(/timed out/) } });
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
+  it('isSessionNotFound: the resource-not-found code or a not-found message only', () => {
+    expect(isSessionNotFound(Object.assign(new Error('Resource not found'), { code: -32002 }))).toBe(true);
+    expect(isSessionNotFound(new Error('Session sess_1 not found'))).toBe(true);
+    expect(isSessionNotFound(new Error('No such session: sess_1'))).toBe(true);
+    expect(isSessionNotFound(new Error('session/resume timed out after 30000 ms'))).toBe(false);
+    expect(isSessionNotFound(Object.assign(new Error('Internal error'), { code: -32603 }))).toBe(false);
+    expect(isSessionNotFound(Object.assign(new Error('Invalid params'), { code: -32602 }))).toBe(false);
+  });
+
+  it('a permission request without an allow_once option is answered cancelled, with one acp_no_allow_once warning', async () => {
+    const c = contractContext({ approve: 'allow' });
+    const events = await collect(runtime().run(traced('no-allow-once'), c));
+    expect(last(events)).toMatchObject({ type: 'run.ended', outcome: 'completed' });
+    expect(events.filter((e) => e.type === 'warning')).toEqual([expect.objectContaining({ type: 'warning', code: 'acp_no_allow_once' })]);
+    // Never asked: Uncage cannot answer it with a one-time allow.
+    expect(c.approvals).toEqual([]);
+    const answer = sent().find((m) => m.id !== undefined && m.method === undefined && JSON.stringify(m).includes('outcome'));
+    expect(answer).toMatchObject({ result: { outcome: { outcome: 'cancelled' } } });
+    expect(events.flatMap((e) => (e.type === 'message.completed' ? [e.text] : []))).toContain('permission: cancelled');
   });
 
   it('read tier: a declined plan-mode exit ends completed with the plan as the answer (seen live with claude-agent-acp)', async () => {

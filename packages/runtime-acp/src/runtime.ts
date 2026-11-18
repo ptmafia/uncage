@@ -25,7 +25,7 @@ import type {
   RuntimeProbe,
   SpawnSpec,
 } from '@uncage/protocol';
-import { killTree, resolveCommand } from '@uncage/protocol/node';
+import { KILL_GRACE_MS, LINGER_KILL_MS, killTreeAfter, resolveCommand, waitExit } from '@uncage/protocol/node';
 import { CANCELLED, NO_ALLOW_ONCE_WARNING, permissionDecision, toPermissionResponse } from './approvals.js';
 import { siteMcpServer } from './bridge.js';
 import { createAcpMapper, runFailed, withExtensions } from './map.js';
@@ -35,10 +35,9 @@ import { toPromptBlocks, unsupportedAttachment } from './prompt.js';
 import { runSkillsPreamble } from './skills.js';
 import { acpPermissions, acpTier, isKnownMode, looseness, TIER_MODES } from './tiers.js';
 
-/** After `session/cancel` (abort), give the agent this long before its process tree is killed. */
-export const KILL_GRACE_MS = 3_000;
-/** After a terminal event the agent should exit on stdin EOF; it is killed if it lingers this long. */
-export const LINGER_KILL_MS = 10_000;
+/** The shared process-tree timings (`@uncage/protocol/node`). */
+export { KILL_GRACE_MS, LINGER_KILL_MS };
+
 /** Spawn + `initialize` must finish within this long. */
 export const HANDSHAKE_TIMEOUT_MS = 15_000;
 /** Timeout of `session/new`, `session/resume` and `session/set_mode`. */
@@ -148,59 +147,19 @@ const rpcCode = (e: unknown): number | undefined => {
   const code = (e as { code?: unknown } | null)?.code;
   return typeof code === 'number' ? code : undefined;
 };
+/** ACP's (JSON-RPC) "resource not found" error code. */
+export const RESOURCE_NOT_FOUND_CODE = -32002;
+/** Whether a failed `session/resume` / `session/load` says the session does not exist. */
+export function isSessionNotFound(e: unknown): boolean {
+  if (rpcCode(e) === RESOURCE_NOT_FOUND_CODE) return true;
+  const text = `${errMessage(e)} ${JSON.stringify((e as { data?: unknown } | null)?.data ?? '')}`;
+  return /\b(session|conversation)\b.*\b(not found|does not exist|no longer exists)\b|\b(no such|unknown) (session|conversation)\b/i.test(text);
+}
 const isNotFound = (e: unknown): boolean => {
   const code = (e as NodeJS.ErrnoException | null)?.code;
   return code === 'ENOENT' || (process.platform === 'win32' && code === 'EINVAL');
 };
 const exitedOf = (child: ChildProcess): boolean => child.exitCode !== null || child.signalCode !== null;
-
-/** Whether the POSIX process group `pgid` still has members (a live group keeps its id from being reused). */
-function groupAlive(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * After the agent (its group leader) exited: whatever it left running in its group (a background
- * shell command, the stdio bridge) gets SIGTERM, then SIGKILL after `KILL_GRACE_MS`. POSIX only;
- * on Windows `killTree`'s `taskkill /T` covers the tree while the agent runs.
- */
-function reapGroup(child: ChildProcess): void {
-  const pgid = child.pid;
-  if (process.platform === 'win32' || pgid === undefined || !groupAlive(pgid)) return;
-  try {
-    process.kill(-pgid, 'SIGTERM');
-  } catch {
-    return;
-  }
-  const timer = setTimeout(() => {
-    if (!groupAlive(pgid)) return;
-    try {
-      process.kill(-pgid, 'SIGKILL');
-    } catch {
-      /* emptied meanwhile */
-    }
-  }, KILL_GRACE_MS);
-  timer.unref();
-}
-
-/**
- * Kills `child`'s tree after `ms` unless it exits first (the timer never keeps the process alive);
- * once it exited, what it left in its process group is reaped.
- */
-function killAfter(child: ChildProcess, ms: number): void {
-  if (exitedOf(child)) return reapGroup(child);
-  const timer = setTimeout(() => void killTree(child, KILL_GRACE_MS), ms);
-  timer.unref();
-  child.once('exit', () => {
-    clearTimeout(timer);
-    reapGroup(child);
-  });
-}
 
 /**
  * What the handshake behind `probe()` / `capabilities()` inherits from the agent's env (it runs
@@ -443,7 +402,7 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
     const finish = (): void => {
       settle();
       agent.end();
-      killAfter(agent.child, lingerKillMs);
+      killTreeAfter(agent.child, lingerKillMs);
     };
     let stopped = false;
     /** On abort (or an early stop): `session/cancel` after the pending answers, close stdin, kill after `KILL_GRACE_MS`. */
@@ -457,7 +416,7 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
         .then(() => (cancel ? agent.conn.agent.notify(methods.agent.session.cancel, { sessionId: sid }) : undefined))
         .catch(() => undefined)
         .finally(() => agent.end());
-      killAfter(agent.child, KILL_GRACE_MS);
+      killTreeAfter(agent.child, KILL_GRACE_MS);
     };
     const onAbort = (): void => {
       stop();
@@ -528,8 +487,12 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
           await settleIo();
           modes = r.modes;
         } catch (err) {
-          if (rpcCode(err) === AUTH_REQUIRED_CODE || gone()) return yield end(failure(err, canResume ? 'session/resume' : 'session/load', init));
-          return yield end(runFailed('native_session_lost', `${o.displayName} no longer has this conversation: ${errMessage(err)}`));
+          // Only a not-found answer means the conversation is gone (the host then forgets the ref);
+          // a timeout or any other error keeps the ref for the next run.
+          if (rpcCode(err) !== AUTH_REQUIRED_CODE && !gone() && isSessionNotFound(err)) {
+            return yield end(runFailed('native_session_lost', `${o.displayName} no longer has this conversation: ${errMessage(err)}`));
+          }
+          return yield end(failure(err, canResume ? 'session/resume' : 'session/load', init));
         } finally {
           replaying = false;
         }
@@ -690,8 +653,12 @@ export function createAcpRuntime(o: AcpRuntimeOptions): Runtime {
       }
     } finally {
       ctx.signal.removeEventListener('abort', onAbort);
-      // Aborted, or the consumer stopped early: stop the agent.
-      if (!ended) stop();
+      // Aborted, or the consumer stopped early: stop the agent and wait for it to exit (killed after
+      // `KILL_GRACE_MS`), so the run ends only once its backend is gone.
+      if (!ended) {
+        stop();
+        await waitExit(agent.child, KILL_GRACE_MS + 1000);
+      }
     }
   }
 
