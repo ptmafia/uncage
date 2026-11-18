@@ -1,9 +1,9 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { manifestHash } from '@uncage/protocol';
 import { z } from 'zod';
 import { writeFileAtomic } from '../fsutil.js';
-import { agentDir } from '../paths.js';
+import { agentDir, siteDir } from '../paths.js';
 import { keychainToken, tokenAccount, type SecretStore } from '../secrets/index.js';
 import type { SiteOptions } from '../site-link.js';
 import { grantText, type ConfirmLocale, type GrantText, type GrantTextRuntime } from '../trust/confirm-text.js';
@@ -79,15 +79,24 @@ export function unregisterSite(home: string, siteKey: string): Promise<void> {
   });
 }
 
+/** A site key usable as one path segment (what `siteKey()` produces). */
+const SITE_KEY = /^(?!\.{1,2}$)[a-z0-9._-]{1,253}$/;
+
 /**
  * Forgets a site on this computer (the local part of a revoke, also used when the hub revoked this
- * machine): its machine token, grant, pending manifest and registry entry. Its workspace
- * (`~/Uncage/<siteKey>`) is kept.
+ * machine): its machine token, grant, pending manifest and registry entry, its agent state
+ * (`~/.uncage/sites/<siteKey>`: command cursor, outbox, audit, run dirs) and its runtimes' state
+ * (`~/.uncage/runtime-state/<siteKey>`: the isolated conversations), so a later pairing, possibly
+ * with another account, inherits none of it (ledger "Ruling (final A2/B2)"). Its workspace
+ * (`~/Uncage/<siteKey>`, the user's files) is kept.
  */
 export async function removeSite(o: { home: string; siteKey: string; secrets: SecretStore; grants: GrantStore }): Promise<void> {
+  if (!SITE_KEY.test(o.siteKey)) throw new Error(`${JSON.stringify(o.siteKey)} is not a site key`);
   await o.secrets.delete(tokenAccount(o.siteKey));
   await o.grants.remove(o.siteKey);
   await unregisterSite(o.home, o.siteKey);
+  await rm(siteDir(o.home, o.siteKey), { recursive: true, force: true });
+  await rm(join(agentDir(o.home), 'runtime-state', o.siteKey), { recursive: true, force: true });
 }
 
 /** The agent's `sites` from the registry; each token is read from the secret store (cached, `keychainToken`). */
@@ -121,8 +130,10 @@ export type AcceptSiteOptions = {
  * Accepts the manifest that awaits confirmation for a site (`uncage sites accept`, spec §6.3): shows
  * what it allows (lines that widen the accepted grant marked "New:") and, once accepted, signs it as
  * the site's grant, clears the pending manifest and tells the hub (`POST /agent/grant`, best-effort).
- * `declined` and `pending` change nothing: the old grant keeps deciding and the manifest keeps
- * waiting. With nothing pending, an accepted grant answers `accepted`; no grant at all rejects.
+ * `pending` changes nothing, nor does `declined` of an upgrade: the old grant keeps deciding and the
+ * manifest keeps waiting. `declined` of a site that never had an accepted grant disconnects it
+ * (`revokeSite`: revoked on the hub, forgotten here), as at connect (ledger "Ruling (final A3/B8)").
+ * With nothing pending, an accepted grant answers `accepted`; no grant at all rejects.
  */
 export async function acceptSite(o: AcceptSiteOptions): Promise<ConfirmOutcome> {
   const entry = await entryOf(o.home, o.siteKey);
@@ -152,6 +163,10 @@ export async function acceptSite(o: AcceptSiteOptions): Promise<ConfirmOutcome> 
   let outcome: ConfirmOutcome;
   if (o.confirm) outcome = await o.confirm(text, pending.manifestHash);
   else outcome = o.acceptHash !== undefined && o.acceptHash === pending.manifestHash ? 'accepted' : 'pending';
+  if (outcome === 'declined' && !current) {
+    await revokeSite({ home: o.home, siteKey: o.siteKey, secrets: o.secrets, grants: o.grants, ...(o.fetch && { fetch: o.fetch }) });
+    return 'declined';
+  }
   if (outcome !== 'accepted') return outcome;
   await o.grants.save(o.siteKey, {
     siteOrigin: entry.origin,
@@ -170,7 +185,8 @@ export async function acceptSite(o: AcceptSiteOptions): Promise<ConfirmOutcome> 
 /**
  * Disconnects this computer from a site (`uncage sites revoke`, spec §6.3): tells the hub to revoke
  * the machine (best-effort: an unreachable hub does not keep the site connected locally), then
- * forgets the site (`removeSite`: token, grant, pending manifest, registry entry; workspace kept).
+ * forgets the site (`removeSite`: token, grant, pending manifest, registry entry, agent and runtime
+ * state; workspace kept).
  */
 export async function revokeSite(o: { home: string; siteKey: string; secrets: SecretStore; grants: GrantStore; fetch?: typeof fetch }): Promise<void> {
   const entry = (await listSites(o.home)).find((s) => s.siteKey === o.siteKey);

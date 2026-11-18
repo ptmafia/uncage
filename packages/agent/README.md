@@ -292,10 +292,12 @@ that cannot be shown falls back and is never a decline.
 
 - `acceptSite({ home, siteKey, secrets, grants, confirm?, acceptHash?, runtimes, sandbox })` (CLI:
   `uncage sites accept`) accepts the pending manifest, signs it as the grant and tells the hub.
-  Declining changes nothing.
+  Declining an upgrade changes nothing; declining a site that never had an accepted grant
+  disconnects it (`revokeSite`).
 - `revokeSite({ home, siteKey, secrets, grants })` (CLI: `uncage sites revoke`) revokes the machine
-  on the hub (best-effort) and calls `removeSite`: the token, grant, pending manifest and registry
-  entry are removed; the site's folder is kept.
+  on the hub (best-effort) and calls `removeSite`: the token, grant, pending manifest, registry
+  entry, the site's agent state (`~/.uncage/sites/<key>`) and runtime state
+  (`~/.uncage/runtime-state/<key>`) are removed; the site's folder is kept.
 
 A grant accepted while a run is in progress applies to the guard at once; the run keeps the network
 allowlist and sandbox it was prepared with until it ends.
@@ -319,7 +321,8 @@ Both check the hub's answer (same origin, a manifest that matches its hash; othe
 is revoked and the call rejects `pair_rejected`), store the token in the secret store and the
 manifest as pending, register the site in `sites.json`, then call `confirm`: `connected` (grant
 signed), `pending` (nobody could be asked; `acceptSite` finishes it) or `declined` (the machine is
-revoked on the hub and nothing is kept). A computer already holding a token or registry entry for the
+revoked on the hub and nothing is kept). Any failure after the token is stored undoes the pairing the
+same way. A computer already holding a token or registry entry for the
 site rejects with `already_bound` (one account per site per computer). Other `PairError` codes:
 `ticket_expired`, `ticket_used`, `pair_code_invalid`, `timeout`. `listSites(home)` and
 `loadSiteOptions(home, secrets)` read the registry; the latter gives `createAgent` its `sites`, each

@@ -118,6 +118,31 @@ describe('revokeSite', () => {
     expect(existsSync(join(workspaceDir(a.home, r.siteKey), 'notes.md'))).toBe(true);
   });
 
+  it("also removes the site's agent state (outbox, cursors, runs) and its runtime state (review A2/B2)", async () => {
+    const { h, a, r } = await connected();
+    const state = siteDir(a.home, r.siteKey);
+    const runtimeState = join(a.home, '.uncage', 'runtime-state', r.siteKey);
+    await mkdir(join(state, 'runs'), { recursive: true });
+    await writeFile(join(state, 'state.json'), '{"commandCursor":42}');
+    await writeFile(join(state, 'outbox.jsonl'), '{}\n');
+    await mkdir(join(runtimeState, 'claude'), { recursive: true });
+    await writeFile(join(runtimeState, 'claude', 'transcript.jsonl'), 'old account');
+    // Another site's dirs are not touched.
+    const other = join(a.home, '.uncage', 'runtime-state', 'other.test', 'claude');
+    await mkdir(other, { recursive: true });
+    await mkdir(workspaceDir(a.home, r.siteKey), { recursive: true });
+
+    await revokeSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, fetch: h.fetch });
+
+    expect(existsSync(state)).toBe(false);
+    expect(existsSync(runtimeState)).toBe(false);
+    expect(existsSync(other)).toBe(true);
+    expect(existsSync(workspaceDir(a.home, r.siteKey))).toBe(true);
+    // A key that is not one path segment never names a dir.
+    await expect(removeSite({ home: a.home, siteKey: '..', secrets: a.secrets, grants: a.grants })).rejects.toThrow(/site key/);
+    expect(existsSync(join(a.home, '.uncage'))).toBe(true);
+  });
+
   it('forgets the site locally even when the hub cannot be reached', async () => {
     const { a, r } = await connected();
     const offline: typeof fetch = async () => {
@@ -285,19 +310,76 @@ describe('acceptSite', () => {
     expect(link.status().state).toBe('online');
   });
 
-  it('accepts by hash only on an exact match; a decline keeps the old grant and the pending manifest', async () => {
+  it('accepts by hash only on an exact match', async () => {
     const { h, a, r } = await connected(V1, async () => 'pending');
     const h1 = await manifestHash(V1);
     const base = { home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, runtimes: TEST_RUNTIMES, sandbox: 'weak' as const, fetch: h.fetch };
     expect(await acceptSite({ ...base, acceptHash: 'sha256:0000' })).toBe('pending');
     expect(await a.grants.get(r.siteKey)).toBeNull();
-    expect(await acceptSite({ ...base, confirm: async () => 'declined' })).toBe('declined');
-    expect(await a.grants.getPending(r.siteKey)).not.toBeNull();
     expect(await acceptSite({ ...base, acceptHash: h1 })).toBe('accepted');
     expect((await a.grants.get(r.siteKey))?.manifestHash).toBe(h1);
     await expect.poll(async () => (await h.machines())[0]?.grant?.state, poll).toBe('accepted');
     // Nothing awaits confirmation any more: the accepted grant stands.
     expect(await acceptSite({ ...base, acceptHash: 'sha256:0000' })).toBe('accepted');
     await expect(acceptSite({ ...base, siteKey: 'other.test' })).rejects.toThrow(/not connected/i);
+  });
+
+  it('declining a site that never had an accepted grant revokes the machine and forgets the site (review A3/B8)', async () => {
+    const { h, a, r } = await connected(V1, async () => 'pending');
+    expect(await h.machines()).toHaveLength(1);
+    const out = await acceptSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, confirm: async () => 'declined', runtimes: TEST_RUNTIMES, sandbox: 'weak', fetch: h.fetch });
+    expect(out).toBe('declined');
+    expect(h.calls).toContain('POST /uncage/agent/revoke');
+    expect(await h.machines()).toEqual([]);
+    expect(await a.secrets.get(tokenAccount(r.siteKey))).toBeNull();
+    expect(await a.grants.getPending(r.siteKey)).toBeNull();
+    expect(await listSites(a.home)).toEqual([]);
+  });
+
+  it('declining an upgrade keeps the old grant, the pending manifest and the connection', async () => {
+    const { h, a, r } = await connected(V1);
+    await h.reconfigure(V2);
+    await startLink(h, a);
+    await expect.poll(async () => (await a.grants.getPending(r.siteKey))?.manifest.version, poll).toBe(2);
+    const out = await acceptSite({ home: a.home, siteKey: r.siteKey, secrets: a.secrets, grants: a.grants, confirm: async () => 'declined', runtimes: TEST_RUNTIMES, sandbox: 'weak', fetch: h.fetch });
+    expect(out).toBe('declined');
+    expect((await a.grants.get(r.siteKey))?.manifest.version).toBe(1);
+    expect(await a.grants.getPending(r.siteKey)).not.toBeNull();
+    expect(await listSites(a.home)).toHaveLength(1);
+    expect(h.calls).not.toContain('POST /uncage/agent/revoke');
+  });
+});
+
+describe('connect rollback (review A5/B8)', () => {
+  it('a failure after the token was stored revokes the machine on the hub and forgets the site', async () => {
+    const h = await startPairingHub({ capabilities: V1 });
+    closers.push(() => h.close());
+    const a = await agentHome();
+    const grants = new Proxy(a.grants, {
+      get: (t, k, rcv) => (k === 'setPending' ? async () => Promise.reject(new Error('disk full')) : Reflect.get(t, k, rcv)),
+    });
+    await expect(
+      connectTicket({ url: SITE, ticket: (await h.issueTicket()).ticket, ...a, grants, fetch: h.fetch, confirm: async () => 'accepted', name: 'box', os: 'linux', runtimes: TEST_RUNTIMES, sandbox: 'seatbelt' }),
+    ).rejects.toThrow(/disk full/);
+    expect(h.calls).toContain('POST /uncage/agent/revoke');
+    expect(await h.machines()).toEqual([]);
+    expect(await a.secrets.get(tokenAccount('site.test'))).toBeNull();
+    expect(await listSites(a.home)).toEqual([]);
+    // Nothing strands: connecting again works.
+    const again = await connectTicket({ url: SITE, ticket: (await h.issueTicket()).ticket, ...a, fetch: h.fetch, confirm: async () => 'accepted', name: 'box', os: 'linux', runtimes: TEST_RUNTIMES, sandbox: 'seatbelt' });
+    expect(again.status).toBe('connected');
+  });
+
+  it('a confirmation that throws rolls back too', async () => {
+    const h = await startPairingHub({ capabilities: V1 });
+    closers.push(() => h.close());
+    const a = await agentHome();
+    await expect(
+      connectTicket({ url: SITE, ticket: (await h.issueTicket()).ticket, ...a, fetch: h.fetch, confirm: async () => Promise.reject(new Error('no display')), name: 'box', os: 'linux', runtimes: TEST_RUNTIMES, sandbox: 'seatbelt' }),
+    ).rejects.toThrow(/no display/);
+    expect(await h.machines()).toEqual([]);
+    expect(await a.secrets.get(tokenAccount('site.test'))).toBeNull();
+    expect(await a.grants.getPending('site.test')).toBeNull();
+    expect(await listSites(a.home)).toEqual([]);
   });
 });

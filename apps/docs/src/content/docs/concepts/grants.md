@@ -109,7 +109,8 @@ Declining, or leaving the confirmation unanswered, changes nothing: the old gran
 
 ## Revoking
 
-- **On the computer**: `uncage sites revoke <site>` tells the hub to revoke the machine, then removes the machine token, the grant, any pending manifest and the site's registry entry. The site's folder `~/Uncage/<site key>/` is kept.
+- **On the computer**: `uncage sites revoke <site>` tells the hub to revoke the machine, then removes the machine token, the grant, any pending manifest, the site's registry entry, its agent state (`~/.uncage/sites/<site key>/`: command cursor, outbox, audit log) and its runtimes' state (`~/.uncage/runtime-state/<site key>/`: the site's AI conversations), so a later pairing, possibly with another account, inherits none of it. The site's folder `~/Uncage/<site key>/` (your files) is kept.
+- **Declining**: saying no in `uncage sites accept` to a site whose grant was never accepted disconnects it the same way. Declining an upgrade keeps the old grant and the connection.
 - **On the site**: `POST <base>/api/machines/:id/revoke` (the owner, from your UI). A connected agent receives a `revoke` command; from then on the token is refused `401 machine_revoked` (a WebSocket closes with 4401), and the agent forgets the site the same way.
 
 A plain `401 unauthorized` (not `machine_revoked`) stops the connection but keeps the grant and token, so a hub misconfiguration cannot wipe a user's grants.

@@ -66,7 +66,8 @@ export async function checkNotBound(o: Pick<ConnectOptions, 'url' | 'home' | 'se
  * the machine on the hub (`declined`).
  *
  * An answer for another origin, or whose manifest does not hash to its `manifestHash` (ledger X24),
- * is refused with `pair_rejected` and that machine is revoked on the hub.
+ * is refused with `pair_rejected` and that machine is revoked on the hub. Any failure once the token
+ * is stored (including a confirmation that throws) revokes the machine, forgets the site and rejects.
  */
 export async function finishConnect(o: ConnectOptions, site: DiscoveredSite, body: unknown): Promise<ConnectResult> {
   const fetchFn = o.fetch ?? fetch;
@@ -94,33 +95,41 @@ export async function finishConnect(o: ConnectOptions, site: DiscoveredSite, bod
   const result = (status: ConnectResult['status']): ConnectResult => ({ status, siteKey: key, origin: site.origin, machineId: ex.machineId });
 
   // Stored before asking: an interrupted confirmation leaves a pending site `acceptSite` can finish.
+  // Any failure from here on undoes the pairing (revoked on the hub, forgotten here), so no live
+  // machine or token strands (ledger "Ruling (final A3/B8, A5)").
   await o.secrets.set(tokenAccount(key), ex.token);
-  await o.grants.setPending(key, pending);
-  await registerSite(o.home, { siteKey: key, origin: site.origin, hubUrl: site.hubUrl, machineId: ex.machineId, connectedAt: new Date().toISOString() });
+  try {
+    await o.grants.setPending(key, pending);
+    await registerSite(o.home, { siteKey: key, origin: site.origin, hubUrl: site.hubUrl, machineId: ex.machineId, connectedAt: new Date().toISOString() });
 
-  const text = grantText(
-    {
-      identity: siteIdentity(o.url, known, new URL(site.hubUrl).pathname),
-      manifest: ex.manifest,
-      manifestHash: ex.manifestHash,
-      runtimes: o.runtimes,
-      sandbox: o.sandbox,
-    },
-    o.locale ?? 'en',
-  );
-  const outcome = await o.confirm(text, ex.manifestHash);
-  const status = { version: ex.manifest.version, hash: ex.manifestHash };
-  if (outcome === 'accepted') {
-    await o.grants.save(key, { siteOrigin: site.origin, manifest: ex.manifest, manifestHash: ex.manifestHash, acceptedAt: new Date().toISOString() });
-    await o.grants.setPending(key, null);
-    await reportGrant(fetchFn, site.hubUrl, ex.token, { state: 'accepted', ...status });
-    return result('connected');
-  }
-  if (outcome === 'declined') {
+    const text = grantText(
+      {
+        identity: siteIdentity(o.url, known, new URL(site.hubUrl).pathname),
+        manifest: ex.manifest,
+        manifestHash: ex.manifestHash,
+        runtimes: o.runtimes,
+        sandbox: o.sandbox,
+      },
+      o.locale ?? 'en',
+    );
+    const outcome = await o.confirm(text, ex.manifestHash);
+    const status = { version: ex.manifest.version, hash: ex.manifestHash };
+    if (outcome === 'accepted') {
+      await o.grants.save(key, { siteOrigin: site.origin, manifest: ex.manifest, manifestHash: ex.manifestHash, acceptedAt: new Date().toISOString() });
+      await o.grants.setPending(key, null);
+      await reportGrant(fetchFn, site.hubUrl, ex.token, { state: 'accepted', ...status });
+      return result('connected');
+    }
+    if (outcome === 'declined') {
+      await revokeOnHub(fetchFn, site.hubUrl, ex.token);
+      await removeSite({ home: o.home, siteKey: key, secrets: o.secrets, grants: o.grants });
+      return result('declined');
+    }
+    await reportGrant(fetchFn, site.hubUrl, ex.token, { state: 'pending', ...status });
+    return result('pending');
+  } catch (e) {
     await revokeOnHub(fetchFn, site.hubUrl, ex.token);
-    await removeSite({ home: o.home, siteKey: key, secrets: o.secrets, grants: o.grants });
-    return result('declined');
+    await removeSite({ home: o.home, siteKey: key, secrets: o.secrets, grants: o.grants }).catch(() => {});
+    throw e;
   }
-  await reportGrant(fetchFn, site.hubUrl, ex.token, { state: 'pending', ...status });
-  return result('pending');
 }
