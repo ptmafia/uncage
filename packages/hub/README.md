@@ -125,11 +125,24 @@ either exchange `onMachineConnected({ userId, machine: { id, name, os, ip }, via
 runs in the background: notify the user there. `clientIp(req)` supplies the IP (the hub never reads
 `X-Forwarded-For` by itself); when it returns one, the two exchange routes allow 10 attempts per
 minute per IP. `GET /.well-known/uncage` (at the site root, and under `basePath`) answers
-`{ hub, pairPage }`.
+`{ hub, pairPage }`; agents use it to find the hub and refuse a hub on another origin.
+
+The pair page and the disconnect page are yours: `hub.handle` returns `null` for
+`<basePath>/pair` and `<basePath>/machines/:id/disconnect` so they can live at the defaults
+(`disconnectUrl(machineId)` changes the notice link). On the pair page, show which account is
+signed in next to the manifest summary, so a user signed in to the wrong account notices before
+connecting. In the notice, escape `machine.name` and `machine.os`: they come from the computer.
+A pairing code is valid for 2 minutes and is spent by any exchange attempt, right or wrong. The
+hub does not decide which account a computer belongs to beyond that: the agent refuses a second
+account for a site it is already paired with (`already_bound`).
 
 `POST <base>/api/machines/:id/revoke` (the owner) and `POST <base>/agent/revoke` (the agent itself)
 revoke a machine: a `revoke` command reaches a waiting agent, and its token is then refused 401
 `machine_revoked` (the WebSocket closes 4401).
+
+More: the [grants](../../apps/docs/src/content/docs/concepts/grants.md) and
+[pairing](../../apps/docs/src/content/docs/concepts/pairing.md) pages, and the
+[agent protocol reference](../../apps/docs/src/content/docs/reference/agent-protocol.md).
 
 ## Site tools
 

@@ -22,9 +22,18 @@ browsers, edge runtimes and React Native:
   `parseRuntimeEvent`, `RuntimeCapabilities` with `RuntimeCapabilitiesSchema` (every unsupported
   1.0 must needs a reason), `RuntimeMeta`, `RuntimeProbe`, `RuntimeInfo`, `SiteMcpEndpoint`,
   `SkillSpec`, and the pure helpers `skillsPreamble` (site skills as prompt text),
-  `neutralizeSkillMarkdown` and `compactArgs`.
+  `neutralizeSkillMarkdown` and `compactArgs`;
+- **capabilities and pairing** (spec §6): `CapabilityManifest` with `CapabilityManifestSchema`
+  (loose: unknown fields are kept and hashed), `DEFAULT_MANIFEST`, `isValidNetworkRule` (a
+  lowercase `host` or `*.suffix`, optional `:port`, exact IP literals), `canonicalJson` and
+  `manifestHash` (`sha256:<hex>` over the canonical JSON, Web Crypto), `permissionWithin`;
+  `GrantStatus`, the discovery body (`SiteDiscovery`), the pairing request and answer bodies,
+  `TicketIssueResponse`, `TICKET_WARNING`, `TICKET_TTL_MS` (10 min), `PAIR_CODE_TTL_MS` (2 min) and
+  `isLoopbackCallback` (only `http://127.0.0.1:<1024-65535>/cb`). Described in the
+  [grants](../../apps/docs/src/content/docs/concepts/grants.md) and
+  [pairing](../../apps/docs/src/content/docs/concepts/pairing.md) pages.
 
-The contract, the event set, capabilities, tiers and enforcement flags are described in the
+The runtime contract, the event set, capabilities, tiers and enforcement flags are described in the
 [runtimes reference](../../apps/docs/src/content/docs/reference/runtimes.md).
 
 ## `@uncage/protocol/node`

@@ -3,6 +3,10 @@ title: "One agent, every site"
 description: "Connect a computer that already runs Uncage to another Uncage site in one click: the uncage:// link handler, uncage connect, the native confirmation with site identity checks (domain, IDN, IP, first time, look-alike), the local dashboard, and the phishing threat model."
 ---
 
+:::caution[0.x only. Replaced in 1.0 by pairing]
+This guide describes Uncage 0.x. In 1.0 it is replaced by [pairing](/docs/concepts/pairing/) (a loopback flow and one-time tickets) and the locally confirmed [grant](/docs/concepts/grants/). This page will be removed in phase 7 of the rebuild.
+:::
+
 A user installs the Uncage agent once. Every site that embeds Uncage can then use it, without another terminal: the site shows a link, the user clicks it, confirms on their own computer, and approves on the site as usual.
 
 :::note[Status]

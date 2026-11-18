@@ -3,6 +3,10 @@ title: Auth and device approval
 description: Connect the hub to your sign-in with getUser, and build the /device approval page safely (signed-in only, frame-ancestors 'none', CSRF-protected POST), in Next.js or any Node server.
 ---
 
+:::caution[0.x only. Replaced in 1.0 by pairing]
+This guide describes Uncage 0.x. In 1.0 it is replaced by [pairing](/docs/concepts/pairing/) (a loopback flow and one-time tickets) and the locally confirmed [grant](/docs/concepts/grants/). This page will be removed in phase 7 of the rebuild.
+:::
+
 The hub has no accounts of its own. It asks your website who is signed in, and it asks your website’s approval page to link a computer to that person.
 
 ## `getUser(req)`

@@ -1,59 +1,69 @@
 ---
 title: Trust model
-description: What a website using Uncage can and cannot do on a user's computer, what the user controls locally, and which guarantees are built in and cannot be switched off.
+description: What a website using Uncage 1.0 can and cannot do on a user's computer, how pairing, the locally confirmed grant, the OS sandbox and the egress proxy enforce it, and the trade-offs a user accepts.
 ---
 
-Connected Mode lets a website start work on a user’s own computer. That needs a clear answer to “what can the website do?”. Here it is.
+> This page describes Uncage **1.0** (`1.0.0-next`). For 0.x, which relied on permission modes and a local policy file instead of grants and an OS sandbox, see the 0.x documentation. The zh-cn and ja versions of this page still describe 0.x until they are translated in phase 7 of the rebuild.
+
+Uncage lets a website start work on a user's own computer. That needs a clear answer to "what can the website do there?". In 1.0 the answer is: **exactly what the site declared and the person at that computer accepted, and nothing else.**
 
 ## The short version
 
-- **The website is trusted to act for its signed-in user.** What the user does on your website counts as the user’s own action: starting runs, approving cards, calling your tools as that user.
-- **Within limits the website cannot change.** These are enforced on the user’s computer, by the agent, not by the hub:
+| Layer | What it does | Details |
+| --- | --- | --- |
+| Pairing | Only a signed-in user can link a computer to their account, and only from that computer: the pairing code is sent to the computer's own loopback address, or a one-time ticket is run there. | [Pairing](/docs/concepts/pairing/) |
+| Capability manifest | The site declares what it wants: its folder, extra hosts, whether it may run commands, its tools and skills, which runtimes, the highest permission. | [Grants](/docs/concepts/grants/) |
+| Local confirmation and grant | The agent shows that in plain language on the computer. Only after the user accepts does it store a signed grant. Any later change asks again. | [Grants](/docs/concepts/grants/#the-confirmation) |
+| Grant guard | The agent checks every command, site tool call, approval and runtime request against the local grant. The hub's copy is for display only. | [Grants](/docs/concepts/grants/#what-the-guard-checks) |
+| OS sandbox | Each run is confined to the site's own folder by the OS (Seatbelt on macOS, bubblewrap or Landlock on Linux). Windows and Linux without either are labelled as weaker. | [Sandbox](/docs/reference/sandbox/) |
+| Egress proxy | Each run reaches the network only through a proxy that allows the site, its listed hosts and the runtime's model service. | [Sandbox](/docs/reference/sandbox/#the-egress-proxy) |
+| Per-site runtime state | Each site's conversations and runtime settings are kept apart from every other site's. | [Sandbox](/docs/reference/sandbox/#per-site-runtime-state-and-logins) |
+| Audit log | Every decision is recorded on the computer, per site. | [Grants](/docs/concepts/grants/#what-the-guard-checks) |
 
-| Guarantee | How |
-| --- | --- |
-| No code or shell from the website | The hub sends only data: tool names, descriptions and JSON Schemas, skill text and template files, and commands from a fixed list (create session, start run, cancel, decide, update settings, add attachment, read snapshot / sessions / events). Tool **handlers** run on your server, never on the user’s computer. |
-| `bypassPermissions` only by the user | The agent refuses the mode with `policy_denied` unless `localPolicy.allowBypass: true` is set in `~/.uncage/agent.yaml` on that computer. No hub option can change this. |
-| Optional local cap | `localPolicy.allowedPermissionModes` limits which modes any website may use on this computer. |
-| Confirmation tools always ask | A site tool with `requiresConfirmation: true` raises an approval card on every call, even in `bypassPermissions` mode. |
-| A full local record | Every command, site tool call, file pull and approval is appended to `~/.uncage/sites/<site id>/activity.log`. `uncage activity` shows it. |
-| Fenced folders | Every session runs in its own folder, `~/Uncage/<site host>/<session id>/`, never in the user’s existing projects. File pulls are refused outside it, and symlinks are never followed. |
-| The user can disconnect at any time | `uncage sites remove <id>` revokes the computer on the website and deletes the token locally; `uncage agent uninstall` stops the agent. |
+What was actually demonstrated on each platform, and what was not run, is listed in [Sandbox: What was demonstrated](/docs/reference/sandbox/#what-was-demonstrated).
 
 ## What the website can do
 
-- Start sessions and runs on the user’s connected computers, as that user, with the permission modes the computer allows.
-- Show the user approval cards and receive the user’s decisions.
-- Offer site tools and skills. Claude Code decides when to call a tool; the call runs your handler on your server.
-- Read files **from the session’s own folder** through the file channel, from inside a tool handler.
-- Keep a replica of the conversation on its own storage (`sessionStorage: 'site'`).
-- Revoke a computer from its side (`hub.revokeMachine` or the machine list in the UI).
+Within its accepted grant, and as its signed-in user:
+
+- Start sessions and runs on the user's connected computers, with a runtime the grant allows and a permission tier up to the grant's maximum.
+- Let the runtime read and (above `read`) change files in the site's own folder `~/Uncage/<site key>/`, and run commands there when the grant says `shell: 'workspace'`.
+- Reach its own origin, the hosts it listed and the runtime's model service.
+- Offer the site tools and skills it listed. A tool call runs your handler on your server.
+- Show approval cards and receive the user's decisions.
+- Revoke a computer from its side.
 
 ## What the website cannot do
 
-- Run anything on the user’s computer other than Claude Code (or Codex) itself, in a session folder.
-- Turn on `bypassPermissions`, or use a mode outside the computer’s `allowedPermissionModes`.
-- Choose where a session runs on disk. The browser’s `workspace` field is ignored in Connected Mode; the agent creates the folder.
-- Reach another user’s computer or session. Every browser request is checked against `getUser(req)`, and a session or machine of another user answers `404`, exactly like one that does not exist.
-- See the machine token. The hub stores only its hash; the token is never logged or put in events.
-- Read the user’s Claude login. Claude Code uses its own credentials on that computer.
+- Do anything its grant does not cover. A widened manifest waits for the user to accept it on the computer; until then the old grant decides.
+- Read or write outside its folder on a computer with a real sandbox: not other sites' folders or conversations, not `~/.uncage` (tokens, grants), not `~/.ssh`, `~/Documents` or cloud credentials.
+- Reach hosts it did not list, or point one of its own names at the user's local network. (Under the weaker isolation of Windows and some Linux computers, only programs that use the proxy are filtered.)
+- Load hooks, settings or instructions into Claude Code by planting files in its folder.
+- Approve, from the browser, an action outside the grant. The agent re-checks every `allow`.
+- Bind a computer to an account without the person at that computer, or bind a second account to the same site on one computer.
+- See the machine token. The hub stores only its hash.
 
 ## What the user should know
 
-These are the trade-offs the user accepts by connecting a computer:
+These are the trade-offs a user accepts by connecting a computer:
 
-- **Claude Code acts within the session folder and its permission mode, with the user’s own account.** In `default` mode the user approves commands and edits. Claude Code itself auto-allows some actions it considers safe, such as reading files. Those still appear as tool steps.
-- **A command the user approves runs with the user’s rights**, like any Claude Code command. Approval cards show the command or path; read them.
-- **The website sees the conversation** (it routes it, and may store it). It does not see other files on the computer unless Claude Code reads them into the conversation or a tool pulls them from the session folder.
+- **On Windows, and on Linux without bubblewrap or a recent Landlock, isolation is weaker.** The site's AI can read files outside its folder; only the guard, the working directory and the proxy apply. The confirmation says so. Landlock itself has not been tested on a kernel recent enough to use it.
+- **The site's AI holds a model access token.** To use your Claude login inside a site's sandbox on macOS, the agent hands the run a short-lived access token (never the refresh token). The site's AI could send it to a host the site may reach, including the site itself. Using `claude setup-token` or an API key instead carries the same exposure with a longer-lived credential.
+- **Some runtimes are unavailable without a per-site login.** Under a real sandbox, a runtime that cannot run with per-site state and its own login is shown as unavailable for the site, rather than sharing your global runtime state with every site.
+- **On macOS, a run can read other same-user processes' start-up environment.** Keep secrets out of the environment the agent starts with.
+- **On macOS, a process a run detaches can outlive the run.** It stays confined to the site's folder and loses the network when the run ends.
+- **The website sees the conversation.** It routes it and may store it. It sees files only when the runtime reads them into the conversation or a tool returns them.
+
+The full list, with how each was measured, is in [Sandbox: Known residual risks](/docs/reference/sandbox/#known-residual-risks).
 
 ## For website developers: your side of the deal
 
-Uncage cannot protect against a website that misuses its own users’ trust, but it gives you the pieces to deserve it:
+Uncage cannot protect users from a website that misuses their trust, but it gives you the pieces to deserve it:
 
-- **Authenticate every request.** `getUser(req)` must return the real signed-in user or `null`. See [Auth and device approval](/docs/guides/auth-and-device-approval/).
-- **Protect `/device`.** Approving a code links a computer to an account. Serve it only to the signed-in user, refuse framing, and decide with a CSRF-protected POST.
-- **Check ownership in tool handlers.** `ctx.user` is the session owner; use it for every lookup (`WHERE owner = ctx.user.id`).
-- **Throw user-safe errors.** A handler’s thrown message is shown to the user and the model.
-- **Use `requiresConfirmation`** for any tool that publishes, sends, pays or deletes.
+- **Authenticate every request.** `getUser(req)` must return the real signed-in user or `null`.
+- **Build the pair page carefully.** Show which account is signed in and what the manifest asks for, serve it only to signed-in users, refuse framing, and approve with the hub's same-site JSON POST. Show the ticket warning next to every ticket command.
+- **Notify on every new computer.** Implement `onMachineConnected`; escape the computer's name and OS, which come from the computer.
+- **Ask for the least.** Keep `shell: 'none'`, `maxPermission: 'read'` and an empty `network.allow` unless you need more; every widening asks your users again.
+- **Check ownership in tool handlers.** `ctx.user` is the session owner; use it for every lookup.
 
 See also [Security](/docs/reference/security/) for the transport, tokens and limits.

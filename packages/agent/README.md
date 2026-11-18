@@ -27,16 +27,21 @@ import {
   createGrantGuard,
   importRuntime,
   loadSigningKey,
+  loadSiteOptions,
   openSecretStore,
   workspaceDir,
 } from '@uncage/agent';
 
 const home = homedir();
-const store = new GrantStore({ home, key: await loadSigningKey(await openSecretStore({ home })) });
+const secrets = await openSecretStore({ home });
+const grantStore = new GrantStore({ home, key: await loadSigningKey(secrets) });
 const agent = createAgent({
-  sites: [{ hubUrl: 'https://app.example.com/api/uncage', token: process.env.UNCAGE_MACHINE_TOKEN! }],
+  sites: await loadSiteOptions(home, secrets), // the paired sites (see "Pairing")
   runtimes: [importRuntime('claude', import.meta.resolve('@uncage/runtime-claude'))],
-  grants: createGrantGuard({ store, siteKeyOf: (site) => site, workspaceOf: (site) => workspaceDir(home, site) }), // see "Grants"
+  grants: createGrantGuard({ store: grantStore, siteKeyOf: (site) => site, workspaceOf: (site) => workspaceDir(home, site) }),
+  grantStore,
+  secrets,
+  onGrantPending: (e) => console.log(`${e.origin} asks for new capabilities: run uncage sites accept`),
 });
 
 await agent.start(); // resolves once every site loop has started, not once connected
@@ -49,7 +54,9 @@ string or an async function, read again on every `hello` and HTTP request). Two 
 a site key, i.e. the same host and port (`createAgent` throws). Other options: `home` (default `os.homedir()`), `name`, `os`,
 `agentVersion` (sent in `hello`), `outbox` bounds, `logger`, `fetch`, `link` (reconnect
 `backoff`, default 250 ms to 30 s, and `flushDelayMs`, default 20 ms) and `environment` (where runs
-execute, see "Runtimes").
+execute; default `sandboxedRunEnvironment`, see "Sandbox and egress proxy"). With `grantStore` the
+agent fetches a site's new manifest and keeps it pending (`onGrantPending`); with `grantStore` and
+`secrets` it forgets a site the hub revoked.
 
 ## What is stored locally
 
@@ -61,6 +68,13 @@ lowercased, characters outside `[a-z0-9.-]` replaced by `_`):
 | `state.json` | the command cursor, the 4096 most recent command ids, active run ids, a `sessionId` to `{ runtime, nativeRef?, settings? }` map, and the replay floor (see below) |
 | `outbox.jsonl` | reports not yet confirmed by the hub; confirmations append an `{"ack":n}` marker, and once the file is over 1 MiB it is rewritten without the confirmed reports (to its header alone when everything is confirmed) |
 | `audit.jsonl` | one line per command or runtime action (and `audit.jsonl.1`, the previous generation) |
+
+Besides the per-site files: `<home>/.uncage/sites.json` (the paired sites: site key, origin, hub
+URL, machine id), `<home>/.uncage/grants/<siteKey>.json` (the signed grant) and
+`<siteKey>.pending.json` (a manifest awaiting confirmation), `<home>/.uncage/runtime-state/<siteKey>/<runtime>/`
+(a runtime's per-site native state) and, only without an OS secret store,
+`<home>/.uncage/secrets/` (see "Secret store"). Machine tokens and the grant signing key live in the
+OS secret store. A site's folder is `<home>/Uncage/<siteKey>/`.
 
 Files are created `0600` (directories `0700`) on POSIX; rewrites are atomic and fsynced. **No session data is
 stored**: no messages, no event history, no prompts. The hub owns sessions, runs and logs; the agent
@@ -161,9 +175,10 @@ or the agent. The statuses (with capabilities) are in `agent.runtimes()` and in 
 Every run is prepared by a `RunEnvironment` (option `environment`): `siteShell(site)` (`none` or
 `workspace`), `isolation(meta)` (`isolated` or `shared` native state) and `prepare(args)`, which
 returns the run's `PreparedExec`: workspace, scratch dir, state dir, child env, shell, network
-allowlist, proxy, launch wrapper, whether an outer sandbox is present, and `cleanup()`. Phase 4
-builds it from the grant, the OS sandbox and the proxy. The default, `defaultRunEnvironment({ home,
-env?, extraEnv?, shell? })`:
+allowlist, proxy, launch wrapper, whether an outer sandbox is present, and `cleanup()`. The agent's
+default is `sandboxedRunEnvironment` (see "Sandbox and egress proxy"), which builds on
+`defaultRunEnvironment({ home, env?, extraEnv?, shell? })`, the unconfined base (used alone only in
+tests):
 
 - workspace `<home>/Uncage/<siteKey>` and scratch dir `<home>/.uncage/sites/<siteKey>/runs/<uuid>`
   (a fresh random UUID, never the hub's `runId`; both `0700`; the scratch dir is removed after the
@@ -266,14 +281,109 @@ the guard.
 `unrestrictedGrantGuard()` allows everything; it is for tests only and never a default (`grants` is a
 required option).
 
+### Confirmation, acceptance and revocation
+
+`grantText(input, locale)` is the plain-language confirmation (title, warnings, one line per
+capability; lines that widen an accepted grant start "New:"; site-supplied text is made safe to
+print). `pickConfirmMode({ platform, isTTY })` picks `gui` (a native dialog: macOS outside SSH,
+Linux with a display and zenity or kdialog, an interactive Windows session), `tty` (the user types
+the site's domain) or `none` (only a matching `acceptHash` accepts). `confirmGrant` asks; a dialog
+that cannot be shown falls back and is never a decline.
+
+- `acceptSite({ home, siteKey, secrets, grants, confirm?, acceptHash?, runtimes, sandbox })` (CLI:
+  `uncage sites accept`) accepts the pending manifest, signs it as the grant and tells the hub.
+  Declining changes nothing.
+- `revokeSite({ home, siteKey, secrets, grants })` (CLI: `uncage sites revoke`) revokes the machine
+  on the hub (best-effort) and calls `removeSite`: the token, grant, pending manifest and registry
+  entry are removed; the site's folder is kept.
+
+A grant accepted while a run is in progress applies to the guard at once; the run keeps the network
+allowlist and sandbox it was prepared with until it ends.
+
+## Pairing
+
+A computer pairs with a site in two steps: it gets a machine token for the signed-in user's account,
+then the user accepts the site's manifest on the computer. See the
+[pairing page](../../apps/docs/src/content/docs/concepts/pairing.md).
+
+- `discoverSite(url)` reads `<origin>/.well-known/uncage` (`{ hub, pairPage }`; a 404 means
+  `<origin>/uncage`). It refuses (`PairError` `pair_rejected`) a site that is not `https://`
+  (`http://` only for `localhost`, `127.x.x.x`, `[::1]`) and a hub on another origin.
+- `connectLoopback({ url, home, secrets, grants, confirm, name, os, runtimes, sandbox, openBrowser })`
+  starts a one-shot callback server on `127.0.0.1:<random port>`, opens the pair page with a PKCE S256
+  challenge, the callback and a random `state`, waits (10 minutes, `LOOPBACK_TIMEOUT_MS`) for the
+  browser to deliver the code, and exchanges code + verifier at `POST <hub>/agent/pair/exchange`.
+- `connectTicket({ …, ticket })` redeems a one-time ticket at `POST <hub>/agent/pair/ticket`.
+
+Both check the hub's answer (same origin, a manifest that matches its hash; otherwise that machine
+is revoked and the call rejects `pair_rejected`), store the token in the secret store and the
+manifest as pending, register the site in `sites.json`, then call `confirm`: `connected` (grant
+signed), `pending` (nobody could be asked; `acceptSite` finishes it) or `declined` (the machine is
+revoked on the hub and nothing is kept). A computer already holding a token or registry entry for the
+site rejects with `already_bound` (one account per site per computer). Other `PairError` codes:
+`ticket_expired`, `ticket_used`, `pair_code_invalid`, `timeout`. `listSites(home)` and
+`loadSiteOptions(home, secrets)` read the registry; the latter gives `createAgent` its `sites`, each
+token read from the secret store (cached, read again after a `401`).
+
+## Secret store
+
+`openSecretStore({ home })` opens the OS store, probed once: macOS Keychain (`security`), Linux
+Secret Service (`secret-tool` on a reachable D-Bus session) or Windows Credential Manager
+(PowerShell). Only when the OS store is clearly absent (not installed, no session bus, no Secret
+Service, no default keychain) does it fall back to `0600` files under `<home>/.uncage/secrets/`,
+with a `warning` for `uncage doctor`. A store that is present but failing (locked, timed out,
+prompt dismissed) rejects instead, so tokens already in it are never hidden by an empty file store.
+Values are single-line printable ASCII (at most 1024 characters) and never pass on a command line.
+Accounts: `token:<siteKey>` (`tokenAccount`) for machine tokens, `grant-signing-key` for the grant
+key. The macOS Keychain was tested for real; the Linux and Windows backends only against fakes.
+
+## Sandbox and egress proxy
+
+`sandboxedRunEnvironment({ home, grants })` is the default run environment (spec §6.4). It detects
+the sandbox kind once (`detectSandbox`): `seatbelt` (macOS), `bwrap` (Linux with working
+bubblewrap), `landlock` (Linux, only when `landrun` ≥ 0.1.17 enforces every rule: Landlock ABI ≥ 9),
+else `weak` (working directory and proxy only; Windows and other Linux computers, labelled in the
+confirmation). For every run it:
+
+- plans the sandbox (`planSandbox`): read-write the site's folder (read-only in the `read` tier),
+  the run's scratch dir and the runtime's per-site state dir; read-only system, toolchain, `PATH`
+  and runtime install dirs; denied `~/.uncage`, `~/Uncage`, `~/.ssh`, `~/Documents`, `~/Desktop`,
+  `~/Downloads`, cloud credential dirs, `~/.docker`, `~/.gnupg` and, on macOS, `~/Library/Keychains`;
+  everything else denied;
+- starts a per-run egress proxy (`startEgressProxy`) allowing the site origin, the manifest's
+  `network.allow` and the runtime's `modelHosts`, and audits each distinct decision as
+  `network.<host>`. Names are resolved in the agent; a name under a public registrable domain must
+  resolve to a public address (DNS rebinding into the user's network is refused);
+- wraps every backend launch: `sandbox-exec` with a per-run profile written outside the scratch dir
+  (Seatbelt), bubblewrap with its own network and pid namespaces and a bridge serving the proxy on
+  `127.0.0.1:3128` inside (bwrap), or `landrun` (TCP to the proxy's port only, on any host);
+- with a real sandbox, runs a runtime only with isolated per-site state and a login usable there:
+  one of its `credentialEnv` variables, or a `CredentialBroker` login (`claudeKeychainBroker`: on
+  macOS the short-lived Claude access token from the Keychain, never the refresh token). Otherwise
+  the runtime is unavailable for the site with a reason and hint (`claude setup-token`).
+
+`describeSandbox({ home, siteKey, meta })` returns the kind, the plan and the Seatbelt profile a run
+would get (for `uncage doctor --sandbox`). `minimalAgentEnv` / `reexecWithMinimalEnv` restart the
+agent with a minimal environment (phase 6 wires it in): on macOS a sandboxed run can read the
+start-up environment of same-user processes.
+
+What each sandbox kind was shown to block, what was not run (Landlock, Windows) and the residual
+risks (same-user process environments, detached processes outliving a stopped run on macOS, the
+Seatbelt local-address match) are recorded in
+[compatibility.md](../../docs/compatibility.md#10-trust-phase-4) and summarized in the
+[sandbox reference](../../apps/docs/src/content/docs/reference/sandbox.md). The adversarial suites
+run with `UNCAGE_SANDBOX_TESTS=1` (`src/sandbox/*.sandbox.test.ts`); Linux runs in Docker with
+the repository's `scripts/sandbox-linux.sh`.
+
 ## Status
 
-Phases 2 and 3 of the 1.0 rebuild: agent core, transports, outbox, audit and runtime hosting, tested
-end to end against the hub over HTTP and WebSocket in `@uncage/testkit` (with a fake runtime), and the
+Phases 2 to 4 of the 1.0 rebuild: agent core, transports, outbox, audit and runtime hosting, tested
+end to end against the hub over HTTP and WebSocket in `@uncage/testkit` (with a fake runtime); the
 three runtime packages on the `Runtime` contract (live results in
-[compatibility.md](../../docs/compatibility.md#10-runtimes-phase-3)). Phase 4 (in progress): the
-OS secret store, the signed grant store and the grant guard; not yet implemented: pairing, the OS
-sandbox and the network proxy (phase 4), the CLI (phase 6). CI also runs this package's tests
-on Windows.
+[compatibility.md](../../docs/compatibility.md#10-runtimes-phase-3)); pairing, the secret store,
+signed grants and the guard, the OS sandbox and the egress proxy (phase 4,
+[compatibility.md](../../docs/compatibility.md#10-trust-phase-4)). Not yet: the CLI (phase 6),
+which wires these together as `uncage connect`, `uncage sites accept|revoke` and `uncage doctor`.
+CI also runs this package's tests on Windows.
 
 MIT licensed. Docs: https://uncage-dev.vercel.app/docs/

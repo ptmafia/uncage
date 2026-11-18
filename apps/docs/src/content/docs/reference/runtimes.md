@@ -17,7 +17,7 @@ The agent does not depend on them. It loads each one on demand with `importRunti
 
 ## The contract
 
-```ts
+```ts nocheck
 interface Runtime {
   readonly meta: RuntimeMeta;
   probe(): Promise<RuntimeProbe>;
@@ -39,9 +39,9 @@ interface Runtime {
 | `stateDir` | native state dir (set through `meta.stateEnv`), or `null` for the user's own state |
 | `env` | the child environment: the backend gets exactly this plus the adapter's declared additions, never the agent's `process.env` |
 | `shell` | `none` or `workspace` |
-| `network`, `proxy` | the site's network allowlist and the agent's proxy (phase 4) |
+| `network`, `proxy` | the site's network allowlist and the run's egress proxy |
 | `innerSandbox` | whether the runtime's own sandbox is on |
-| `wrap` | when set, wraps every backend launch (the OS sandbox, phase 4) |
+| `wrap` | when set, wraps every backend launch (the OS sandbox) |
 
 Every adapter starts **one backend process per run** and ends it with the run: on cancel it interrupts the backend, kills it after 3 s if it is still running, and ends the run only once the backend has exited; after the terminal event it kills a backend still running 10 s later. On macOS and Linux the backend runs in its own process group, and once it has exited (by itself or killed) whatever it left running in that group, such as a backgrounded shell command or a dev server, gets SIGTERM, then SIGKILL 3 s later. On Windows the kill is `taskkill /T /F`, which ends the backend's whole tree only while the backend is still running: a process the backend left behind after exiting by itself is not reached. The agent's host waits for each run's runtime to end (at most 5 s) before it cleans up the run's scratch dir, and `Agent.stop()` resolves only after that.
 
@@ -99,7 +99,7 @@ A run has one tier, chosen by the site within the user's grant:
 - **`write`**: may edit the workspace; what still asks depends on the runtime (tables below).
 - **`grant`**: as `write`, but the host answers every approval request `allow` itself after the grant guard allows it (audited `approval.auto`), without asking the site.
 
-Each adapter maps a tier to a native mode, reported as `capabilities().permissions[tier] = { native, exact }`. `exact: false` means the tier was mapped to a stricter native mode, or that the backend's own rules may let it act without asking, so the tier rests on the OS sandbox (phase 4). `bypassPermissions`, `danger-full-access` and `dangerFullAccess` are never sent.
+Each adapter maps a tier to a native mode, reported as `capabilities().permissions[tier] = { native, exact }`. `exact: false` means the tier was mapped to a stricter native mode, or that the backend's own rules may let it act without asking, so the tier rests on the OS sandbox ([Sandbox](/docs/reference/sandbox/)). `bypassPermissions`, `danger-full-access` and `dangerFullAccess` are never sent.
 
 ### Claude Code (`claude`)
 
@@ -119,7 +119,7 @@ Asking is enforced with tool-wide `permissions.ask` rules. Runs load nothing fro
 | `write` | `workspace-write/on-request` | `workspaceWrite` on the workspace; network only when the site allows hosts | `externalSandbox` | no |
 | `grant` | `workspace-write/never` | as `write` | as `write` | no |
 
-No Codex tier is exact: with a shared `CODEX_HOME` (the default, see below) Codex applies the user's own config, so the user's MCP servers and exec-policy rules may act without asking Uncage (`capabilities().extensions.permissionsNote` says so). Under `on-request` Codex asks only for escalations out of its sandbox. Under `read`, a command escalation (a request to run a command outside the read-only sandbox) is declined without asking, and so are file changes and write-access requests; only network approvals are asked. Under `grant` (`never`) it never asks, so **actions inside Codex's sandbox are not checked one by one by the grant guard**: the sandbox, and in phase 4 the OS sandbox and the proxy, bound them. Every approval goes to the client (`approvalsReviewer: 'user'`), and Codex's web search is disabled.
+No Codex tier is exact: with a shared `CODEX_HOME` (the default, see below) Codex applies the user's own config, so the user's MCP servers and exec-policy rules may act without asking Uncage (`capabilities().extensions.permissionsNote` says so). Under `on-request` Codex asks only for escalations out of its sandbox. Under `read`, a command escalation (a request to run a command outside the read-only sandbox) is declined without asking, and so are file changes and write-access requests; only network approvals are asked. Under `grant` (`never`) it never asks, so **actions inside Codex's sandbox are not checked one by one by the grant guard**: Codex's own sandbox (only without an OS sandbox), the OS sandbox and the proxy bound them. Every approval goes to the client (`approvalsReviewer: 'user'`), and Codex's web search is disabled.
 
 ### ACP agents (`acp-*`)
 
@@ -133,14 +133,21 @@ Everything else is asked. Only the `claude` preset pins the agent's own permissi
 
 ## Per-site state and isolation
 
-A run's native state is **isolated** (a per-site state dir, `<home>/.uncage/runtime-state/<siteKey>/<runtimeId>`, passed through `meta.stateEnv`) when the runtime can relocate its state and one of its `credentialEnv` variables is set to a non-empty value in the agent's environment; otherwise it is **shared** (the user's own state: sessions and settings visible across sites). The mode of each runtime is in `hello.runtimes` (`isolation`).
+A run's native state is **isolated** (a per-site state dir, `<home>/.uncage/runtime-state/<siteKey>/<runtimeId>`, passed through `meta.stateEnv`) or **shared** (the user's own state: sessions and settings visible across sites). The mode of each runtime is in `hello.runtimes` (`isolation`), and each run's actual mode is in its `run.started` audit entry.
 
-| Runtime | `stateEnv` | `credentialEnv` | Notes |
+Which one a run gets depends on the sandbox ([Sandbox](/docs/reference/sandbox/#per-site-runtime-state-and-logins)):
+
+- **With a real OS sandbox** (`seatbelt`, `bwrap`, `landlock`) every run is isolated. A runtime is available to a site only if it can relocate its state and has a login usable there: one of its `credentialEnv` variables set to a non-empty value in the agent's environment, or a credential broker's login (on macOS, Claude Code's short-lived access token read from the Keychain outside the sandbox and passed as `CLAUDE_CODE_OAUTH_TOKEN`; the refresh token never leaves the Keychain). Otherwise the runtime is unavailable for the site, with a reason and a hint (`claude setup-token`, or the variables to set). It never runs with the user's shared state.
+- **Under `weak`** (no OS sandbox) a run is isolated when the runtime can relocate its state and a `credentialEnv` variable is set; otherwise it is shared, and the grant confirmation warns that the runtime keeps one conversation history shared with the user's other sites.
+
+| Runtime | `stateEnv` | `credentialEnv` | Under a real sandbox |
 | --- | --- | --- | --- |
-| `claude`, `acp-claude` | `CLAUDE_CONFIG_DIR` | `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` | the claude.ai keychain login is not visible under a fresh state dir: run `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN` |
-| `codex` | `CODEX_HOME` | `CODEX_API_KEY`, `OPENAI_API_KEY` | a shared `CODEX_HOME` loads the user's own Codex config, including their MCP servers; a user server named `uncage_site` collides with the site server |
-| `acp-gemini` | none | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | always shared |
-| other ACP agents | none | none | always shared |
+| `claude`, `acp-claude` | `CLAUDE_CONFIG_DIR` | `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` | available with either variable; on macOS also with the Keychain broker |
+| `codex` | `CODEX_HOME` | `CODEX_API_KEY`, `OPENAI_API_KEY` | available only with an API key variable |
+| `acp-gemini` | none | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | unavailable (cannot keep per-site state) |
+| other ACP agents | none | none | unavailable |
+
+With shared state (only under `weak`), a shared `CODEX_HOME` loads the user's own Codex config, including their MCP servers (a user server named `uncage_site` collides with the site server), and the runtime's credential files and state dirs (`credentialPaths`, `sharedStatePaths`) are the user's own. An isolated run never reads the user's login files: it logs in through its environment.
 
 The child environment holds only an allowlist of OS, locale, proxy and CA variables, plus the runtime's `requiredEnv` and `credentialEnv`, and the adapter's declared additions.
 
@@ -152,15 +159,21 @@ A site whose shell is `none` may only use runtimes that can enforce it (`enforce
 
 Claude Code serves the site's tools in process. For Codex and ACP agents the agent starts one loopback MCP server per run (Streamable HTTP, `http://127.0.0.1:<port>/mcp`, per-run bearer token); the adapter declares it to the backend as `uncage_site` (an ACP agent without HTTP MCP gets a stdio bridge). Every call, in process or over MCP, goes through the host's `callSiteTool`: grant guard, `requiresConfirmation` approval and audit. When the run ends or is cancelled, a pending call answers `run_ended` and the server closes.
 
-## What phase 4 supplies
+## Outer and inner sandbox
 
-The phase-3 agent runs with `defaultRunEnvironment` (no OS sandbox, no proxy, shell `workspace`) and a placeholder guard that allows everything. Phase 4 fills these hooks:
+Phase 4 supplies the agent's default `RunEnvironment`, `sandboxedRunEnvironment`, and the grant guard, `createGrantGuard`. For each run, `prepare` builds the OS sandbox from the site's accepted grant and returns a `PreparedExec` with:
 
-- a `RunEnvironment` (`siteShell`, `isolation`, `prepare`) whose `PreparedExec` sets `wrap` (the OS sandbox launch), `outerSandbox`, `network` and `proxy` from the grant;
-- a `GrantGuard` that decides each `GrantAction`, including `runtimeAction` (every runtime approval request, by kind) and site tool calls;
-- the facts each adapter already declares: `RuntimeMeta.stateEnv` and `credentialEnv` (per-site state and the credentials an isolated run may read) and `modelHosts` (what the proxy lets through), and `RuntimeCapabilities.enforcement` (whether a runtime's own sandbox, shell refusal and proxy support can be relied on);
-- optional fields the contract already carries for it: `RuntimeMeta.credentialPaths`, `installPaths` and `sharedStatePaths` (what the sandbox profile must allow), `ApprovalRequest.host` / `url` (a network target), the `runtimeAction`'s `target` (`command`, `path`, `host`, `url`, never written to the audit log), the site's `origin` passed to the guard and to `prepare`, and the run's skill names in `PrepareArgs.skills`. A `prepare` that returns shell `none` for a runtime that cannot enforce it fails the run `runtime_unavailable`.
+- `wrap`: the launch wrapper of the **outer sandbox** (`sandbox-exec` with a per-run Seatbelt profile on macOS, bubblewrap or `landrun` on Linux), applied to every backend launch; `null` under `weak`;
+- `outerSandbox`: whether a real OS sandbox confines the run;
+- `network` and `proxy`: the run's allowlist (the site origin, `network.allow` and the runtime's `modelHosts`) and its own egress proxy, which the host puts in the child environment (`HTTPS_PROXY` / `HTTP_PROXY`, `NO_PROXY` keeping loopback reachable);
+- `shell`: the grant's `shell` (`none` without a grant).
+
+The runtime's own sandbox is the **inner sandbox**. `RunExec.innerSandbox` is on for `enforcement.innerSandbox: 'nests'`, on for `standalone-only` only without an outer sandbox, and off for `none`. Claude Code and Codex are `standalone-only`, so under Seatbelt, bubblewrap and Landlock their own sandbox is off and the OS sandbox is the boundary; under `weak` it stays on. `hello.runtimes` reports both per runtime (`outerSandbox`: the sandbox kind or `none`; `innerSandbox`).
+
+The guard decides each `GrantAction`, including `runtimeAction` (every runtime approval request, by kind, with its `target`: `command`, `path`, `host`, `url`, `tool`; never written to the audit log) and site tool calls. Actions a runtime takes without asking are bounded by the OS sandbox and the proxy, not by the guard. Details: [Grants](/docs/concepts/grants/#what-the-guard-checks) and [Sandbox](/docs/reference/sandbox/).
 
 ## Live status
 
 What has been verified against real binaries, and what is still open (Codex and Gemini CLI model turns: not logged in on the test machine), is recorded in [compatibility.md, "1.0 runtimes (phase 3)"](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-runtimes-phase-3). Live suites run only with `UNCAGE_LIVE=1` and never in CI; CI runs the scripted contract suite for every runtime.
+
+Runs inside the OS sandbox: Claude Code and Claude Code over ACP ran live under Seatbelt on macOS (adversarial runs, every attack blocked); no runtime has run live under bubblewrap or Landlock, and Codex and Gemini have not run under any sandbox. See [compatibility.md, "1.0 trust (phase 4)"](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-trust-phase-4).
