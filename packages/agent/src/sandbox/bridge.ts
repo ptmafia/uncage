@@ -35,7 +35,11 @@ export function parseBridgeArgs(argv: readonly string[]): BridgeArgs {
   return { forwards, command: argv.slice(sep + 1) };
 }
 
-/** Pipes `a` and `b` into each other; an error or close on either side ends both. */
+/**
+ * Pipes `a` and `b` into each other. Both sides allow half-open connections: a side that finished
+ * sending (`end`) only ends the other side's writing, so a request that half-closes still gets its
+ * answer. An error on either side, or one side fully closed, ends both.
+ */
 function splice(a: Socket, b: Socket): void {
   const end = (): void => {
     a.destroy();
@@ -59,8 +63,8 @@ function listen(server: Server, target: ListenOptions): Promise<Server> {
 
 /** Listens on `127.0.0.1:<port>` and forwards every connection to the Unix socket `socket`. */
 export function forwardTcpToUnix(port: number, socket: string): Promise<Server> {
-  const server = createServer({ pauseOnConnect: true }, (client) => {
-    const upstream = connect(socket);
+  const server = createServer({ pauseOnConnect: true, allowHalfOpen: true }, (client) => {
+    const upstream = connect({ path: socket, allowHalfOpen: true });
     splice(client, upstream);
     client.resume();
   });
@@ -73,8 +77,8 @@ export function forwardTcpToUnix(port: number, socket: string): Promise<Server> 
  * a sandbox that has no route to the host's loopback.
  */
 export function forwardUnixToTcp(socket: string, port: number): Promise<Server> {
-  const server = createServer({ pauseOnConnect: true }, (client) => {
-    const upstream = connect({ port, host: '127.0.0.1' });
+  const server = createServer({ pauseOnConnect: true, allowHalfOpen: true }, (client) => {
+    const upstream = connect({ port, host: '127.0.0.1', allowHalfOpen: true });
     splice(client, upstream);
     client.resume();
   });
@@ -85,10 +89,12 @@ export function forwardUnixToTcp(socket: string, port: number): Promise<Server> 
 const FORWARDED: readonly NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
 
 /**
- * The bridge process: starts the forwards, runs the command (same stdio, same environment), passes
- * SIGTERM/SIGINT/SIGHUP on to it and keeps forwarding while it shuts down, then ends the way the
- * command ended (its exit code, or the same signal). Exit 125: bad arguments or a forward could not
- * listen; 127: the command could not start.
+ * The bridge process: starts the forwards, runs the command (same stdio, same environment) in its
+ * own process group, passes SIGTERM/SIGINT/SIGHUP on to that group and keeps forwarding while it
+ * shuts down, then ends the way the command ended (its exit code, or the same signal). The own
+ * group means the agent's stop signal reaches the command once (from the bridge), not twice; under
+ * bubblewrap nothing outlives the bridge anyway (the pid namespace ends with it). Exit 125: bad
+ * arguments or a forward could not listen; 127: the command could not start.
  */
 export async function bridgeCli(argv: readonly string[]): Promise<void> {
   let args: BridgeArgs;
@@ -101,10 +107,14 @@ export async function bridgeCli(argv: readonly string[]): Promise<void> {
     process.exit(125);
   }
   const [file, ...rest] = args.command;
-  const child = spawn(file!, rest, { stdio: 'inherit' });
+  const child = spawn(file!, rest, { stdio: 'inherit', detached: true });
   const handlers = FORWARDED.map((sig) => {
     const h = (): void => {
-      child.kill(sig);
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, sig);
+      } catch {
+        /* the group is gone */
+      }
     };
     process.on(sig, h);
     return [sig, h] as const;

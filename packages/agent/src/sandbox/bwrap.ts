@@ -48,7 +48,8 @@ const depth = (p: string): number => p.split('/').filter(Boolean).length;
  *   namespaces; the network namespace holds only loopback. No `--new-session` (ledger X38 asked
  *   for it): it would put the bridge in its own process group, out of reach of the agent's stop
  *   signal; `spawnRun` already starts every run with `setsid` and pipes, so the run has no
- *   controlling terminal to inject keystrokes into, and `--dev` gives it no host tty.
+ *   controlling terminal to inject keystrokes into, and `--dev` gives it no host tty (gated test:
+ *   `/dev/tty` gives ENXIO and TIOCSTI on every fd ENOTTY inside bwrap).
  * - Mounts, parents before children: the plan's `readOnly` (`--ro-bind`, except `/proc` and
  *   `/dev`, which are fresh) and `readWrite` (`--bind`), an empty `--tmpfs` over the home (nothing of
  *   it exists inside unless bound: default deny), `--dev /dev`, `--proc /proc`, `--tmpfs /tmp`, the

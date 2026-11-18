@@ -54,14 +54,20 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-/** Runs the bridge CLI from source (type stripping) as its own process. */
-function bridgeProcess(argv: string[]) {
+/** Runs the bridge CLI from source (type stripping) as its own process (`detached`: its own group, as under spawnRun). */
+function bridgeProcess(argv: string[], o: { detached?: boolean } = {}) {
   const child = spawn(
     process.execPath,
     ['--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', `import { bridgeCli } from ${JSON.stringify(pathToFileURL(BRIDGE_TS).href)}; await bridgeCli(process.argv.slice(1));`, ...argv],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
+    { stdio: ['ignore', 'pipe', 'pipe'], detached: o.detached ?? false },
   );
-  cleanups.push(() => void child.kill('SIGKILL'));
+  cleanups.push(() => {
+    try {
+      process.kill(o.detached ? -child.pid! : child.pid!, 'SIGKILL');
+    } catch {
+      /* gone */
+    }
+  });
   let out = '';
   let err = '';
   child.stdout.on('data', (d) => (out += d));
@@ -125,6 +131,39 @@ describe('bridge', () => {
     expect(await killed.exited).toEqual({ code: null, signal: 'SIGKILL' });
     const missing = bridgeProcess([sock, String(await freePort()), '--', join(dir, 'no-such-command')]);
     expect((await missing.exited).code).toBe(127);
+  });
+
+  it('a half-closed request still gets its answer', async () => {
+    const dir = await tempDir();
+    const sock = join(dir, 'p');
+    // Answers only once the client has finished sending (it half-closes).
+    const s = createServer({ allowHalfOpen: true }, (c) => {
+      let got = '';
+      c.on('data', (d) => (got += d)).on('end', () => c.end(`got ${got}`));
+    });
+    await new Promise<void>((r) => s.listen(sock, () => r()));
+    closing(s);
+    const bridge = closing(await forwardTcpToUnix(0, sock));
+    const answer = await new Promise<string>((resolve, reject) => {
+      let out = '';
+      const c = connect({ port: portOf(bridge), host: '127.0.0.1', allowHalfOpen: true }, () => c.end('request'));
+      c.on('data', (d) => (out += d)).on('end', () => resolve(out)).on('error', reject);
+    });
+    expect(answer).toBe('got request');
+  });
+
+  it.skipIf(process.platform === 'win32')('a stop signal to the whole group reaches the command once', async () => {
+    const dir = await tempDir();
+    const sock = join(dir, 'p');
+    await upperServer({ path: sock });
+    const marker = join(dir, 'count');
+    // Counts SIGTERMs (a runtime may treat a second one as "force quit"), reports after a moment.
+    const counting = `let n=0;process.on('SIGTERM',()=>{n++;setTimeout(()=>{require('fs').writeFileSync(${JSON.stringify(marker)},String(n));process.exit(0)},300)});console.log('ready');setInterval(()=>{},1000)`;
+    const b = bridgeProcess([sock, String(await freePort()), '--', process.execPath, '-e', counting], { detached: true });
+    await b.waitOut('ready');
+    process.kill(-b.child.pid!, 'SIGTERM');
+    expect(await b.exited).toEqual({ code: 0, signal: null });
+    expect(await readFile(marker, 'utf8')).toBe('1');
   });
 
   it('parses its arguments strictly', () => {

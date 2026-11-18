@@ -325,7 +325,7 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
             wrap = seatbeltWrap(profileFile);
           } else if (k === 'bwrap') {
             const t = await linuxTools();
-            wrap = bwrapWrap(plan, { bwrap: t.bwrap!, bridgeMain: t.bridgeMain!, node: t.node, innerPort, cwd: base.workspace, loopbackSockets, links: systemLinks() });
+            wrap = bwrapWrap(plan, { bwrap: t.bwrap!, bridgeMain: t.bridgeMain!, node: t.node, innerPort, cwd: planFs.realpath(base.workspace) ?? base.workspace, loopbackSockets, links: systemLinks() });
             proxyUrl = `http://127.0.0.1:${innerPort}`;
           } else {
             wrap = landrunWrap(plan, { landrun: (await linuxTools()).landrun! });
