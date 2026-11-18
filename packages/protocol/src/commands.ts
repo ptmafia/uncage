@@ -49,7 +49,7 @@ export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
     error: ErrorBodySchema.optional(),
   }),
   updateSettings: z.looseObject({ sessionId: IdSchema, settings: z.record(z.string(), z.unknown()) }),
-  // Placeholders until phase 4.
-  grantUpdate: z.looseObject({}),
-  revoke: z.looseObject({}),
+  /** The hub's current manifest differs from the agent's grant (ledger X8); the agent fetches `GET /agent/manifest`. */
+  grantUpdate: z.looseObject({ version: z.number().int().optional(), hash: z.string().optional() }),
+  revoke: z.looseObject({ reason: z.string().optional() }),
 };

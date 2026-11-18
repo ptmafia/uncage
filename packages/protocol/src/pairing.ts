@@ -1,0 +1,77 @@
+import { z } from 'zod';
+import { CapabilityManifestSchema, type CapabilityManifest } from './manifest.js';
+
+export const TICKET_WARNING = 'Do not send this command to anyone, including support.';
+export const TICKET_TTL_MS = 600_000;
+export const PAIR_CODE_TTL_MS = 120_000;
+
+/** What the agent has accepted for a site: `none`, a grant awaiting confirmation, or an accepted manifest. */
+export const GrantStatusSchema = z.looseObject({
+  state: z.enum(['none', 'pending', 'accepted']),
+  version: z.number().int().nullable(),
+  hash: z.string().nullable(),
+});
+export type GrantStatus = { state: 'none' | 'pending' | 'accepted'; version: number | null; hash: string | null };
+
+/** `GET /.well-known/uncage`. */
+export const SiteDiscoverySchema = z.looseObject({ hub: z.string(), pairPage: z.string() });
+export type SiteDiscovery = { hub: string; pairPage: string };
+
+/** `GET /api/pair?challenge&callback&state` 200 body. */
+export const PairInfoResponseSchema = z.looseObject({
+  origin: z.string(),
+  manifest: CapabilityManifestSchema,
+  manifestHash: z.string(),
+});
+export type PairInfoResponse = { origin: string; manifest: CapabilityManifest; manifestHash: string };
+
+export const PairApproveRequestSchema = z.looseObject({ challenge: z.string(), callback: z.string(), state: z.string() });
+export type PairApproveRequest = { challenge: string; callback: string; state: string };
+export const PairApproveResponseSchema = z.looseObject({ redirect: z.string() });
+export type PairApproveResponse = { redirect: string };
+
+export const PairExchangeRequestSchema = z.looseObject({
+  code: z.string(),
+  verifier: z.string(),
+  name: z.string(),
+  os: z.string(),
+});
+export type PairExchangeRequest = { code: string; verifier: string; name: string; os: string };
+
+export const TicketExchangeRequestSchema = z.looseObject({ ticket: z.string(), name: z.string(), os: z.string() });
+export type TicketExchangeRequest = { ticket: string; name: string; os: string };
+
+/** Answer of both exchanges. */
+export const PairExchangeResponseSchema = z.looseObject({
+  machineId: z.string(),
+  token: z.string(),
+  origin: z.string(),
+  hubUrl: z.string(),
+  manifest: CapabilityManifestSchema,
+  manifestHash: z.string(),
+});
+export type PairExchangeResponse = {
+  machineId: string;
+  token: string;
+  origin: string;
+  hubUrl: string;
+  manifest: CapabilityManifest;
+  manifestHash: string;
+};
+
+export const TicketIssueResponseSchema = z.looseObject({
+  ticket: z.string(),
+  expiresAt: z.string(),
+  command: z.string(),
+  warning: z.string(),
+});
+export type TicketIssueResponse = { ticket: string; expiresAt: string; command: string; warning: string };
+
+/** True only for `http://127.0.0.1:<1024-65535>/cb` with no userinfo, query or fragment. */
+export function isLoopbackCallback(url: string): boolean {
+  const m = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/cb$/.exec(url);
+  if (!m) return false;
+  const port = Number(m[1]);
+  if (m[1]!.length > 1 && m[1]!.startsWith('0')) return false;
+  return port >= 1024 && port <= 65535;
+}

@@ -10,3 +10,12 @@ describe('ERROR_CODES', () => {
     for (const c of ['grant_denied', 'grant_pending', 'runtime_unavailable']) expect(ERROR_CODES).toContain(c);
   });
 });
+
+describe('pairing error codes', () => {
+  it('are registered', async () => {
+    const { ERROR_CODES } = await import('./errors.js');
+    for (const c of ['already_bound', 'ticket_expired', 'ticket_used', 'pair_code_invalid', 'pair_rejected']) {
+      expect(ERROR_CODES).toContain(c);
+    }
+  });
+});

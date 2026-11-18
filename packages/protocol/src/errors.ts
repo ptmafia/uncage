@@ -20,6 +20,11 @@ export const ERROR_CODES = [
   'native_session_lost',
   'policy_denied',
   'tool_declined',
+  'already_bound',
+  'ticket_expired',
+  'ticket_used',
+  'pair_code_invalid',
+  'pair_rejected',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

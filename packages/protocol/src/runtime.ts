@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { RUN_PERMISSIONS, type RunPermission } from './api.js';
+import { RUN_PERMISSIONS, type RunPermission } from './permission.js';
 import { ErrorBodySchema, type ErrorBody, type ToolDescriptor } from './errors.js';
 import { decodeTolerant, type Decoded } from './frame.js';
 

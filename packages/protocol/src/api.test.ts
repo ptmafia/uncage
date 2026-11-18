@@ -22,6 +22,25 @@ const session = { id: 's', userId: 'u', machineId: 'm', runtime: 'claude', statu
 const run = { id: 'r', sessionId: 's', state: 'queued', createdAt: AT };
 const approval = { id: 'a', sessionId: 's', runId: 'r', machineId: 'm', title: 't', decision: 'allow', createdAt: AT };
 
+describe('phase 4 additions', () => {
+  const grant = { state: 'accepted', version: 2, hash: 'sha256:ab' };
+  it('hello round-trips with and without the new fields', () => {
+    const base = { protocol: { min: [1, 0], max: [1, 3] }, agentVersion: '1', name: 'n', os: 'o', runtimes: [] };
+    expect(AgentHelloRequestSchema.parse(base).grant).toBeUndefined();
+    expect(AgentHelloRequestSchema.parse({ ...base, grant }).grant).toEqual(grant);
+    expect(AgentHelloRequestSchema.safeParse({ ...base, grant: { state: 'bogus', version: null, hash: null } }).success).toBe(false);
+    const res = { protocol: [1, 0], reportCursor: 0, commandCursorHint: 0 };
+    expect(AgentHelloResponseSchema.parse(res).manifest).toBeUndefined();
+    expect(AgentHelloResponseSchema.parse({ ...res, manifest: { version: 1, hash: 'sha256:ab' } }).manifest).toEqual({ version: 1, hash: 'sha256:ab' });
+  });
+  it('MachineView round-trips with and without the new fields', () => {
+    const m = { id: 'm', name: 'n', os: 'o', lastSeenAt: AT, online: true };
+    const full = { ...m, createdAt: AT, ip: null, connectedVia: 'ticket', grant };
+    expect(MachinesListResponseSchema.parse({ machines: [m, full] }).machines[1]).toEqual(full);
+    expect(MachinesListResponseSchema.safeParse({ machines: [{ ...m, connectedVia: 'carrier' }] }).success).toBe(false);
+  });
+});
+
 describe('wire schemas', () => {
   it('accept the documented bodies and keep unknown fields', () => {
     const cases: Array<[{ safeParse(v: unknown): { success: boolean } }, unknown]> = [

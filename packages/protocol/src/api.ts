@@ -7,6 +7,8 @@ import { z } from 'zod';
 import type { Command } from './commands.js';
 import type { HubEvent } from './events.js';
 import { HubEventSchema } from './events.js';
+import { RUN_PERMISSIONS, type RunPermission } from './permission.js';
+import { GrantStatusSchema, type GrantStatus } from './pairing.js';
 import { ProtocolRangeSchema, VersionSchema, type ProtocolRange, type ProtocolVersion } from './version.js';
 
 const Seq = z.number().int().nonnegative();
@@ -25,6 +27,8 @@ export const AgentHelloRequestSchema = z.looseObject({
   name: z.string(),
   os: z.string(),
   runtimes: z.array(z.unknown()),
+  /** What the agent holds for this site; absent from agents that predate phase 4. */
+  grant: GrantStatusSchema.optional(),
 });
 export type AgentHelloRequest = {
   protocol: ProtocolRange;
@@ -32,6 +36,7 @@ export type AgentHelloRequest = {
   name: string;
   os: string;
   runtimes: unknown[];
+  grant?: GrantStatus;
 };
 
 /** `POST /agent/hello` 200 body: the negotiated version and where the agent's two cursors stand. */
@@ -39,8 +44,15 @@ export const AgentHelloResponseSchema = z.looseObject({
   protocol: VersionSchema,
   reportCursor: Seq,
   commandCursorHint: Seq,
+  /** The manifest the hub currently serves; absent from a hub that predates phase 4. */
+  manifest: z.looseObject({ version: z.number().int(), hash: z.string() }).optional(),
 });
-export type AgentHelloResponse = { protocol: ProtocolVersion; reportCursor: number; commandCursorHint: number };
+export type AgentHelloResponse = {
+  protocol: ProtocolVersion;
+  reportCursor: number;
+  commandCursorHint: number;
+  manifest?: { version: number; hash: string };
+};
 
 /**
  * One entry of the machine command log. `op` is an open string: an agent ignores ops it does not know.
@@ -147,8 +159,23 @@ export const MachineViewSchema = z.looseObject({
   os: z.string(),
   lastSeenAt: z.string(),
   online: z.boolean(),
+  // Optional on the wire: a hub that predates phase 4 omits them.
+  createdAt: z.string().optional(),
+  ip: z.string().nullable().optional(),
+  connectedVia: z.enum(['loopback', 'ticket']).nullable().optional(),
+  grant: GrantStatusSchema.optional(),
 });
-export type MachineView = { id: string; name: string; os: string; lastSeenAt: string; online: boolean };
+export type MachineView = {
+  id: string;
+  name: string;
+  os: string;
+  lastSeenAt: string;
+  online: boolean;
+  createdAt?: string;
+  ip?: string | null;
+  connectedVia?: 'loopback' | 'ticket' | null;
+  grant?: GrantStatus;
+};
 
 /** `GET /api/machines` 200 body: the user's machines that are not revoked. */
 export const MachinesListResponseSchema = z.looseObject({ machines: z.array(MachineViewSchema) });
@@ -169,9 +196,7 @@ export type CreateSessionResponse = { session: SessionView };
 export const SessionsListResponseSchema = z.looseObject({ sessions: z.array(SessionViewSchema) });
 export type SessionsListResponse = { sessions: SessionView[] };
 
-/** Permission levels a run may be started with. Kept closed: an unknown level must not be guessed at. */
-export const RUN_PERMISSIONS = ['read', 'write', 'grant'] as const;
-export type RunPermission = (typeof RUN_PERMISSIONS)[number];
+export { RUN_PERMISSIONS, type RunPermission } from './permission.js';
 
 /** `POST /api/sessions/:id/runs` body. Replaying the same `idempotencyKey` answers the run it started. */
 export const StartRunRequestSchema = z.looseObject({

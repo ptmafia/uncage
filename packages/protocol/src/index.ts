@@ -7,3 +7,5 @@ export * from './reports.js';
 export * from './api.js';
 export * from './agent-frames.js';
 export * from './runtime.js';
+export * from './manifest.js';
+export * from './pairing.js';

@@ -68,3 +68,16 @@ describe('CommandArgsSchemas ids', () => {
     }
   });
 });
+
+describe('CommandArgsSchemas.grantUpdate and revoke', () => {
+  it('grantUpdate takes { version, hash } and keeps unknown fields', () => {
+    expect(CommandArgsSchemas.grantUpdate!.parse({ version: 2, hash: 'sha256:ab', x: 1 })).toEqual({ version: 2, hash: 'sha256:ab', x: 1 });
+    expect(CommandArgsSchemas.grantUpdate!.safeParse({}).success).toBe(true);
+    expect(CommandArgsSchemas.grantUpdate!.safeParse({ version: 'two' }).success).toBe(false);
+  });
+  it('revoke takes an optional reason', () => {
+    expect(CommandArgsSchemas.revoke!.safeParse({}).success).toBe(true);
+    expect(CommandArgsSchemas.revoke!.safeParse({ reason: 'user' }).success).toBe(true);
+    expect(CommandArgsSchemas.revoke!.safeParse({ reason: 1 }).success).toBe(false);
+  });
+});
