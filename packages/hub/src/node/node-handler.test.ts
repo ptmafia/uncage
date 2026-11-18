@@ -1,0 +1,117 @@
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Hub } from '../hub.js';
+import { toNodeHandler } from './index.js';
+
+type Handle = Hub['handle'];
+let server: Server | undefined;
+
+afterEach(async () => {
+  if (!server) return;
+  server.closeAllConnections();
+  await new Promise<void>((r) => server!.close(() => r()));
+  server = undefined;
+});
+
+async function serve(handle: Handle, next?: () => void): Promise<string> {
+  const handler = toNodeHandler({ handle } as unknown as Hub);
+  server = createServer((req, res) => handler(req, res, next ? () => { next(); res.writeHead(299).end('next'); } : undefined));
+  await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+const get = (url: string, init: { method?: string; body?: string; headers?: Record<string, string> } = {}) =>
+  new Promise<IncomingMessage>((resolve, reject) => {
+    const req = httpRequest(url, { method: init.method ?? 'GET', headers: init.headers }, resolve);
+    req.on('error', reject);
+    req.end(init.body);
+  });
+const readAll = (res: IncomingMessage) =>
+  new Promise<string>((r) => {
+    let s = '';
+    res.setEncoding('utf8');
+    res.on('data', (c: string) => (s += c));
+    res.on('end', () => r(s));
+  });
+
+describe('toNodeHandler', () => {
+  it('builds the Request (method, url, headers, streamed body) and writes the Response', async () => {
+    let seen: { method: string; url: string; auth: string | null; body: string } | undefined;
+    const url = await serve(async (req) => {
+      seen = { method: req.method, url: req.url, auth: req.headers.get('authorization'), body: await req.text() };
+      return new Response('{"ok":true}', { status: 201, headers: { 'content-type': 'application/json', 'x-a': 'b' } });
+    });
+    const res = await get(`${url}/uncage/x?y=1`, { method: 'POST', body: '{"a":1}', headers: { authorization: 'Bearer t', 'content-type': 'application/json' } });
+    expect(res.statusCode).toBe(201);
+    expect(res.headers['x-a']).toBe('b');
+    expect(await readAll(res)).toBe('{"ok":true}');
+    expect(seen).toEqual({ method: 'POST', url: `${url}/uncage/x?y=1`, auth: 'Bearer t', body: '{"a":1}' });
+  });
+
+  it('toNodeHandler streams SSE before the stream ends', async () => {
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start: (c) => void (ctrl = c) });
+    const url = await serve(async () => {
+      ctrl.enqueue(new TextEncoder().encode('data: one\n\n'));
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+    });
+    const res = await get(`${url}/uncage/events`);
+    expect(res.headers['content-type']).toBe('text/event-stream');
+    res.setEncoding('utf8');
+    const first = await new Promise<string>((r) => res.once('data', (c: string) => r(c)));
+    expect(first).toBe('data: one\n\n');
+    expect(res.complete).toBe(false);
+    const rest = readAll(res);
+    ctrl.enqueue(new TextEncoder().encode('data: two\n\n'));
+    ctrl.close();
+    expect(await rest).toBe('data: two\n\n');
+  });
+
+  it('toNodeHandler aborts the request signal on client disconnect', async () => {
+    let signal: AbortSignal | undefined;
+    let cancelled = false;
+    let handled!: () => void;
+    const called = new Promise<void>((r) => (handled = r));
+    const url = await serve(async (req) => {
+      signal = req.signal;
+      handled();
+      const body = new ReadableStream<Uint8Array>({
+        start: (c) => c.enqueue(new TextEncoder().encode('data: x\n\n')),
+        cancel: () => void (cancelled = true),
+      });
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+    });
+    const res = await get(`${url}/uncage/events`);
+    await called;
+    await new Promise<void>((r) => res.once('data', () => r()));
+    res.destroy();
+    await expect.poll(() => signal?.aborted).toBe(true);
+    await expect.poll(() => cancelled).toBe(true);
+  });
+
+  it('toNodeHandler passes non-hub paths to next()', async () => {
+    let nexted = 0;
+    const url = await serve(async () => null, () => void nexted++);
+    const res = await get(`${url}/elsewhere`);
+    expect(res.statusCode).toBe(299);
+    expect(await readAll(res)).toBe('next');
+    expect(nexted).toBe(1);
+  });
+
+  it('answers 404 for non-hub paths without next', async () => {
+    const url = await serve(async () => null);
+    const res = await get(`${url}/elsewhere`);
+    expect(res.statusCode).toBe(404);
+    expect(JSON.parse(await readAll(res))).toEqual({ code: 'not_found', message: 'Not found' });
+  });
+
+  it('a thrown error in hub.handle is a 500 internal', async () => {
+    const url = await serve(async () => {
+      throw new Error('boom');
+    });
+    const res = await get(`${url}/uncage/x`);
+    expect(res.statusCode).toBe(500);
+    expect(JSON.parse(await readAll(res))).toEqual({ code: 'internal', message: 'Internal error' });
+  });
+});

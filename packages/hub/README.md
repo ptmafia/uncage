@@ -31,6 +31,25 @@ store needs a shared wake-up bus: `postgresBus({ pool, listen })` (LISTEN/NOTIFY
 connection), or `bus: 'poll'` to rely on polling alone. `createHub` refuses a shared store without
 one.
 
+## Node
+
+On a plain Node server (or Express/Connect), `@uncage/hub/node` adapts the hub and adds the agent's
+WebSocket transport (`ws` is an optional peer: install it to use `attachWebSocket`).
+
+```ts
+import { createServer } from 'node:http';
+import { attachWebSocket, toNodeHandler } from '@uncage/hub/node';
+
+const server = createServer(toNodeHandler(hub)); // or app.use(toNodeHandler(hub)): non-hub paths go to next()
+const detach = await attachWebSocket(hub, server); // agents connect to <base>/agent/ws
+server.listen(3000);
+// shutdown: await detach(); await hub.close();
+```
+
+`toNodeHandler` streams responses chunk by chunk (SSE flushes per event) and aborts the request's
+signal when the client disconnects. `attachWebSocket` pings every 30 s (`heartbeatMs`) and drops a
+socket that misses two pongs; HTTP agents keep working without it.
+
 ## Delivery model
 
 - **Session event log** (agent → hub → browser): the hub assigns each event's `seq`; browsers read
@@ -73,7 +92,7 @@ serverless hosts.
 
 - `@uncage/hub`: `createHub`, `postgresHubStore`, `memoryBus`, `pollBus`, `postgresBus`,
   `defineTool`, store types. Web-standard only (checked at build).
-- `@uncage/hub/node`: `pgliteHubStore`, `pglitePool`, `pgliteListen`. `@electric-sql/pglite` and `pg`
-  are optional peers, loaded only when used.
+- `@uncage/hub/node`: `toNodeHandler`, `attachWebSocket`, `pgliteHubStore`, `pglitePool`,
+  `pgliteListen`. `ws`, `@electric-sql/pglite` and `pg` are optional peers, loaded only when used.
 
 MIT licensed. Docs: https://uncage-dev.vercel.app/docs/
