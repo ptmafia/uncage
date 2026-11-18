@@ -125,11 +125,15 @@ export function createHub(opts: HubOptions): Hub {
     return p;
   };
   const core = createAgentCore({ store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, closeSignal: closing.signal });
+  /** A hello or reports that arrives once close() has begun is refused (503): it would not be waited for. */
+  const open = () => {
+    if (closing.signal.aborted) throw new HubHttpError(503, { code: 'internal', message: 'The hub is closing; retry shortly' });
+  };
   const agentCore: AgentCore = {
     authenticate: (token) => core.authenticate(token),
-    hello: (m, body) => track(core.hello(m, body)),
+    hello: async (m, body) => (open(), track(core.hello(m, body))),
     commands: (m, after, signal) => track(core.commands(m, after, signal)),
-    reports: (m, body) => track(core.reports(m, body)),
+    reports: async (m, body) => (open(), track(core.reports(m, body))),
   };
   registerAgentRoutes(router, agentCore);
   registerBrowserRoutes(router, {
@@ -186,7 +190,7 @@ export function createHub(opts: HubOptions): Hub {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const drained = (async () => {
         // Ops that started before close() (a slow ingest) commit first, then the tool calls they started.
-        while (inflight.size > 0) await Promise.allSettled([...inflight]);
+        await Promise.allSettled([...inflight]);
         await toolRunner.idle();
       })();
       await Promise.race([drained, new Promise<void>((r) => (timer = setTimeout(r, CLOSE_IDLE_MS)))]);
