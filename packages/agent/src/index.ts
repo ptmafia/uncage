@@ -22,3 +22,22 @@ export {
   type WsTransportOptions,
   type AutoTransportOptions,
 } from './transport/index.js';
+export {
+  unrestrictedGrantGuard,
+  type GrantAction,
+  type GrantDecision,
+  type GrantGuard,
+} from './grants.js';
+export {
+  importRuntime,
+  type HostedRuntime,
+  type HostedRuntimeProbe,
+  type HostRunInput,
+  type HostRunContext,
+  type HostRuntimeEvent,
+  type SiteToolOutcome,
+  type RuntimeSource,
+  type RuntimeInfo,
+} from './runtime/types.js';
+export { RuntimeRegistry } from './runtime/registry.js';
+export { RuntimeHost, type ReportSink, type StartRunArgs, type AuditDetail } from './runtime/host.js';
