@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { MAX_REPORTS, MAX_REPORTS_BODY_BYTES, type Report } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
 import type { AgentLogger } from './logger.js';
-import { Outbox, type OutgoingReport } from './outbox.js';
+import { MAX_REPORT_BYTES, Outbox, type OutgoingReport } from './outbox.js';
 
 const tmpFile = async () => join(await mkdtemp(join(tmpdir(), 'uncage-outbox-')), 'site', 'outbox.jsonl');
 const AT = '2026-11-18T00:00:00.000Z';
@@ -97,12 +97,108 @@ describe('Outbox', () => {
     expect(batch).toHaveLength(3);
     expect(Buffer.byteLength(JSON.stringify(batch)) + 64).toBeLessThanOrEqual(MAX_REPORTS_BODY_BYTES);
 
-    // a single report over the cap is still returned (with a warning)
+    // a report at the size limit fits a batch of one
     const huge = await Outbox.open(await tmpFile(), { logger: log });
-    await huge.enqueue(result('h', 'z'.repeat(MAX_REPORTS_BODY_BYTES)));
-    await huge.enqueue(result('h2'));
-    expect(seqs(await huge.next())).toEqual([1]);
-    expect(log.warns.length).toBeGreaterThan(0);
+    await huge.enqueue(result('h', 'z'.repeat(MAX_REPORT_BYTES - 200)));
+    await huge.enqueue(result('h2', 'z'.repeat(100_000)));
+    const one = await huge.next();
+    expect(seqs(one)).toEqual([1]);
+    expect(Buffer.byteLength(JSON.stringify(one)) + 64).toBeLessThanOrEqual(MAX_REPORTS_BODY_BYTES);
+  });
+
+  it('a report over MAX_REPORT_BYTES is truncated (events and command results) or refused (tool calls)', async () => {
+    const log = captureLogger();
+    const file = await tmpFile();
+    const o = await Outbox.open(file, { logger: log });
+    const big = 'o'.repeat(5 * 1024 * 1024);
+    await o.enqueue(ev('r1', 'run.started'));
+    await o.enqueue(ev('r1', 'tool.completed', { toolId: 't1', output: big, durationMs: 3, extra: { blob: big } }));
+    await o.enqueue(result('c1', { blob: big }));
+    await expect(
+      o.enqueue({ kind: 'toolCall', at: AT, toolCallId: 'tc1', sessionId: 's1', runId: 'r1', name: 'x', input: big }),
+    ).rejects.toThrow(/tool call report/);
+    await o.enqueue(ev('r1', 'run.completed', { runId: 'r1' }));
+    const all = await o.next();
+    expect(seqs(all)).toEqual([1, 2, 3, 4]);
+    expect(all.every((r) => Buffer.byteLength(JSON.stringify(r)) < 4096)).toBe(true);
+    const tool = all[1];
+    expect(tool?.kind === 'event' && tool.payload).toEqual({
+      toolId: 't1',
+      output: '',
+      durationMs: 3,
+      truncated: true,
+      originalBytes: expect.any(Number),
+    });
+    expect(all[2]).toMatchObject({ kind: 'commandResult', commandId: 'c1', data: { truncated: true, originalBytes: expect.any(Number) } });
+    // the truncated event's run is lossy: its terminal event ends it incomplete
+    expect(all[3]).toMatchObject({ type: 'run.incomplete', payload: { reason: 'outbox_overflow', droppedReports: 1, outcome: 'run.completed' } });
+    expect(log.warns.filter((w) => w.includes('truncated'))).toHaveLength(2);
+    expect(await (await Outbox.open(file)).next()).toEqual(all);
+  });
+
+  it('the file is rewritten to its header once an ack empties the outbox', async () => {
+    const file = await tmpFile();
+    const o = await Outbox.open(file, { maxBytes: 2048 });
+    // Many lossy runs make a big header, so the acked lines are less than half of the file.
+    for (let i = 0; i < 300; i++) await o.enqueue(delta(`run-${i}`, `secret ${'x'.repeat(40)}`));
+    const sent = await o.next();
+    await o.ack(sent.at(-1)?.seq ?? 0);
+    await o.flush();
+    const ls = await lines(file);
+    expect(ls).toHaveLength(1);
+    expect(JSON.parse(ls[0] as string)).toMatchObject({ base: sent.at(-1)?.seq });
+    expect(await readFile(file, 'utf8')).not.toContain('secret');
+  });
+
+  it('a batch the hub applies late after a timeout never collides with renumbered reports', async () => {
+    // A tiny in-memory hub with the real ingest rules: skip seq <= cursor, else continue it without a gap.
+    const hub = { cursor: 0, stored: [] as string[] };
+    const apply = (from: number, batch: Report[]): { cursor: number } | { gap: number } => {
+      if (from > hub.cursor) return { gap: hub.cursor };
+      const fresh = batch.filter((r) => r.seq > hub.cursor);
+      if (fresh.some((r, i) => r.seq !== hub.cursor + 1 + i)) return { gap: hub.cursor };
+      for (const r of fresh) hub.stored.push(String((r.kind === 'event' && (r.payload as { id?: string }).id) || ''));
+      hub.cursor += fresh.length;
+      return { cursor: hub.cursor };
+    };
+    const o = await Outbox.open(await tmpFile(), { maxBytes: 4096 });
+    const enqueued: string[] = [];
+    let n = 0;
+    const add = async (type: string) => {
+      const id = `e${n++}`;
+      enqueued.push(id);
+      await o.enqueue(ev('r1', type, { id, text: 'x'.repeat(150) }));
+    };
+    await add('run.started');
+    for (let i = 0; i < 10; i++) await add('message.delta');
+    // The post of this batch times out on the agent's side, but the hub is still applying it.
+    const stale = await o.next();
+    const staleFrom = o.cursor;
+    // The link reconnects: hello says the hub cursor is still 0.
+    await o.adopt(0);
+    // Meanwhile the run goes on and overflows the bound.
+    for (let i = 0; i < 40; i++) await add(i % 5 === 0 ? 'message.completed' : 'message.delta');
+    expect(o.stats().dropped).toBeGreaterThan(0);
+    // The stale batch lands at the hub now.
+    expect(apply(staleFrom, stale)).toEqual({ cursor: stale.length });
+    // The flush loop goes on as the site link does: post, ack, or adopt on a gap.
+    const idOf = (r: Report) => (r.kind === 'event' ? (r.payload as { id: string }).id : '');
+    const handedOut = new Set(stale.map(idOf));
+    for (let guard = 0; guard < 20 && o.stats().count > 0; guard++) {
+      const batch = await o.next();
+      for (const r of batch) handedOut.add(idOf(r));
+      const r = apply(o.cursor, batch);
+      if ('gap' in r) await o.adopt(r.gap);
+      else await o.ack(r.cursor);
+    }
+    expect(o.stats().count).toBe(0);
+    // Every report is stored exactly once, or was dropped (and counted) before it was ever sent.
+    expect(new Set(hub.stored).size).toBe(hub.stored.length);
+    expect([...handedOut].filter((id) => !hub.stored.includes(id))).toEqual([]);
+    const missing = enqueued.filter((id) => !hub.stored.includes(id));
+    expect(missing.length).toBe(o.stats().dropped);
+    expect(missing.every((id) => !handedOut.has(id))).toBe(true);
+    expect(hub.stored.slice(0, stale.length)).toEqual(stale.map(idOf));
   });
 
   it('adopt renumbers from the hub cursor when the hub is behind or ahead', async () => {

@@ -23,6 +23,13 @@ const COMPACT_DEAD_BYTES = 8 * 1024 * 1024;
 const ENVELOPE_SLACK = 64;
 /** Over the byte bound, drop down to this fraction of it, so a full outbox is not rewritten on every enqueue. */
 const LOW_WATER = 0.9;
+/**
+ * Largest single report (JSON bytes) the outbox keeps as is: a batch of one must fit the hub's body
+ * limit with room for the envelope. A bigger event or command result is truncated at enqueue.
+ */
+export const MAX_REPORT_BYTES = MAX_REPORTS_BODY_BYTES - 64 * 1024;
+/** A truncated payload keeps each top-level field whose JSON is at most this big. */
+const KEEP_FIELD_BYTES = 1024;
 
 const droppable: ReadonlySet<string> = new Set(DROPPABLE_EVENT_TYPES);
 const terminal: ReadonlySet<string> = new Set(TERMINAL_RUN_EVENTS);
@@ -42,13 +49,46 @@ type Entry = {
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isDroppable = (r: Report): boolean => r.kind === 'event' && droppable.has(r.type);
+const jsonSize = (v: unknown): number => {
+  try {
+    return Buffer.byteLength(JSON.stringify(v) ?? '');
+  } catch {
+    return Infinity;
+  }
+};
+
+/**
+ * An oversized payload's stand-in: `{ ...small fields, truncated: true, originalBytes }`. Top-level
+ * fields up to 1 KiB are kept (ids, roles, names), longer strings become `''` (so required string
+ * fields stay valid), anything else big is left out. If that is still too big, only the ids remain.
+ */
+function truncatedPayload(payload: unknown, originalBytes: number): Record<string, unknown> {
+  const marker = { truncated: true, originalBytes };
+  const out: Record<string, unknown> = {};
+  if (isRecord(payload)) {
+    for (const [k, v] of Object.entries(payload)) {
+      if (jsonSize(v) <= KEEP_FIELD_BYTES) out[k] = v;
+      else if (typeof v === 'string') out[k] = '';
+    }
+  }
+  const full = { ...out, ...marker };
+  if (jsonSize(full) <= KEEP_FIELD_BYTES * 16) return full;
+  const ids: Record<string, unknown> = {};
+  for (const k of ['messageId', 'toolId', 'runId']) if (typeof out[k] === 'string') ids[k] = out[k];
+  return { ...ids, ...marker };
+}
 
 /**
  * Durable, bounded outbox of reports for one site (`outbox.jsonl`), numbered with a contiguous `seq`.
  *
  * File format: a header line `{"base":<acked>,"lossy":{<runId>:<n>}}`, then one `{"t":<ms>,"r":<report>}`
- * line per report and `{"ack":<n>}` markers. The file is rewritten atomically after every drop, after
- * `adopt`, and when acked lines exceed half the file (or 8 MiB).
+ * line per report and `{"ack":<n>}` markers. The file is rewritten atomically after every drop or
+ * truncation, after `adopt`, when acked lines exceed half the file (or 8 MiB), and when an ack
+ * empties the outbox (so delivered text does not linger on disk).
+ *
+ * A report over `MAX_REPORT_BYTES` could never be delivered: an event or command result is
+ * truncated at enqueue (marker `truncated: true, originalBytes` in its payload / data; the event's
+ * run counts as lossy and ends `run.incomplete`); a tool call is refused (`enqueue` rejects).
  *
  * In-memory state changes synchronously in each call; writes are serialized. If a write fails the
  * promise rejects, memory keeps the change, and the next write rewrites the whole file. `next()` only
@@ -58,14 +98,19 @@ export class Outbox {
   private base = 0;
   private entries: Entry[] = [];
   private lossy = new Map<string, number>();
-  private inflightHigh = 0;
+  /**
+   * Highest seq ever handed out by `next()`. Reports up to it may be on their way to (or being applied
+   * by) the hub even after a timeout, so they are frozen: never dropped or renumbered by the bounds.
+   * Only `adopt` lowers it, when the hub's cursor shows it lost data.
+   */
+  private sentHigh = 0;
   private bytes = 0;
   private dropped = 0;
   private nextId = 1;
   private warnedOver = false;
-  /** Live droppable entries, and how many of them are in flight. */
-  private droppables = 0;
-  private inflightDroppables = 0;
+  /** Droppable entries in enqueue order; those before `dqHead` are dead or frozen. */
+  private dq: Entry[] = [];
+  private dqHead = 0;
 
   private chain: Promise<void> = Promise.resolve();
   private dirty = false;
@@ -120,20 +165,51 @@ export class Outbox {
 
   /**
    * Assign the next `seq`, append the report and enforce the bounds. Resolves with the report's seq
-   * once it is on disk (0 if the bounds dropped it right away).
+   * once it is on disk (0 if the bounds dropped it right away). Rejects, without queuing anything,
+   * for a tool call over `MAX_REPORT_BYTES`.
    */
   async enqueue(report: OutgoingReport): Promise<number> {
     const seq = this.base + this.entries.length + 1;
     let r = { ...report, seq } as Report;
-    if (this.isLossyTerminal(r)) r = this.convert(r);
-    const json = JSON.stringify(r);
+    let json = JSON.stringify(r);
+    let truncated = false;
+    if (Buffer.byteLength(json) > MAX_REPORT_BYTES) {
+      if (r.kind === 'toolCall') throw new Error(`tool call report over ${MAX_REPORT_BYTES} bytes`);
+      r = this.truncate(r, Buffer.byteLength(json));
+      truncated = true;
+      json = JSON.stringify(r);
+    }
+    if (this.isLossyTerminal(r)) {
+      r = this.convert(r);
+      json = JSON.stringify(r);
+    }
     const e: Entry = { id: this.nextId++, t: this.now(), r, json, size: Buffer.byteLength(json), live: true, onDisk: 0 };
     this.entries.push(e);
     this.bytes += e.size;
-    if (isDroppable(r)) this.droppables++;
-    if (this.enforce()) await this.requestRewrite();
+    if (isDroppable(r)) this.dq.push(e);
+    // A truncation changed the lossy runs, which only a rewrite (the header) persists.
+    if (this.enforce() || truncated) await this.requestRewrite();
     else await this.run(() => this.appendEntry(e));
     return e.live ? e.r.seq : 0;
+  }
+
+  /** The truncated form of an oversized event or command result (an event's run becomes lossy). */
+  private truncate(r: Report, originalBytes: number): Report {
+    this.log.warn('outbox: report over the size limit; truncated', {
+      kind: r.kind,
+      type: r.kind === 'event' ? r.type : undefined,
+      bytes: originalBytes,
+      limit: MAX_REPORT_BYTES,
+    });
+    if (r.kind === 'event') {
+      if (r.runId !== undefined) this.lossy.set(r.runId, (this.lossy.get(r.runId) ?? 0) + 1);
+      return { ...r, payload: truncatedPayload(r.payload, originalBytes) };
+    }
+    if (r.kind === 'commandResult') {
+      const error = r.error && { ...r.error, message: r.error.message.slice(0, KEEP_FIELD_BYTES) };
+      return { ...r, ...(error && { error }), data: { truncated: true, originalBytes } };
+    }
+    return r;
   }
 
   /**
@@ -177,23 +253,19 @@ export class Outbox {
       this.log.warn('outbox: report exceeds the batch byte limit', { seq: out[0]?.seq, bytes: total, limit: byteCap });
     }
     const last = out.at(-1);
-    if (last && last.seq > this.inflightHigh) {
-      this.inflightHigh = last.seq;
-      let n = 0;
-      for (let i = 0; i < out.length; i++) if (isDroppable((this.entries[i] as Entry).r)) n++;
-      this.inflightDroppables = n;
-    }
+    if (last && last.seq > this.sentHigh) this.sentHigh = last.seq;
     return out;
   }
 
-  /** Drop reports `<= cursor` (confirmed by the hub) and clear the in-flight mark. */
+  /** Drop reports `<= cursor` (confirmed by the hub). Reports handed out above it stay frozen. */
   ack(cursor: number): Promise<void> {
-    this.clearInflight();
     if (cursor <= this.base) return Promise.resolve();
     this.removeThrough(cursor);
     this.base = cursor;
     return this.run(async () => {
       if (this.dirty) return this.rewrite();
+      // Nothing left: rewrite to the header alone, so delivered prompt and message text leaves the disk.
+      if (this.entries.length === 0) return this.rewrite();
       const line = `${JSON.stringify({ ack: cursor })}\n`;
       await this.append(line);
       this.deadBytes += Buffer.byteLength(line);
@@ -202,23 +274,26 @@ export class Outbox {
   }
 
   /**
-   * After a hello (nothing in flight): ack `<= hubCursor`, clear in-flight marks and renumber the rest
-   * contiguously from `hubCursor + 1`. Safe because the hub applied nothing above its cursor.
-   * Resolves once the new numbering is on disk; rejects if it cannot be written.
+   * After a hello or a gap answer (no post pending on this side): ack `<= hubCursor`. The rest keeps
+   * its seqs, which already continue the hub's cursor, so a batch the hub may still be applying (sent
+   * before a timeout) can never collide with a renumbered report. Only a hub cursor below our own
+   * (the hub lost data) renumbers everything from `hubCursor + 1` and unfreezes it.
+   * Resolves once the result is on disk; rejects if it cannot be written.
    */
   adopt(hubCursor: number): Promise<void> {
-    this.clearInflight();
     const before = this.base;
-    if (hubCursor > this.base) this.removeThrough(hubCursor);
-    this.base = hubCursor;
-    const renumbered = this.renumberFrom(0);
-    if (hubCursor === before && !renumbered && !this.dirty) return this.chain;
+    if (hubCursor >= this.base) {
+      if (hubCursor > this.base) this.removeThrough(hubCursor);
+      this.base = hubCursor;
+    } else {
+      this.base = hubCursor;
+      this.sentHigh = hubCursor;
+      this.renumberFrom(0);
+      this.dq = this.entries.filter((e) => isDroppable(e.r));
+      this.dqHead = 0;
+    }
+    if (this.base === before && !this.dirty) return this.chain;
     return this.requestRewrite();
-  }
-
-  private clearInflight(): void {
-    this.inflightHigh = 0;
-    this.inflightDroppables = 0;
   }
 
   /** Resolve once every queued write has finished. */
@@ -230,23 +305,37 @@ export class Outbox {
 
   /** Index of the first entry that was never handed out by `next()` (only those may change). */
   private unsentStart(): number {
-    return Math.max(0, Math.min(this.entries.length, this.inflightHigh - this.base));
+    return Math.max(0, Math.min(this.entries.length, this.sentHigh - this.base));
+  }
+
+  /** The oldest live droppable entry never handed out, if any (amortized O(1)). */
+  private oldestUnsentDroppable(): Entry | undefined {
+    while (this.dqHead < this.dq.length) {
+      const e = this.dq[this.dqHead] as Entry;
+      if (e.live && e.r.seq > this.sentHigh) break;
+      this.dqHead++;
+    }
+    if (this.dqHead > 1024 && this.dqHead * 2 > this.dq.length) {
+      this.dq = this.dq.slice(this.dqHead);
+      this.dqHead = 0;
+    }
+    return this.dq[this.dqHead];
   }
 
   /** Apply the byte and age bounds; returns whether anything was dropped or rewritten. */
   private enforce(): boolean {
-    const start = this.unsentStart();
     const cutoff = this.now() - this.maxAgeMs;
-    const first = this.entries[start];
+    const oldest = this.oldestUnsentDroppable();
     const over = this.bytes > this.maxBytes;
-    if (!over && !(first && first.t < cutoff)) {
+    // Cheap exit (no scan, no copy): under the byte bound and no droppable report is old enough.
+    if (!over && !(oldest && oldest.t < cutoff)) {
       this.warnedOver = false;
       return false;
     }
-    const canDrop = this.droppables - this.inflightDroppables > 0;
+    const start = this.unsentStart();
     const target = over ? Math.floor(this.maxBytes * LOW_WATER) : Infinity;
     let changed = false;
-    for (let pass = 0; canDrop && pass < 4; pass++) {
+    for (let pass = 0; oldest && pass < 4; pass++) {
       const dropped = this.dropPass(start, target, cutoff);
       if (dropped === 0) break;
       changed = true;
@@ -281,7 +370,6 @@ export class Outbox {
           e.live = false;
           this.bytes -= e.size;
           this.dropped++;
-          this.droppables--;
           n++;
           const runId = e.r.kind === 'event' ? e.r.runId : undefined;
           if (runId) this.lossy.set(runId, (this.lossy.get(runId) ?? 0) + 1);
@@ -357,7 +445,6 @@ export class Outbox {
       e.live = false;
       this.bytes -= e.size;
       this.deadBytes += e.onDisk;
-      if (isDroppable(e.r)) this.droppables--;
     }
     this.entries = this.entries.slice(n);
   }
@@ -476,7 +563,7 @@ export class Outbox {
         const onDisk = Buffer.byteLength(line) + 1;
         this.entries.push({ id: this.nextId++, t: v.t, r: fixed, json, size: Buffer.byteLength(json), live: true, onDisk });
         this.bytes += Buffer.byteLength(json);
-        if (isDroppable(fixed)) this.droppables++;
+        if (isDroppable(fixed)) this.dq.push(this.entries.at(-1) as Entry);
         continue;
       }
       this.dirty = true;
