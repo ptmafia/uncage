@@ -59,6 +59,8 @@ export type SiteStatus = {
 };
 
 const STOP_FLUSH_MS = 2000;
+/** Longest stop() waits for a command being processed before it stops the runs anyway. */
+const STOP_COMMAND_MS = 5000;
 
 /** Thrown by the pull loop after a `revoke` command. */
 class Revoked extends Error {
@@ -84,6 +86,20 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     const timer = setTimeout(done, ms);
     signal.addEventListener('abort', done, { once: true });
   });
+}
+
+/** Resolves `true` when `p` settles within `ms`, else `false` after `ms`. */
+async function within(p: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([
+    p.then(
+      () => true,
+      () => true,
+    ),
+    new Promise<false>((r) => (timer = setTimeout(() => r(false), ms))),
+  ]);
+  clearTimeout(timer);
+  return settled;
 }
 
 type Session = { pull: AbortController; flush: AbortController; pulling?: Promise<void> };
@@ -128,6 +144,8 @@ export class SiteLink {
   private readonly wakers = new Set<() => void>();
   /** Failed connection attempts since the last progress (a pull answered or a batch acked). */
   private attempt = 0;
+  /** The first successful hello has decided whether this process starts with a replay floor. */
+  private floorChecked = false;
 
   constructor(o: SiteLinkOptions) {
     this.o = o;
@@ -191,7 +209,8 @@ export class SiteLink {
 
   /**
    * Stops the link: every active run ends as `run.incomplete` (`agent_stopped`), queued reports are
-   * flushed for up to 2 s while online, then the transport is closed.
+   * flushed for up to 2 s while online, then the transport is closed. A command being processed is
+   * waited for up to 5 s first.
    */
   stop(): Promise<void> {
     this.stopping ??= this.shutdown();
@@ -207,8 +226,10 @@ export class SiteLink {
     }
     this.draining = true;
     this.session?.pull.abort();
-    // Let a command being processed settle first, so a startRun cannot launch after stopAll.
-    await this.session?.pulling;
+    // Let a command being processed settle first (bounded: a guard can hang). A startRun that
+    // launches after stopAll is still never run: the host is halted then.
+    const pulling = this.session?.pulling;
+    const stuck = pulling !== undefined && !(await within(pulling, STOP_COMMAND_MS));
     if (!this.halted) {
       await this.host.stopAll('agent_stopped');
       const deadline = Date.now() + STOP_FLUSH_MS;
@@ -216,7 +237,8 @@ export class SiteLink {
         await new Promise((r) => setTimeout(r, 10));
       }
     }
-    await this.end();
+    // A stuck command holds the loop: do not wait for it a second time.
+    await this.end(stuck ? 0 : STOP_COMMAND_MS);
     await this.outbox.flush().catch(() => {});
     await this.audit.flush();
     if (this.st !== 'revoked' && this.st !== 'incompatible') this.st = 'stopped';
@@ -234,15 +256,16 @@ export class SiteLink {
     this.st = 'stopped';
   }
 
-  /** Ends the loop and closes the transport. */
-  private async end(): Promise<void> {
+  /** Ends the loop and closes the transport; waits up to `loopMs` for the loop to finish. */
+  private async end(loopMs = STOP_COMMAND_MS): Promise<void> {
     this.halted = true;
     this.halt.abort();
     this.session?.pull.abort();
     this.session?.flush.abort();
     this.notify();
     await this.transport?.close().catch(() => {});
-    await this.loop;
+    // The loop ends at once unless a command is stuck (e.g. a guard check that never answers).
+    if (this.loop) await within(this.loop, loopMs);
   }
 
   status(): SiteStatus {
@@ -294,9 +317,21 @@ export class SiteLink {
           });
           // The hub lost its log. Every command in its new log may be one this agent never saw
           // (the hint is the newest seq, not the oldest unseen one), so read it all again; the
-          // recent command ids keep already processed ones from running twice.
+          // recent command ids keep already processed ones from running twice, and the replay
+          // floor keeps any startRun in it from launching.
+          await this.state.setReplayFloor(res.commandCursorHint);
           await this.state.resetCursor(0);
+        } else if (this.state.startedEmpty && !this.floorChecked && res.reportCursor > 0) {
+          // This agent lost its state, yet the hub has its reports: the commands in the log up to
+          // the hint were delivered before and may have run. A brand-new machine (no reports yet)
+          // runs what was queued for it.
+          logger.warn('agent state was lost; commands already in the hub log will not start runs', {
+            site: this.key,
+            replayFloor: res.commandCursorHint,
+          });
+          await this.state.setReplayFloor(res.commandCursorHint);
         }
+        this.floorChecked = true;
         this.st = 'online';
         logger.info('connected', { site: this.key, transport: this.transport.kind });
         await this.connected();

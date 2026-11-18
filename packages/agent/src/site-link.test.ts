@@ -30,6 +30,10 @@ type TestHub = {
   postStatus?: number;
   /** Rewrites the hello body before the hub sees it. */
   helloBody?: (b: Record<string, unknown>) => Record<string, unknown>;
+  /** Rewrites a reports body before the hub sees it (return it unchanged to pass it through). */
+  reportsBody?: (b: Record<string, unknown>) => Record<string, unknown>;
+  /** HTTP status of every reports POST the hub answered. */
+  reportStatuses: number[];
   api(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Record<string, unknown>>;
   events(sessionId: string): Promise<HubEvent[]>;
   close(): Promise<void>;
@@ -67,6 +71,7 @@ async function startHub(): Promise<TestHub> {
     hub,
     store,
     calls: [],
+    reportStatuses: [],
     failPosts: false,
     fetch: async (input, init) => {
       let req = new Request(input, init);
@@ -80,7 +85,13 @@ async function startHub(): Promise<TestHub> {
         const body = th.helloBody((await req.json()) as Record<string, unknown>);
         req = new Request(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(body), signal: req.signal });
       }
-      return (await hub.handle(req)) ?? new Response('not found', { status: 404 });
+      if (th.reportsBody && path.endsWith('/agent/reports')) {
+        const body = th.reportsBody((await req.json()) as Record<string, unknown>);
+        req = new Request(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(body), signal: req.signal });
+      }
+      const res = (await hub.handle(req)) ?? new Response('not found', { status: 404 });
+      if (path.endsWith('/agent/reports')) th.reportStatuses.push(res.status);
+      return res;
     },
     async api(method, path, body) {
       const res = await hub.handle(
@@ -211,7 +222,8 @@ describe('SiteLink', () => {
       't2',
     ]);
     await expect.poll(() => l.status().outbox.count, poll).toBe(0);
-    expect(l.status().activeRuns).toBe(0);
+    // The run leaves the host once its state write (fsynced) is done, just after its terminal event.
+    await expect.poll(() => l.status().activeRuns, poll).toBe(0);
     await l.stop();
     expect(l.status().state).toBe('stopped');
   });
@@ -227,6 +239,10 @@ describe('SiteLink', () => {
     const runId = await startRun(th, sessionId);
     await expect.poll(runState(th, runId), poll).toBe('running');
     await l1.abandon();
+
+    // The cursor goes back (as after a hub log reset): the startRun is delivered again.
+    const state = await SiteState.open(siteDir(home, siteKey(HUB_URL)));
+    await state.resetCursor(0);
 
     const l2 = link(th, home, registry);
     await l2.start();
@@ -380,6 +396,117 @@ describe('SiteLink', () => {
     const runId = await startRun(th, session.id);
     await expect.poll(runState(th, runId), poll).toBe('completed');
   });
+});
+
+describe('SiteLink: final review fixes', () => {
+  it('an agent that lost its state never re-runs startRuns already in the hub log', async () => {
+    const th = await startHub();
+    const at = new Date().toISOString();
+    const startArgs = (runId: string) => ({ sessionId: 's1', runId, prompt: 'p', permission: 'write', tools: [], runtime: 'fake', settings: {} });
+    await th.store.tx(async (t) => {
+      await t.insertSession({ id: 's1', userId: 'u1', machineId: 'm1', runtime: 'fake', status: 'ready', settings: {}, lastSeq: 0, createdAt: at });
+      await t.insertRun({ id: 'r-done', sessionId: 's1', state: 'completed', createdAt: at, tools: [] });
+      await t.insertRun({ id: 'r-queued', sessionId: 's1', state: 'queued', createdAt: at, tools: [] });
+      await t.appendCommand('m1', { id: 'cs', op: 'createSession', args: { sessionId: 's1', runtime: 'fake' }, at });
+      await t.appendCommand('m1', { id: 'run:r-done', op: 'startRun', args: startArgs('r-done'), at });
+      await t.appendCommand('m1', { id: 'run:r-queued', op: 'startRun', args: startArgs('r-queued'), at });
+      // The hub has this machine's reports: it ran before.
+      await t.advanceReportCursor('m1', 0, 4);
+    });
+    const rt = scripted(chatty);
+    const home = await newHome(); // empty state: lost
+    const l = link(th, home, await registryOf(rt));
+    await l.start();
+    await expect.poll(runState(th, 'r-queued'), poll).toBe('failed');
+    expect(await runState(th, 'r-done')()).toBe('completed');
+    expect(rt.calls).toBe(0);
+    const failed = (await th.events('s1')).find((e) => e.type === 'run.failed');
+    expect(failed?.payload).toMatchObject({ runId: 'r-queued', error: { code: 'invalid_request' } });
+    // Commands after the floor still run.
+    const runId = await startRun(th, 's1');
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+    expect(rt.calls).toBe(1);
+    const state = await SiteState.open(siteDir(home, siteKey(HUB_URL)));
+    expect(state.replayFloor).toBe(3);
+  });
+
+  it('a 5 MiB tool.completed is stored truncated, the run ends incomplete, later reports flow', async () => {
+    const th = await startHub();
+    let big = true;
+    const rt = scripted(async function* () {
+      yield { type: 'tool.started', payload: { toolId: 't1', name: 'Bash' } };
+      if (big) yield { type: 'tool.completed', payload: { toolId: 't1', output: 'o'.repeat(5 * 1024 * 1024) } };
+      else yield { type: 'tool.completed', payload: { toolId: 't1', output: 'small' } };
+    });
+    const l = link(th, await newHome(), await registryOf(rt));
+    await l.start();
+    const sessionId = await readySession(th);
+    const r1 = await startRun(th, sessionId, 'k1');
+    await expect.poll(runState(th, r1), poll).toBe('incomplete');
+    const events = await th.events(sessionId);
+    const done = events.find((e) => e.type === 'tool.completed');
+    expect(done?.payload).toEqual({ toolId: 't1', output: '', truncated: true, originalBytes: expect.any(Number) });
+    expect(events.find((e) => e.type === 'run.incomplete')?.payload).toMatchObject({ reason: 'outbox_overflow', outcome: 'run.completed' });
+    big = false;
+    const r2 = await startRun(th, sessionId, 'k2');
+    await expect.poll(runState(th, r2), poll).toBe('completed');
+    await expect.poll(() => l.status().outbox.count, poll).toBe(0);
+  });
+
+  it('a 409 gap mid-session is adopted and the flush loop goes on', async () => {
+    const th = await startHub();
+    const rt = scripted(chatty);
+    const l = link(th, await newHome(), await registryOf(rt));
+    await l.start();
+    const sessionId = await readySession(th);
+    let skewed = 0;
+    th.reportsBody = (b) => {
+      if (skewed > 0) return b;
+      skewed++;
+      return { ...b, from: (b.from as number) + 5 };
+    };
+    const runId = await startRun(th, sessionId);
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+    expect(th.reportStatuses).toContain(409);
+    expect(th.calls.filter((c) => c.endsWith('/agent/hello'))).toHaveLength(1);
+    const types = (await th.events(sessionId)).map((e) => e.type);
+    expect(types.slice(3)).toEqual(['run.started', 'message.started', 'message.delta', 'message.delta', 'message.delta', 'message.completed', 'run.completed']);
+    expect(l.status().state).toBe('online');
+  });
+
+  it('stop() waits at most 5 s for a command stuck in the guard; the run never starts', async () => {
+    const th = await startHub();
+    let hang = false;
+    let entered!: () => void;
+    const inGuard = new Promise<void>((r) => (entered = r));
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    const guard: GrantGuard = {
+      async check(_site, a) {
+        if (hang && a.kind === 'command' && a.op === 'startRun') {
+          entered();
+          await released;
+        }
+        return { allow: true, grantRef: null };
+      },
+    };
+    const rt = scripted(blocking);
+    const l = link(th, await newHome(), await registryOf(rt), { guard });
+    await l.start();
+    const sessionId = await readySession(th);
+    hang = true;
+    await startRun(th, sessionId);
+    await inGuard;
+    const started = Date.now();
+    await l.stop();
+    const took = Date.now() - started;
+    expect(took).toBeGreaterThanOrEqual(4500);
+    expect(took).toBeLessThan(9000);
+    expect(l.status().state).toBe('stopped');
+    release();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(rt.calls).toBe(0);
+  }, 20_000);
 });
 
 describe('createAgent', () => {
