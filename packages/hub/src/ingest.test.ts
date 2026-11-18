@@ -290,6 +290,7 @@ function losingCas(inner: HubStore, n: number): HubStore {
   let left = n;
   return {
     shared: inner.shared,
+    blobs: inner.blobs,
     close: () => inner.close(),
     tx: (fn) =>
       inner.tx((t) => {
@@ -378,6 +379,7 @@ describe('ingest hardening (final review)', () => {
     const logger = { warn: (_m: string, d?: unknown) => void warnings.push(d) };
     const failing: HubStore = {
       shared: false,
+      blobs: store.blobs,
       close: () => store.close(),
       tx: (fn) =>
         store.tx((t) => {

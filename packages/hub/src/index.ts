@@ -1,3 +1,4 @@
+export { sha256Hex, type BlobStore } from './store/blob.js';
 export { postgresHubStore } from './store/postgres.js';
 export {
   TERMINAL_RUN_STATES,
@@ -5,6 +6,7 @@ export {
   type ApprovalDecision,
   type ApprovalRecord,
   type CommandInput,
+  type FileRecord,
   type HubStore,
   type HubTx,
   type MachinePatch,

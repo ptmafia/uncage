@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -30,5 +30,13 @@ describe('web-entry check', () => {
     const found = await offences(code);
     expect(found.length).toBeGreaterThan(0);
     expect(found.join('\n')).toMatch(re);
+  });
+});
+
+describe('web-entry check on the built hub entries', () => {
+  it('lists the s3 subpath next to the root entry', async () => {
+    const src = await readFile(new URL('../scripts/check-web-entry.mjs', import.meta.url), 'utf8');
+    expect(src).toContain("'dist/index.js'");
+    expect(src).toContain("'dist/s3.js'");
   });
 });

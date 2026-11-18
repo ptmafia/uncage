@@ -226,6 +226,7 @@ describe('site tools', () => {
     let failures = 0;
     const flaky: HubStore = {
       shared: store.shared,
+      blobs: store.blobs,
       close: () => store.close(),
       tx: (fn) =>
         store.tx((t) =>
@@ -293,6 +294,7 @@ describe('site tools', () => {
       // the injected clock moves 50 s between the claim and the handler start: 10 s of lease left
       const slowClock: HubStore = {
         shared: store.shared,
+        blobs: store.blobs,
         close: () => store.close(),
         tx: (fn) =>
           store.tx((t) =>

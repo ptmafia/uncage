@@ -1,10 +1,12 @@
-import type { Command, HubEvent } from '@uncage/protocol';
+import type { Command, HubEvent, RuntimeView } from '@uncage/protocol';
 import { cleanText, storableJson } from '../text.js';
+import { sqlBlobStore } from './blob.js';
 import { migrations, tableNames, type Tables } from './sql.js';
 import {
   TERMINAL_RUN_STATES,
   isTerminalRunState,
   type ApprovalRecord,
+  type FileRecord,
   type HubStore,
   type HubTx,
   type MachinePatch,
@@ -64,8 +66,31 @@ const toMachine = (r: Row): MachineRecord => {
     },
   ) as MachineRecord;
   if (r.grant_version !== null && r.grant_version !== undefined) m.grantVersion = Number(r.grant_version);
-  return m;
+  if (Array.isArray(r.runtimes)) m.runtimes = r.runtimes as RuntimeView[];
+  return withOpt(m, { runtimesReportedAt: opt(r.runtimes_reported_at) });
 };
+
+const toFile = (r: Row): FileRecord => ({
+  id: String(r.id),
+  sessionId: String(r.session_id),
+  name: String(r.name),
+  mediaType: String(r.media_type),
+  bytes: Number(r.bytes),
+  sha256: String(r.sha256),
+  state: String(r.state),
+  origin: String(r.origin),
+  createdAt: String(r.created_at),
+  userId: String(r.user_id),
+  runId: opt(r.run_id) ?? null,
+  machineId: opt(r.machine_id) ?? null,
+  chunks: Number(r.chunks),
+  idempotencyKey: opt(r.idempotency_key) ?? null,
+});
+
+/** ISO-8601 in UTC (`Z`): stored expiry timestamps are compared as text, so they must all share one form. */
+const utcIso = (s: string): string => new Date(s).toISOString();
+/** Rows that expired more than a day before `expiresAt` (UTC ISO) are purged. */
+const purgeBefore = (expiresAt: string): string => new Date(Date.parse(expiresAt) - 86_400_000).toISOString();
 
 const toSession = (r: Row): SessionRecord =>
   withOpt(
@@ -188,8 +213,8 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
     async insertMachine(m) {
       await c.query(
         `INSERT INTO ${t.machines} (id, user_id, token_hash, name, os, agent_version, protocol_major, protocol_minor, created_at, last_seen_at, revoked_at,
-           connect_ip, connected_via, grant_state, grant_version, grant_hash)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+           connect_ip, connected_via, grant_state, grant_version, grant_hash, runtimes, runtimes_reported_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18)`,
         [
           m.id,
           m.userId,
@@ -207,6 +232,8 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
           m.grantState ?? null,
           m.grantVersion ?? null,
           m.grantHash ?? null,
+          m.runtimes ? json(m.runtimes) : null,
+          m.runtimesReportedAt ?? null,
         ],
       );
     },
@@ -228,6 +255,8 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
         ['grant_state', patch.grantState],
         ['grant_version', patch.grantVersion],
         ['grant_hash', patch.grantHash],
+        ['runtimes', patch.runtimes === undefined || patch.runtimes === null ? patch.runtimes : json(patch.runtimes), '::jsonb'],
+        ['runtimes_reported_at', patch.runtimesReportedAt],
       ]);
       if (!set.sql) return;
       await c.query(`UPDATE ${t.machines} SET ${set.sql} WHERE id = $1`, [id, ...set.params]);
@@ -241,10 +270,12 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
     },
 
     async insertPairCode(pc) {
-      await c.query(`DELETE FROM ${t.pairCodes} WHERE expires_at::timestamptz < $1::timestamptz - interval '1 day'`, [pc.expiresAt]);
+      const expiresAt = utcIso(pc.expiresAt);
+      // Text comparison (all stored expiries are UTC ISO) lets the expires_at index serve the purge.
+      await c.query(`DELETE FROM ${t.pairCodes} WHERE expires_at < $1`, [purgeBefore(expiresAt)]);
       await c.query(
         `INSERT INTO ${t.pairCodes} (code_hash, user_id, challenge, callback, expires_at) VALUES ($1, $2, $3, $4, $5)`,
-        [pc.codeHash, pc.userId, pc.challenge, pc.callback, pc.expiresAt],
+        [pc.codeHash, pc.userId, pc.challenge, pc.callback, expiresAt],
       );
     },
     takePairCode: (codeHash, now) =>
@@ -263,11 +294,12 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
         }),
       ),
     async insertTicket(tk) {
-      await c.query(`DELETE FROM ${t.tickets} WHERE expires_at::timestamptz < $1::timestamptz - interval '1 day'`, [tk.expiresAt]);
+      const expiresAt = utcIso(tk.expiresAt);
+      await c.query(`DELETE FROM ${t.tickets} WHERE expires_at < $1`, [purgeBefore(expiresAt)]);
       await c.query(`INSERT INTO ${t.tickets} (ticket_hash, user_id, expires_at) VALUES ($1, $2, $3)`, [
         tk.ticketHash,
         tk.userId,
-        tk.expiresAt,
+        expiresAt,
       ]);
     },
     async takeTicket(ticketHash, now) {
@@ -488,6 +520,51 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
         [machineId, now, limit],
         toToolCall,
       ),
+
+    async insertFile(f) {
+      const { rows } = await c.query(
+        `INSERT INTO ${t.files} (id, session_id, user_id, run_id, machine_id, name, media_type, bytes, sha256, state, origin, chunks, idempotency_key, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         ON CONFLICT DO NOTHING RETURNING id`,
+        [
+          f.id,
+          f.sessionId,
+          f.userId,
+          f.runId,
+          f.machineId,
+          f.name,
+          f.mediaType,
+          f.bytes,
+          f.sha256,
+          f.state,
+          f.origin,
+          f.chunks,
+          f.idempotencyKey,
+          f.createdAt,
+        ],
+      );
+      return rows.length > 0 ? 'inserted' : 'exists';
+    },
+    getFile: (id) => one(`SELECT * FROM ${t.files} WHERE id = $1`, [id], toFile),
+    async markFileReady(id) {
+      const { rows } = await c.query(`UPDATE ${t.files} SET state = 'ready' WHERE id = $1 AND state = 'pending' RETURNING id`, [id]);
+      return rows.length > 0;
+    },
+    listRunFiles: (runId) => all(`SELECT * FROM ${t.files} WHERE run_id = $1 ORDER BY created_at, id`, [runId], toFile),
+    async putFileChunk(fileId, index, sha256) {
+      await c.query(
+        `INSERT INTO ${t.fileChunks} (file_id, idx, sha256) VALUES ($1, $2, $3)
+         ON CONFLICT (file_id, idx) DO UPDATE SET sha256 = EXCLUDED.sha256`,
+        [fileId, index, sha256],
+      );
+    },
+    fileChunks: (fileId) =>
+      all(`SELECT idx, sha256 FROM ${t.fileChunks} WHERE file_id = $1 ORDER BY idx`, [fileId], (r) => ({
+        index: Number(r.idx),
+        sha256: String(r.sha256),
+      })),
+    findFileByIdempotencyKey: (sessionId, key) =>
+      one(`SELECT * FROM ${t.files} WHERE session_id = $1 AND idempotency_key = $2`, [sessionId, key], toFile),
   };
 }
 
@@ -530,6 +607,7 @@ export function sqlHubStore(pool: SqlPool, tablePrefix: string, shared: boolean,
   let closed: Promise<void> | undefined;
   return {
     shared,
+    blobs: sqlBlobStore(pool, t),
     tx(fn) {
       if (closed) return Promise.reject(new Error('HubStore is closed'));
       return inTx(pool, (c) => fn(hubTx(c, t)));

@@ -211,6 +211,7 @@ describe('POST /api/sessions', () => {
     // the first getMachine in each tx returns a stale copy without revokedAt (a revoke racing the request)
     const stale: HubStore = {
       shared: store.shared,
+      blobs: store.blobs,
       close: () => store.close(),
       tx: (fn) =>
         store.tx((t) => {

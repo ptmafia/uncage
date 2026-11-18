@@ -1,4 +1,5 @@
-import type { Command, ErrorBody, HubEvent, ProtocolVersion } from '@uncage/protocol';
+import type { Command, ErrorBody, FileView, HubEvent, ProtocolVersion, RuntimeView } from '@uncage/protocol';
+import type { BlobStore } from './blob.js';
 
 /** The subset of `pg.Pool` the hub uses. A `pg.Pool` satisfies it as is. */
 export interface SqlPool {
@@ -31,6 +32,9 @@ export type MachineRecord = {
   grantState?: 'none' | 'pending' | 'accepted';
   grantVersion?: number;
   grantHash?: string;
+  /** What the agent reported at hello (phase 5); absent until reported (old agents never do). */
+  runtimes?: RuntimeView[] | null;
+  runtimesReportedAt?: string | null;
 };
 
 export type SessionStatus = 'pending' | 'ready' | 'failed';
@@ -101,7 +105,23 @@ export type ToolCallRecord = {
 /** `undefined` leaves a column as is; `null` clears `grantVersion` / `grantHash`. */
 export type MachinePatch = Partial<
   Pick<MachineRecord, 'name' | 'os' | 'agentVersion' | 'protocol' | 'revokedAt' | 'connectIp' | 'connectedVia' | 'grantState'>
-> & { grantVersion?: number | null; grantHash?: string | null };
+> & {
+  grantVersion?: number | null;
+  grantHash?: string | null;
+  runtimes?: RuntimeView[] | null;
+  runtimesReportedAt?: string | null;
+};
+
+/** A file entity (bytes live in the BlobStore, by chunk or whole, keyed by SHA-256). */
+export type FileRecord = FileView & {
+  userId: string;
+  runId: string | null;
+  machineId: string | null;
+  /** Number of chunks an agent upload takes (1 for a browser upload). */
+  chunks: number;
+  /** Browser upload `idempotency-key`, unique per session. */
+  idempotencyKey: string | null;
+};
 
 /** A loopback pairing code (stored by hash only) waiting for its PKCE exchange. */
 export type PairCodeRecord = {
@@ -221,11 +241,25 @@ export interface HubTx {
    * (`leaseUntil <= now`). Oldest first, at most `limit` (default 20).
    */
   listRunnableToolCalls(machineId: string, now: string, limit?: number): Promise<ToolCallRecord[]>;
+
+  /** Inserts the file unless its id or its (session, idempotency key) exists (then nothing changes). */
+  insertFile(f: FileRecord): Promise<'inserted' | 'exists'>;
+  getFile(id: string): Promise<FileRecord | null>;
+  /** `pending` to `ready`, once: returns whether this call moved it (never back, never twice). */
+  markFileReady(id: string): Promise<boolean>;
+  /** The run's files, oldest first. */
+  listRunFiles(runId: string): Promise<FileRecord[]>;
+  /** Records chunk `index` with its hash; a replay of the same `(fileId, index)` replaces nothing visible. */
+  putFileChunk(fileId: string, index: number, sha256: string): Promise<void>;
+  fileChunks(fileId: string): Promise<Array<{ index: number; sha256: string }>>;
+  findFileByIdempotencyKey(sessionId: string, key: string): Promise<FileRecord | null>;
 }
 
 export interface HubStore {
   /** True when several hub nodes can share this store (Postgres); false for a single-node store (PGlite). */
   readonly shared: boolean;
+  /** Where file bytes live. Default: a Postgres `bytea` table in this database; `createHub({ blobs })` overrides. */
+  readonly blobs: BlobStore;
   tx<T>(fn: (t: HubTx) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }

@@ -1,4 +1,4 @@
-import { CapabilityManifestSchema, DEFAULT_MANIFEST, manifestHash, type CapabilityManifest } from '@uncage/protocol';
+import { CapabilityManifestSchema, DEFAULT_MANIFEST, MAX_FILE_BYTES_DEFAULT, manifestHash, type CapabilityManifest } from '@uncage/protocol';
 import { z } from 'zod';
 import { registerAgentRoutes } from './agent-api.js';
 import { createAgentChannel, type AgentChannel } from './agent-channel.js';
@@ -10,6 +10,7 @@ import { HubHttpError, errorResponse } from './http/errors.js';
 import { createRouter } from './http/router.js';
 import { silentLogger, type HubLogger } from './logger.js';
 import { discoveryResponse, registerPairingRoutes, type MachineConnectedEvent } from './pairing.js';
+import type { BlobStore } from './store/blob.js';
 import type { HubStore } from './store/types.js';
 import { createToolRunner, type SiteTool } from './tools.js';
 
@@ -72,6 +73,10 @@ export type HubOptions = {
    * return it from here only when your proxy sets it.
    */
   clientIp?: (req: Request) => string | null;
+  /** Where file bytes live. Default: `store.blobs` (Postgres `bytea`); pass `createS3BlobStore(...)` for S3/R2. */
+  blobs?: BlobStore;
+  /** Per-file size limit in bytes. Default 25 MiB (`MAX_FILE_BYTES_DEFAULT`). */
+  maxFileBytes?: number;
 };
 
 export type Hub = {
@@ -123,11 +128,21 @@ function servedManifest(opts: HubOptions): () => Promise<ServedManifest> {
   return () => (served ??= manifestHash(manifest).then((hash) => ({ manifest, hash })));
 }
 
+/** The BlobStore and size limit a hub uses. Internal; exported for tests. */
+export function fileOptions(opts: Pick<HubOptions, 'blobs' | 'maxFileBytes' | 'store'>): { blobs: BlobStore; maxFileBytes: number } {
+  const maxFileBytes = opts.maxFileBytes ?? MAX_FILE_BYTES_DEFAULT;
+  if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 0) {
+    throw new Error(`createHub: maxFileBytes must be a non-negative integer, got ${String(maxFileBytes)}`);
+  }
+  return { blobs: opts.blobs ?? opts.store.blobs, maxFileBytes };
+}
+
 const split = (p: string): string[] => p.split('/').filter(Boolean);
 
 export function createHub(opts: HubOptions): Hub {
   const basePath = (opts.basePath ?? '/uncage').replace(/\/+$/, '');
   const { store } = opts;
+  fileOptions(opts);
   const served = servedManifest(opts);
   const publicOrigin = new URL(opts.publicUrl).origin;
   const hubUrl = `${publicOrigin}${basePath}`;

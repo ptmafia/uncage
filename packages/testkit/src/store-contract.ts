@@ -1,5 +1,5 @@
-import type { ApprovalRecord, HubStore, HubTx, MachineRecord, RunRecord, SessionRecord, ToolCallRecord } from '@uncage/hub';
-import type { HubEvent } from '@uncage/protocol';
+import type { ApprovalRecord, FileRecord, HubStore, HubTx, MachineRecord, RunRecord, SessionRecord, ToolCallRecord } from '@uncage/hub';
+import type { HubEvent, RuntimeView } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 export type StoreFactory = () => Promise<{ store: HubStore; cleanup?: () => Promise<void> }>;
@@ -60,6 +60,24 @@ export const toolCallFixture = (over: Partial<ToolCallRecord> = {}): ToolCallRec
   name: 'web_search',
   input: { q: 'uncage', n: [1, 2] },
   state: 'pending',
+  createdAt: iso(),
+  ...over,
+});
+
+export const fileFixture = (over: Partial<FileRecord> = {}): FileRecord => ({
+  id: 'f1',
+  sessionId: 's1',
+  userId: 'u1',
+  runId: null,
+  machineId: null,
+  name: 'notes.txt',
+  mediaType: 'text/plain',
+  bytes: 5,
+  sha256: '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+  state: 'pending',
+  origin: 'upload',
+  chunks: 1,
+  idempotencyKey: null,
   createdAt: iso(),
   ...over,
 });
@@ -651,6 +669,112 @@ export function hubStoreContract(make: StoreFactory): void {
       );
       expect(completes.filter(Boolean)).toHaveLength(1);
       expect((await store.tx((t) => t.getToolCall('m1', 'tc1')))?.outcome).toEqual(errorOutcome);
+    });
+  });
+
+  describe('blobs and files', () => {
+    const bytes = (s: string) => new TextEncoder().encode(s);
+    const HELLO = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
+
+    it('blob put is content-addressed and idempotent (same bytes, same sha, one row)', async () => {
+      const a = await store.blobs.put(bytes('hello'));
+      const b = await store.blobs.put(bytes('hello'));
+      expect(a).toEqual({ sha256: HELLO, bytes: 5 });
+      expect(b).toEqual(a);
+      expect(await store.blobs.has(HELLO)).toBe(true);
+      expect(Array.from((await store.blobs.get(HELLO))!)).toEqual(Array.from(bytes('hello')));
+      const empty = await store.blobs.put(new Uint8Array(0));
+      expect(empty.bytes).toBe(0);
+      expect((await store.blobs.get(empty.sha256))?.byteLength).toBe(0);
+      await store.blobs.delete(HELLO);
+      expect(await store.blobs.has(HELLO)).toBe(false);
+      await store.blobs.delete(HELLO);
+    });
+    it('blob holds binary bytes unchanged', async () => {
+      const all = Uint8Array.from({ length: 256 }, (_, i) => i);
+      const { sha256 } = await store.blobs.put(all);
+      expect(Array.from((await store.blobs.get(sha256))!)).toEqual(Array.from(all));
+    });
+    it('blob get of unknown sha is null', async () => {
+      expect(await store.blobs.get('0'.repeat(64))).toBeNull();
+      expect(await store.blobs.has('0'.repeat(64))).toBe(false);
+    });
+    it('files round-trip; idempotency key is per session; run files list oldest first', async () => {
+      await seed();
+      const f = fileFixture({ runId: 'r1', machineId: 'm1', origin: 'agent', idempotencyKey: 'k1' });
+      expect(await store.tx((t) => t.insertFile(f))).toBe('inserted');
+      expect(await store.tx((t) => t.insertFile(f))).toBe('exists');
+      expect(await store.tx((t) => t.getFile('f1'))).toEqual(f);
+      expect(await store.tx((t) => t.getFile('nope'))).toBeNull();
+      expect(await store.tx((t) => t.findFileByIdempotencyKey('s1', 'k1'))).toEqual(f);
+      expect(await store.tx((t) => t.findFileByIdempotencyKey('s2', 'k1'))).toBeNull();
+      await store.tx((t) => t.insertFile(fileFixture({ id: 'f2', createdAt: iso(5) })));
+      await store.tx((t) => t.insertFile(fileFixture({ id: 'f0', runId: 'r1', createdAt: iso(-5), idempotencyKey: 'k0' })));
+      expect((await store.tx((t) => t.listRunFiles('r1'))).map((x) => x.id)).toEqual(['f0', 'f1']);
+    });
+    it('file chunks upsert idempotently and list in index order', async () => {
+      await seed();
+      await store.tx((t) => t.insertFile(fileFixture({ chunks: 3 })));
+      await store.tx(async (t) => {
+        await t.putFileChunk('f1', 2, 'c'.repeat(64));
+        await t.putFileChunk('f1', 0, 'a'.repeat(64));
+      });
+      await store.tx(async (t) => {
+        await t.putFileChunk('f1', 0, 'a'.repeat(64));
+        await t.putFileChunk('f1', 1, 'b'.repeat(64));
+      });
+      expect(await store.tx((t) => t.fileChunks('f1'))).toEqual([
+        { index: 0, sha256: 'a'.repeat(64) },
+        { index: 1, sha256: 'b'.repeat(64) },
+        { index: 2, sha256: 'c'.repeat(64) },
+      ]);
+      expect(await store.tx((t) => t.fileChunks('other'))).toEqual([]);
+    });
+    it('file state pending to ready is irreversible', async () => {
+      await seed();
+      await store.tx((t) => t.insertFile(fileFixture()));
+      expect(await store.tx((t) => t.markFileReady('f1'))).toBe(true);
+      expect((await store.tx((t) => t.getFile('f1')))?.state).toBe('ready');
+      expect(await store.tx((t) => t.markFileReady('f1'))).toBe(false);
+      expect((await store.tx((t) => t.getFile('f1')))?.state).toBe('ready');
+      expect(await store.tx((t) => t.markFileReady('nope'))).toBe(false);
+    });
+    it('machine runtimes round-trip as JSON; null clears them', async () => {
+      const runtimes: RuntimeView[] = [
+        { id: 'claude', available: true, version: '2.1', outerSandbox: 'seatbelt', capabilities: { models: [{ id: 'a', label: 'A' }], nested: { ok: [1, 2] } } as unknown as RuntimeView['capabilities'] },
+        { id: 'codex', available: false, reason: 'not installed', hint: 'npm i -g codex' },
+      ];
+      const m = machineFixture();
+      await store.tx((t) => t.insertMachine(m));
+      expect(await store.tx((t) => t.getMachine('m1'))).toEqual(m);
+      await store.tx((t) => t.updateMachine('m1', { runtimes, runtimesReportedAt: iso(9) }));
+      expect(await store.tx((t) => t.getMachine('m1'))).toEqual({ ...m, runtimes, runtimesReportedAt: iso(9) });
+      expect((await store.tx((t) => t.listMachines('u1')))[0]?.runtimes).toEqual(runtimes);
+      await store.tx((t) => t.updateMachine('m1', { runtimes: null, runtimesReportedAt: null }));
+      expect(await store.tx((t) => t.getMachine('m1'))).toEqual(m);
+      const m2 = machineFixture({ id: 'm2', tokenHash: 'h2', runtimes, runtimesReportedAt: iso(3) });
+      await store.tx((t) => t.insertMachine(m2));
+      expect(await store.tx((t) => t.getMachine('m2'))).toEqual(m2);
+    });
+    it('purge uses text comparison: expired codes and tickets go, live ones stay; offsets normalise to Z', async () => {
+      const code = (codeHash: string, expiresAt: string) => ({ codeHash, userId: 'u1', challenge: 'c', callback: 'http://127.0.0.1:1/cb', expiresAt });
+      // 2026-11-16T00:00Z + 120 s, written with a +09:00 offset: stored as Z.
+      await store.tx((t) => t.insertPairCode(code('old', '2026-11-16T09:02:00.000+09:00')));
+      await store.tx((t) => t.insertPairCode(code('recent', iso(1000 * 60 * 60 * 20))));
+      // Inserting a code expiring > 1 day after `old` purges it; `recent` (within a day) stays.
+      await store.tx((t) => t.insertPairCode(code('new', iso(1000 * 60 * 60 * 26))));
+      expect(await store.tx((t) => t.takePairCode('old', iso(1)))).toBeNull();
+      expect((await store.tx((t) => t.takePairCode('recent', iso(1))))?.expiresAt).toBe(iso(1000 * 60 * 60 * 20));
+      expect((await store.tx((t) => t.takePairCode('new', iso(1))))?.codeHash).toBe('new');
+      const old = await store.tx(async (t) => {
+        await t.insertPairCode(code('norm', '2026-11-16T09:02:00.000+09:00'));
+        return t.takePairCode('norm', iso(1));
+      });
+      expect(old?.expiresAt).toBe('2026-11-16T00:02:00.000Z');
+      await store.tx((t) => t.insertTicket({ ticketHash: 't-old', userId: 'u1', expiresAt: '2026-11-16T09:02:00.000+09:00' }));
+      await store.tx((t) => t.insertTicket({ ticketHash: 't-new', userId: 'u1', expiresAt: iso(1000 * 60 * 60 * 26) }));
+      expect(await store.tx((t) => t.takeTicket('t-old', iso(1)))).toBeNull();
+      expect(await store.tx((t) => t.takeTicket('t-new', iso(1)))).toEqual({ userId: 'u1' });
     });
   });
 }

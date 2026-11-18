@@ -16,6 +16,9 @@ export type Tables = {
   toolCalls: string;
   pairCodes: string;
   tickets: string;
+  blobs: string;
+  files: string;
+  fileChunks: string;
 };
 
 export function tableNames(prefix: string): Tables {
@@ -33,6 +36,9 @@ export function tableNames(prefix: string): Tables {
     toolCalls: `${prefix}tool_calls`,
     pairCodes: `${prefix}pair_codes`,
     tickets: `${prefix}tickets`,
+    blobs: `${prefix}blobs`,
+    files: `${prefix}files`,
+    fileChunks: `${prefix}file_chunks`,
   };
 }
 
@@ -166,7 +172,44 @@ export function migrations(t: Tables): string[][] {
       )`,
       `CREATE INDEX ${t.tickets}_expires_idx ON ${t.tickets} (expires_at)`,
     ],
+    [
+      // Phase 5 (additive): content-addressed blobs, file entities and chunk lists, the runtimes a
+      // machine reported at hello. Existing rows and columns are untouched.
+      `CREATE TABLE ${t.blobs} (
+        sha256 text PRIMARY KEY,
+        bytes bytea NOT NULL,
+        size integer NOT NULL,
+        created_at text NOT NULL
+      )`,
+      `CREATE TABLE ${t.files} (
+        id text PRIMARY KEY,
+        session_id text NOT NULL,
+        user_id text NOT NULL,
+        run_id text,
+        machine_id text,
+        name text NOT NULL,
+        media_type text NOT NULL,
+        bytes bigint NOT NULL,
+        sha256 text NOT NULL,
+        state text NOT NULL,
+        origin text NOT NULL,
+        chunks integer NOT NULL,
+        idempotency_key text,
+        created_at text NOT NULL
+      )`,
+      `CREATE INDEX ${t.files}_session_idx ON ${t.files} (session_id, created_at)`,
+      `CREATE INDEX ${t.files}_run_idx ON ${t.files} (run_id, created_at)`,
+      `CREATE UNIQUE INDEX ${t.files}_idem_idx ON ${t.files} (session_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
+      `CREATE TABLE ${t.fileChunks} (
+        file_id text NOT NULL,
+        idx integer NOT NULL,
+        sha256 text NOT NULL,
+        PRIMARY KEY (file_id, idx)
+      )`,
+      `ALTER TABLE ${t.machines} ADD COLUMN runtimes jsonb`,
+      `ALTER TABLE ${t.machines} ADD COLUMN runtimes_reported_at text`,
+    ],
   ];
 }
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
