@@ -42,8 +42,8 @@ const withOpt = <T extends object>(base: T, extra: Record<string, string | undef
   return out as T;
 };
 
-const toMachine = (r: Row): MachineRecord =>
-  withOpt(
+const toMachine = (r: Row): MachineRecord => {
+  const m = withOpt(
     {
       id: String(r.id),
       userId: String(r.user_id),
@@ -55,8 +55,17 @@ const toMachine = (r: Row): MachineRecord =>
       createdAt: String(r.created_at),
       lastSeenAt: String(r.last_seen_at),
     },
-    { revokedAt: opt(r.revoked_at) },
-  );
+    {
+      revokedAt: opt(r.revoked_at),
+      connectIp: opt(r.connect_ip),
+      connectedVia: opt(r.connected_via),
+      grantState: opt(r.grant_state),
+      grantHash: opt(r.grant_hash),
+    },
+  ) as MachineRecord;
+  if (r.grant_version !== null && r.grant_version !== undefined) m.grantVersion = Number(r.grant_version);
+  return m;
+};
 
 const toSession = (r: Row): SessionRecord =>
   withOpt(
@@ -178,9 +187,27 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
     },
     async insertMachine(m) {
       await c.query(
-        `INSERT INTO ${t.machines} (id, user_id, token_hash, name, os, agent_version, protocol_major, protocol_minor, created_at, last_seen_at, revoked_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-        [m.id, m.userId, m.tokenHash, m.name, m.os, m.agentVersion, m.protocol[0], m.protocol[1], m.createdAt, m.lastSeenAt, m.revokedAt ?? null],
+        `INSERT INTO ${t.machines} (id, user_id, token_hash, name, os, agent_version, protocol_major, protocol_minor, created_at, last_seen_at, revoked_at,
+           connect_ip, connected_via, grant_state, grant_version, grant_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+        [
+          m.id,
+          m.userId,
+          m.tokenHash,
+          m.name,
+          m.os,
+          m.agentVersion,
+          m.protocol[0],
+          m.protocol[1],
+          m.createdAt,
+          m.lastSeenAt,
+          m.revokedAt ?? null,
+          m.connectIp ?? null,
+          m.connectedVia ?? null,
+          m.grantState ?? null,
+          m.grantVersion ?? null,
+          m.grantHash ?? null,
+        ],
       );
     },
     getMachine: (id) => one(`SELECT * FROM ${t.machines} WHERE id = $1`, [id], toMachine),
@@ -196,6 +223,11 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
         ['protocol_major', patch.protocol?.[0]],
         ['protocol_minor', patch.protocol?.[1]],
         ['revoked_at', patch.revokedAt],
+        ['connect_ip', patch.connectIp],
+        ['connected_via', patch.connectedVia],
+        ['grant_state', patch.grantState],
+        ['grant_version', patch.grantVersion],
+        ['grant_hash', patch.grantHash],
       ]);
       if (!set.sql) return;
       await c.query(`UPDATE ${t.machines} SET ${set.sql} WHERE id = $1`, [id, ...set.params]);
@@ -206,6 +238,49 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
         `UPDATE ${t.machines} SET last_seen_at = $2 WHERE id = $1 AND last_seen_at::timestamptz < $3::timestamptz`,
         [id, at, before],
       );
+    },
+
+    async insertPairCode(pc) {
+      await c.query(`DELETE FROM ${t.pairCodes} WHERE expires_at::timestamptz < $1::timestamptz - interval '1 day'`, [pc.expiresAt]);
+      await c.query(
+        `INSERT INTO ${t.pairCodes} (code_hash, user_id, challenge, callback, expires_at) VALUES ($1, $2, $3, $4, $5)`,
+        [pc.codeHash, pc.userId, pc.challenge, pc.callback, pc.expiresAt],
+      );
+    },
+    takePairCode: (codeHash, now) =>
+      // One UPDATE is the take: concurrent takers serialize on the row and only the first sees used_at IS NULL.
+      one(
+        `UPDATE ${t.pairCodes} SET used_at = $2
+         WHERE code_hash = $1 AND used_at IS NULL AND expires_at::timestamptz > $2::timestamptz
+         RETURNING code_hash, user_id, challenge, callback, expires_at`,
+        [codeHash, now],
+        (r) => ({
+          codeHash: String(r.code_hash),
+          userId: String(r.user_id),
+          challenge: String(r.challenge),
+          callback: String(r.callback),
+          expiresAt: String(r.expires_at),
+        }),
+      ),
+    async insertTicket(tk) {
+      await c.query(`DELETE FROM ${t.tickets} WHERE expires_at::timestamptz < $1::timestamptz - interval '1 day'`, [tk.expiresAt]);
+      await c.query(`INSERT INTO ${t.tickets} (ticket_hash, user_id, expires_at) VALUES ($1, $2, $3)`, [
+        tk.ticketHash,
+        tk.userId,
+        tk.expiresAt,
+      ]);
+    },
+    async takeTicket(ticketHash, now) {
+      const { rows } = await c.query<Row>(
+        `UPDATE ${t.tickets} SET used_at = $2
+         WHERE ticket_hash = $1 AND used_at IS NULL AND expires_at::timestamptz > $2::timestamptz
+         RETURNING user_id`,
+        [ticketHash, now],
+      );
+      if (rows[0]) return { userId: String(rows[0].user_id) };
+      const { rows: found } = await c.query<Row>(`SELECT used_at FROM ${t.tickets} WHERE ticket_hash = $1`, [ticketHash]);
+      if (!found[0]) return null;
+      return { error: found[0].used_at !== null && found[0].used_at !== undefined ? 'ticket_used' : 'ticket_expired' };
     },
 
     async insertSession(s) {

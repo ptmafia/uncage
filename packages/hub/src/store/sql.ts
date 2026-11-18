@@ -14,6 +14,8 @@ export type Tables = {
   commands: string;
   approvals: string;
   toolCalls: string;
+  pairCodes: string;
+  tickets: string;
 };
 
 export function tableNames(prefix: string): Tables {
@@ -29,6 +31,8 @@ export function tableNames(prefix: string): Tables {
     commands: `${prefix}commands`,
     approvals: `${prefix}approvals`,
     toolCalls: `${prefix}tool_calls`,
+    pairCodes: `${prefix}pair_codes`,
+    tickets: `${prefix}tickets`,
   };
 }
 
@@ -137,7 +141,32 @@ export function migrations(t: Tables): string[][] {
       `ALTER TABLE ${t.toolCalls} DROP CONSTRAINT ${t.toolCalls}_pkey`,
       `ALTER TABLE ${t.toolCalls} ADD PRIMARY KEY (machine_id, id)`,
     ],
+    [
+      // Phase 4 (trust): how a machine was paired and what grant its agent reports (display only, I4).
+      `ALTER TABLE ${t.machines} ADD COLUMN connect_ip text`,
+      `ALTER TABLE ${t.machines} ADD COLUMN connected_via text`,
+      `ALTER TABLE ${t.machines} ADD COLUMN grant_state text`,
+      `ALTER TABLE ${t.machines} ADD COLUMN grant_version integer`,
+      `ALTER TABLE ${t.machines} ADD COLUMN grant_hash text`,
+      // Pairing codes and headless tickets are stored only as SHA-256 hashes.
+      `CREATE TABLE ${t.pairCodes} (
+        code_hash text PRIMARY KEY,
+        user_id text NOT NULL,
+        challenge text NOT NULL,
+        callback text NOT NULL,
+        expires_at text NOT NULL,
+        used_at text
+      )`,
+      `CREATE INDEX ${t.pairCodes}_expires_idx ON ${t.pairCodes} (expires_at)`,
+      `CREATE TABLE ${t.tickets} (
+        ticket_hash text PRIMARY KEY,
+        user_id text NOT NULL,
+        expires_at text NOT NULL,
+        used_at text
+      )`,
+      `CREATE INDEX ${t.tickets}_expires_idx ON ${t.tickets} (expires_at)`,
+    ],
   ];
 }
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;

@@ -23,6 +23,14 @@ export type MachineRecord = {
   createdAt: string;
   lastSeenAt: string;
   revokedAt?: string;
+  /** Source IP of the pairing exchange, when the hub's `clientIp` hook knew it. */
+  connectIp?: string;
+  /** How the machine was paired; absent for machines created before phase 4 (or by tests). */
+  connectedVia?: 'loopback' | 'ticket';
+  /** What the agent last reported holding for this site (display only, I4); absent until known. */
+  grantState?: 'none' | 'pending' | 'accepted';
+  grantVersion?: number;
+  grantHash?: string;
 };
 
 export type SessionStatus = 'pending' | 'ready' | 'failed';
@@ -90,7 +98,22 @@ export type ToolCallRecord = {
   createdAt: string;
 };
 
-export type MachinePatch = Partial<Pick<MachineRecord, 'name' | 'os' | 'agentVersion' | 'protocol' | 'revokedAt'>>;
+/** `undefined` leaves a column as is; `null` clears `grantVersion` / `grantHash`. */
+export type MachinePatch = Partial<
+  Pick<MachineRecord, 'name' | 'os' | 'agentVersion' | 'protocol' | 'revokedAt' | 'connectIp' | 'connectedVia' | 'grantState'>
+> & { grantVersion?: number | null; grantHash?: string | null };
+
+/** A loopback pairing code (stored by hash only) waiting for its PKCE exchange. */
+export type PairCodeRecord = {
+  codeHash: string;
+  userId: string;
+  /** PKCE S256 challenge: base64url(SHA-256(verifier)). */
+  challenge: string;
+  callback: string;
+  expiresAt: string;
+};
+
+export type TicketTake = { userId: string } | { error: 'ticket_expired' | 'ticket_used' };
 export type SessionPatch = Partial<Pick<SessionRecord, 'title' | 'status' | 'settings'>>;
 
 /** One database transaction. Every method runs inside it; nothing is visible to others until commit. */
@@ -110,6 +133,22 @@ export interface HubTx {
   lockMachine(id: string): Promise<MachineRecord | null>;
   /** Writes `lastSeenAt = at` only when the stored value is older than `at - minIntervalMs` (batched presence). */
   touchMachine(id: string, at: string, minIntervalMs: number): Promise<void>;
+
+  /** Stores a pairing code. Also drops codes that expired more than a day before `expiresAt`. */
+  insertPairCode(c: PairCodeRecord): Promise<void>;
+  /**
+   * Takes the code: marks it used and returns it when it is unused and `now < expiresAt`; otherwise
+   * null. Exactly one of any number of concurrent takes gets the record.
+   */
+  takePairCode(codeHash: string, now: string): Promise<PairCodeRecord | null>;
+  /** Stores a headless connection ticket. Also drops tickets that expired more than a day before `expiresAt`. */
+  insertTicket(t: { ticketHash: string; userId: string; expiresAt: string }): Promise<void>;
+  /**
+   * Takes the ticket: marks it used and returns its user when unused and `now < expiresAt`. A used
+   * ticket answers `ticket_used`, an expired one `ticket_expired`, an unknown one null. Exactly one of
+   * any number of concurrent takes gets the user.
+   */
+  takeTicket(ticketHash: string, now: string): Promise<TicketTake | null>;
 
   insertSession(s: SessionRecord): Promise<void>;
   getSession(id: string): Promise<SessionRecord | null>;

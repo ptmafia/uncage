@@ -1,4 +1,4 @@
-import type { ApprovalRecord, HubStore, MachineRecord, RunRecord, SessionRecord, ToolCallRecord } from '@uncage/hub';
+import type { ApprovalRecord, HubStore, HubTx, MachineRecord, RunRecord, SessionRecord, ToolCallRecord } from '@uncage/hub';
 import type { HubEvent } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -308,6 +308,64 @@ export function hubStoreContract(make: StoreFactory): void {
       // Never moves backwards.
       await store.tx((t) => t.touchMachine('m1', iso(1), 0));
       expect(await seen()).toBe(iso(40_000));
+    });
+    it('machines: pairing and grant columns round-trip; patch sets and clears them', async () => {
+      const m1 = machineFixture({ connectIp: '203.0.113.9', connectedVia: 'ticket', grantState: 'none' });
+      await store.tx((t) => t.insertMachine(m1));
+      expect(await store.tx((t) => t.getMachine('m1'))).toEqual(m1);
+      await store.tx((t) => t.updateMachine('m1', { grantState: 'accepted', grantVersion: 3, grantHash: 'sha256:abc' }));
+      expect(await store.tx((t) => t.getMachine('m1'))).toEqual({ ...m1, grantState: 'accepted', grantVersion: 3, grantHash: 'sha256:abc' });
+      await store.tx((t) => t.updateMachine('m1', { grantState: 'none', grantVersion: null, grantHash: null }));
+      expect(await store.tx((t) => t.getMachine('m1'))).toEqual({ ...m1, grantState: 'none' });
+      // A machine stored without them (pre-pairing rows) reads back without them.
+      const bare = machineFixture({ id: 'm2', tokenHash: 'hash-m2' });
+      await store.tx((t) => t.insertMachine(bare));
+      expect(await store.tx((t) => t.getMachine('m2'))).toEqual(bare);
+    });
+  });
+
+  describe('pairing codes and tickets', () => {
+    const code = (over: Partial<Parameters<HubTx['insertPairCode']>[0]> = {}) => ({
+      codeHash: 'code-1',
+      userId: 'u1',
+      challenge: 'ch',
+      callback: 'http://127.0.0.1:4567/cb',
+      expiresAt: iso(120_000),
+      ...over,
+    });
+
+    it('takePairCode returns the record once, before it expires', async () => {
+      await store.tx((t) => t.insertPairCode(code()));
+      expect(await store.tx((t) => t.takePairCode('nope', iso(1)))).toBeNull();
+      expect(await store.tx((t) => t.takePairCode('code-1', iso(1)))).toEqual(code());
+      expect(await store.tx((t) => t.takePairCode('code-1', iso(2)))).toBeNull();
+      await store.tx((t) => t.insertPairCode(code({ codeHash: 'code-2' })));
+      expect(await store.tx((t) => t.takePairCode('code-2', iso(120_000)))).toBeNull();
+      expect(await store.tx((t) => t.takePairCode('code-2', iso(200_000)))).toBeNull();
+    });
+
+    it('takeTicket: the issuing user once, then ticket_used; ticket_expired after expiresAt; null when unknown', async () => {
+      await store.tx(async (t) => {
+        await t.insertTicket({ ticketHash: 'tk-1', userId: 'u1', expiresAt: iso(600_000) });
+        await t.insertTicket({ ticketHash: 'tk-2', userId: 'u2', expiresAt: iso(600_000) });
+      });
+      expect(await store.tx((t) => t.takeTicket('nope', iso(1)))).toBeNull();
+      expect(await store.tx((t) => t.takeTicket('tk-1', iso(1)))).toEqual({ userId: 'u1' });
+      expect(await store.tx((t) => t.takeTicket('tk-1', iso(2)))).toEqual({ error: 'ticket_used' });
+      expect(await store.tx((t) => t.takeTicket('tk-2', iso(600_000)))).toEqual({ error: 'ticket_expired' });
+      expect(await store.tx((t) => t.takeTicket('tk-2', iso(700_000)))).toEqual({ error: 'ticket_expired' });
+    });
+
+    it('takePairCode and takeTicket are atomic under concurrency', async () => {
+      await store.tx(async (t) => {
+        await t.insertPairCode(code());
+        await t.insertTicket({ ticketHash: 'tk-1', userId: 'u1', expiresAt: iso(600_000) });
+      });
+      const codes = await Promise.all(Array.from({ length: 10 }, () => store.tx((t) => t.takePairCode('code-1', iso(1)))));
+      expect(codes.filter((c) => c !== null)).toHaveLength(1);
+      const tickets = await Promise.all(Array.from({ length: 10 }, () => store.tx((t) => t.takeTicket('tk-1', iso(1)))));
+      expect(tickets.filter((r) => r !== null && 'userId' in r)).toHaveLength(1);
+      expect(tickets.filter((r) => r !== null && 'error' in r && r.error === 'ticket_used')).toHaveLength(9);
     });
   });
 
