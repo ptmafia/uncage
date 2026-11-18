@@ -249,6 +249,23 @@ const isAlive = (pid: number): boolean => {
 };
 
 /**
+ * The processes of a run that must be gone once it ended: the backend, and (POSIX) the children it
+ * left running in its process group. On Windows a process the backend left behind after it exited by
+ * itself is outside any tree `taskkill /T` can reach, so only the backend is checked there.
+ */
+const runProcesses = (obs: BackendObservation): number[] => [obs.pid!, ...(process.platform === 'win32' ? [] : (obs.childPids ?? []))];
+
+/** Waits up to 15 s until none of `pids` is alive. */
+async function expectAllGone(pids: number[]): Promise<void> {
+  await vi.waitFor(
+    () => {
+      for (const pid of pids) expect(isAlive(pid), `run process ${pid} still alive`).toBe(false);
+    },
+    { timeout: 15_000, interval: 100 },
+  );
+}
+
+/**
  * The runtime contract (spec §7, I6): every adapter must pass it against its scripted backend. Each
  * test gets a fresh temp dir and a fresh target from `make(dir)`; a test branches only on what
  * `capabilities()` declares, never on the runtime id. Runs use `contractExec(dir)` unless a test
@@ -427,8 +444,24 @@ export function runtimeContract(name: string, make: (dir: string) => Promise<Con
         expect(Date.now() - abortedAt).toBeLessThan(5_000);
         expectWellFormed(events);
         expect(events.filter((e) => e.type === 'run.ended').length).toBeLessThanOrEqual(1);
-        const { pid } = await observed(i.runId);
-        await vi.waitFor(() => expect(isAlive(pid!), `backend pid ${pid} still alive`).toBe(false), { timeout: 15_000, interval: 100 });
+        const obs = await observed(i.runId);
+        // The slow scenario's backend started a child in its process group: it ends with the run too.
+        expect(obs.childPids?.length ?? 0, 'the slow scenario starts a background child').toBeGreaterThan(0);
+        await expectAllGone(runProcesses(obs));
+      },
+      Math.max(timeout, 30_000),
+    );
+
+    it(
+      'a completed run leaves no backend process, nor a child it left running, within 15 s',
+      async () => {
+        const i = input('background');
+        const events = await run(i);
+        expectCompleted(events);
+        expect(completedText(events)).toMatch(/^Hello from /);
+        const obs = await observed(i.runId);
+        expect(obs.childPids?.length ?? 0, 'the background scenario starts a background child').toBeGreaterThan(0);
+        await expectAllGone(runProcesses(obs));
       },
       Math.max(timeout, 30_000),
     );

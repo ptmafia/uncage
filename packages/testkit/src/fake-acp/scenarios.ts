@@ -14,7 +14,10 @@
  *   site-tool       a `mcp__uncage_site__echo` tool call (asks permission), then `tools/call` `echo` with
  *                   `{ text: 'hi' }` on the session's `uncage_site` MCP server (http or stdio); the message
  *                   echoes the result text
- *   slow            a chunk every 50 ms until `session/cancel` (stop reason `cancelled`)
+ *   slow            starts a background child (with `backgroundChild`), then a chunk every 50 ms until
+ *                   `session/cancel` (stop reason `cancelled`)
+ *   background      starts a background child in its process group (with `backgroundChild`) and
+ *                   leaves it running, then `simple`
  *   crash           one chunk, then the process exits with code 1
  *   shell           an `execute` tool call `touch shell-ran` (asks); allow → the file is created in the cwd
  *   unknown-native  updates Uncage does not map (`agent_thought_chunk`, `available_commands_update`,
@@ -24,7 +27,10 @@
  * Extra: `tools` (thought, message, an `execute` call with output, a plan, usage, message), `edit`
  * (an `edit` call writing `<cwd>/hello.txt`, asks), `modes` (answers `mode: <current>`), `burst`
  * (chunks and the prompt result in one stdout write, with `writeRaw`), `refusal` (stop reason
- * `refusal`). Anything else is echoed back as `echo: <prompt>`.
+ * `refusal`), `no-allow-once` (an `execute` call `echo hello` whose permission request offers no
+ * `allow_once` option; the message says what the client chose). Anything else is echoed back as
+ * `echo: <prompt>`. `resume: 'fail' | 'hang'` makes `session/resume` and `session/load` fail with an
+ * internal error or never answer.
  */
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -73,6 +79,10 @@ export interface FakeAcpOptions {
   currentMode?: string;
   /** `session/set_mode` fails (internal error). */
   failSetMode?: boolean;
+  /** `session/resume` / `session/load` fail with an internal error (`fail`) or never answer (`hang`). */
+  resume?: 'fail' | 'hang';
+  /** Starts a process left running in this process's group (the `background` and `slow` scenarios). */
+  backgroundChild?(): void;
   /** What this process records about its run (`fake-backends.ts`). */
   obs?: BackendObservation;
   /** Called when a prompt turn starts (the process now serves a run). */
@@ -163,6 +173,12 @@ export function createFakeAcpAgent(o: FakeAcpOptions): AgentApp {
     return s;
   };
 
+  /** The `resume` knob: an internal error, or an answer that never comes. */
+  const resumeKnob = async (): Promise<void> => {
+    if (o.resume === 'fail') throw RequestError.internalError(undefined, 'resume is broken');
+    if (o.resume === 'hang') await new Promise(() => {});
+  };
+
   const getSession = (id: string): FakeSession => {
     const s = live.get(id);
     if (!s) throw RequestError.resourceNotFound(id);
@@ -187,12 +203,12 @@ export function createFakeAcpAgent(o: FakeAcpOptions): AgentApp {
       onCancel();
     };
 
-    /** `session/request_permission` with every option kind; resolves to what the client chose. */
-    const ask = async (toolCall: ToolCallUpdate): Promise<'allow' | 'reject' | 'cancelled'> => {
+    /** `session/request_permission` with every option kind (or `options`); resolves to what the client chose. */
+    const ask = async (toolCall: ToolCallUpdate, options: PermissionOption[] = FAKE_ACP_PERMISSION_OPTIONS): Promise<'allow' | 'reject' | 'cancelled'> => {
       const asked: Promise<RequestPermissionResponse> = client.request(methods.client.session.requestPermission, {
         sessionId: s.id,
         toolCall,
-        options: FAKE_ACP_PERMISSION_OPTIONS,
+        options,
       });
       const answer = await Promise.race([asked, cancelledPromise.then(() => undefined)]);
       if (cancelled || !answer || answer.outcome.outcome === 'cancelled') return 'cancelled';
@@ -328,7 +344,21 @@ export function createFakeAcpAgent(o: FakeAcpOptions): AgentApp {
       case 'modes':
         await say(`mode: ${s.mode ?? 'none'}`);
         break;
+      case 'background':
+        o.backgroundChild?.();
+        await say('Hello');
+        await say(' from fake ACP');
+        break;
+      case 'no-allow-once': {
+        const toolCall = { toolCallId: 'call_no_once', title: 'echo hello', kind: 'execute' as const, rawInput: { command: 'echo hello' } };
+        await send({ sessionUpdate: 'tool_call', status: 'pending', ...toolCall });
+        const r = await ask(toolCall, FAKE_ACP_PERMISSION_OPTIONS.filter((p) => p.kind !== 'allow_once'));
+        await send({ sessionUpdate: 'tool_call_update', toolCallId: 'call_no_once', status: 'failed', content: [{ type: 'content', content: text(r) }] });
+        await say(`permission: ${r}`);
+        break;
+      }
       case 'slow':
+        o.backgroundChild?.();
         for (let i = 0; !cancelled; i++) {
           await say(`chunk ${i} `);
           await Promise.race([sleep(50), cancelledPromise]);
@@ -410,6 +440,7 @@ export function createFakeAcpAgent(o: FakeAcpOptions): AgentApp {
       return { sessionId: s.id, ...modeState(s) };
     })
     .onRequest(methods.agent.session.load, async ({ params, client }) => {
+      await resumeKnob();
       const s = openSession(params.sessionId, params.cwd, params.mcpServers);
       // Replay the conversation before answering, as the protocol requires.
       for (const turn of s.history) {
@@ -418,7 +449,10 @@ export function createFakeAcpAgent(o: FakeAcpOptions): AgentApp {
       }
       return modeState(s);
     })
-    .onRequest(methods.agent.session.resume, ({ params }) => modeState(openSession(params.sessionId, params.cwd, params.mcpServers ?? [])))
+    .onRequest(methods.agent.session.resume, async ({ params }) => {
+      await resumeKnob();
+      return modeState(openSession(params.sessionId, params.cwd, params.mcpServers ?? []));
+    })
     .onRequest(methods.agent.session.setMode, ({ params }) => {
       const s = getSession(params.sessionId);
       if (o.failSetMode) throw RequestError.internalError(undefined, 'set_mode is broken');

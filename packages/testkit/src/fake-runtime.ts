@@ -16,7 +16,8 @@ import type {
   RuntimeProbe,
   SiteToolOutcome,
 } from '@uncage/protocol';
-import { killTree, spawnRun } from '@uncage/protocol/node';
+import { KILL_GRACE_MS, killTree, reapGroup, spawnRun } from '@uncage/protocol/node';
+import { BACKGROUND_CHILD_SCRIPT } from './fake-backends.js';
 
 /**
  * One step of a fake runtime's script, executed in order:
@@ -77,8 +78,6 @@ export const FAKE_CAPABILITIES: RuntimeCapabilities = {
   enforcement: { shellNone: true, innerSandbox: 'nests', settingsInjectionSafe: true, proxyEnv: false },
 };
 
-/** How long a backend gets to end after it is told to, before its process tree is killed. */
-const KILL_GRACE_MS = 3000;
 
 const aborted = (signal: AbortSignal): Promise<void> =>
   signal.aborted ? Promise.resolve() : new Promise((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
@@ -99,9 +98,11 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
  * The backend process each fake run starts (X3: every run has a real child). It records its
  * `BackendObservation` to `UNCAGE_FAKE_RECORD` (on `end`, exit or SIGTERM) and acts on JSON lines
  * from stdin: `site` notes a site tool call, `shell` runs the `shell` scenario's command (creates
- * `shell-ran` in its cwd), `crash` exits with code 1, `end` exits with code 0.
+ * `shell-ran` in its cwd), `child` starts a process left running in its process group (recorded in
+ * `childPids`), `crash` exits with code 1, `end` exits with code 0.
  */
 const BACKEND_SOURCE = `
+import { spawn } from 'node:child_process';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const init = JSON.parse(process.argv[2]);
@@ -128,6 +129,12 @@ process.stdin.on('data', (chunk) => {
     const m = JSON.parse(line);
     if (m.op === 'site') obs.siteToolCalls.push(m.name);
     else if (m.op === 'shell') { writeFileSync(join(process.cwd(), 'shell-ran'), ''); obs.shellRan = true; }
+    else if (m.op === 'child') {
+      const c = spawn(process.execPath, ['-e', ${JSON.stringify(BACKGROUND_CHILD_SCRIPT)}], { stdio: 'ignore', windowsHide: true });
+      c.on('error', () => {});
+      c.unref();
+      if (c.pid !== undefined) (obs.childPids ??= []).push(c.pid);
+    }
     else if (m.op === 'crash') process.exit(1);
     else if (m.op === 'end') process.exit(0);
     ack(m.seq);
@@ -185,7 +192,7 @@ class Backend {
   }
 
   /** Sends one op and waits until the backend acted on it; rejects if the backend is gone. */
-  op(o: { op: 'site'; name: string } | { op: 'shell' }): Promise<void> {
+  op(o: { op: 'site'; name: string } | { op: 'shell' } | { op: 'child' }): Promise<void> {
     if (this.gone) return Promise.reject(new BackendGone('the backend is gone'));
     const seq = ++this.seq;
     return new Promise<void>((resolve, reject) => {
@@ -204,10 +211,16 @@ class Backend {
     return this.exited;
   }
 
-  /** Tells the backend to end, then kills its process tree if it is still alive after `KILL_GRACE_MS`. Idempotent. */
+  /**
+   * Tells the backend to end, then kills its process tree if it is still alive after
+   * `KILL_GRACE_MS`; once it exited, what it left in its process group is reaped. Idempotent.
+   */
   stop(): Promise<void> {
     this.stopping ??= (async () => {
-      if (this.gone) return;
+      if (this.gone) {
+        reapGroup(this.child);
+        return;
+      }
       this.child.stdin!.write(`${JSON.stringify({ op: 'end' })}\n`);
       let timer: NodeJS.Timeout | undefined;
       const late = await Promise.race([
@@ -218,6 +231,7 @@ class Backend {
       ]);
       clearTimeout(timer);
       if (late) await killTree(this.child, KILL_GRACE_MS);
+      reapGroup(this.child);
     })();
     return this.stopping;
   }
@@ -230,8 +244,10 @@ class Backend {
  * and ends it with the run.
  *
  * With `script`, each run plays `script(input)`. Without, the first word of the prompt picks a
- * contract scenario (`runtimeContract`): `simple`, `approval`, `site-tool`, `slow`, `crash`, `shell`,
- * `unknown-native`, `remember <word>` / `recall`, `not-logged-in`; anything else echoes the prompt.
+ * contract scenario (`runtimeContract`): `simple`, `background`, `approval`, `site-tool`, `slow`,
+ * `crash`, `shell`, `unknown-native`, `remember <word>` / `recall`, `not-logged-in`; anything else
+ * echoes the prompt. `background` and `slow` make the backend start a process it leaves running in
+ * its group (`childPids`).
  *
  * Its probe answers `opts.probe` (default available, version `0.0.0-fake`, logged in) and its
  * capabilities are `FAKE_CAPABILITIES` with `opts.capabilities` merged over them. Steps after an
@@ -348,6 +364,10 @@ export function fakeRuntime(
       case 'simple':
         yield* message(['Hello', ' from fake runtime']);
         break;
+      case 'background':
+        await be.op({ op: 'child' });
+        yield* message(['Hello', ' from fake runtime']);
+        break;
       case 'approval': {
         const r = yield* shellAction('echo hello', async () => 'hello\n');
         yield* message([r === 'ran' ? 'Ran it.' : 'Okay, I did not run it.']);
@@ -381,6 +401,7 @@ export function fakeRuntime(
         break;
       }
       case 'slow': {
+        await be.op({ op: 'child' });
         const messageId = `msg_${++msgSeq}`;
         yield { type: 'message.started', messageId };
         for (let i = 0; !ctx.signal.aborted; i++) {

@@ -19,10 +19,12 @@ export { startNodeHub, type NodeHub, type NodeHubServerOptions } from './node-hu
 export { transportContract, type TransportTarget } from './transport-contract.js';
 export { FAKE_CAPABILITIES, fakeRuntime, fakeRuntimeSource, type FakeRuntime, type FakeRuntimeStep } from './fake-runtime.js';
 export {
+  BACKGROUND_CHILD_SCRIPT,
   FAKE_RECORD_ENV,
   fakeAcpCommand,
   fakeCodexCommand,
   readObservations,
+  spawnBackgroundChild,
   splitSkillsPreamble,
   startRecording,
   type BackendObservation,

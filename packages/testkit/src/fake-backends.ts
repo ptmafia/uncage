@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,7 +21,9 @@ export const FAKE_RECORD_ENV = 'UNCAGE_FAKE_RECORD';
  * - `resumedFrom`: the native session it resumed, if any;
  * - `skills`: the skill names it was given (fake Codex / ACP: parsed from the `<uncage-skills>` preamble);
  * - `siteToolCalls`: the site tools it called, in order; `shellRan`: whether a shell command ran;
- * - `runId`: set only by backends that know the Uncage run id (the fake runtime's child).
+ * - `runId`: set only by backends that know the Uncage run id (the fake runtime's child);
+ * - `childPids`: processes it started in its own process group and left running (the `background`
+ *   and `slow` scenarios), which must end with the run like the backend itself.
  */
 export type BackendObservation = {
   runId?: string;
@@ -32,7 +35,23 @@ export type BackendObservation = {
   siteToolCalls: string[];
   shellRan: boolean;
   pid: number | null;
+  childPids?: number[];
 };
+
+/** The script of a background child: sleeps 60 s (so a leak in a broken test ends by itself). */
+export const BACKGROUND_CHILD_SCRIPT = 'setTimeout(() => {}, 60_000)';
+
+/**
+ * Starts a process in the caller's process group that the caller leaves running, like a backgrounded
+ * shell command (`cmd &`) or a dev server, and records its pid in `obs.childPids`.
+ */
+export function spawnBackgroundChild(obs: BackendObservation): number | undefined {
+  const c = spawn(process.execPath, ['-e', BACKGROUND_CHILD_SCRIPT], { stdio: 'ignore', windowsHide: true });
+  c.on('error', () => undefined);
+  c.unref();
+  if (c.pid !== undefined) (obs.childPids ??= []).push(c.pid);
+  return c.pid;
+}
 
 /**
  * A backend's observation in the making. `turnStarted()` marks the process as having served a run;

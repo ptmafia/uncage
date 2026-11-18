@@ -15,13 +15,14 @@
  *   UNCAGE_FAKE_ACP_MODES           comma-separated session mode ids (default `default,acceptEdits,plan`; empty: none)
  *   UNCAGE_FAKE_ACP_CURRENT_MODE    the mode sessions start in (default: the first offered)
  *   UNCAGE_FAKE_ACP_SET_MODE=fail   `session/set_mode` fails
+ *   UNCAGE_FAKE_ACP_RESUME=fail|hang `session/resume` / `session/load` fail (internal error) or never answer
  *   UNCAGE_FAKE_TRACE               append every received JSON-RPC message to this JSONL file
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { ndJsonStream } from '@agentclientprotocol/sdk';
-import { fakeStateFile, startRecording } from '../fake-backends.js';
+import { fakeStateFile, spawnBackgroundChild, startRecording } from '../fake-backends.js';
 import { createFakeAcpAgent, type StoredAcpSession } from './scenarios.js';
 
 const env = process.env;
@@ -60,6 +61,8 @@ const app = createFakeAcpAgent({
   ...(env.UNCAGE_FAKE_ACP_MODES !== undefined ? { modes: env.UNCAGE_FAKE_ACP_MODES.split(',').filter((m) => m !== '') } : {}),
   ...(env.UNCAGE_FAKE_ACP_CURRENT_MODE ? { currentMode: env.UNCAGE_FAKE_ACP_CURRENT_MODE } : {}),
   failSetMode: env.UNCAGE_FAKE_ACP_SET_MODE === 'fail',
+  ...((env.UNCAGE_FAKE_ACP_RESUME === 'fail' || env.UNCAGE_FAKE_ACP_RESUME === 'hang') && { resume: env.UNCAGE_FAKE_ACP_RESUME }),
+  backgroundChild: () => void spawnBackgroundChild(recorder.obs),
   obs: recorder.obs,
   onTurnStart: recorder.turnStarted,
   onTurnEnd: recorder.flush,

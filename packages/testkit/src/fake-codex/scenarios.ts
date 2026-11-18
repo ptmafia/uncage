@@ -8,14 +8,16 @@
  *                   (unless approvalPolicy is `never`); accept → completed, else declined
  *   site-tool       an `mcpToolCall` of site tool `echo` with `{ text: 'hi' }` through the MCP server
  *                   configured in `thread/start` `config.mcp_servers.uncage_site`; the message echoes the result
- *   slow            streams deltas every 50 ms until `turn/interrupt`
+ *   slow            starts a background child (`obs.childPids`), then streams deltas every 50 ms until `turn/interrupt`
+ *   background      starts a background child in its process group and leaves it running, then `simple`
  *   crash           one delta, then the process exits with code 1
  *   shell           a `commandExecution` `touch shell-ran` (asks unless approvalPolicy is `never`);
  *                   accepted → the file is created in the thread cwd
  *   unknown-native  an unknown notification, a `reasoning` item and an item of an unknown type, then a message
  *   remember <w>    stores <w> in the thread; `recall` answers `remembered <w>`
  *   not-logged-in   the turn fails with `codexErrorInfo: 'unauthorized'`
- * Extra: `file` (a `fileChange` of `hello.txt` asking `item/fileChange/requestApproval`);
+ * Extra: `network` (a `commandExecution` `curl https://example.com` whose approval carries
+ * `networkApprovalContext` host `example.com`), `file` (a `fileChange` of `hello.txt` asking `item/fileChange/requestApproval`);
  * `site-tool-approval` (`site-tool`, but first Codex's own MCP tool approval: an
  * `mcpServer/elicitation/request` from `uncage_site` with `_meta.codex_approval_kind: 'mcp_tool_call'`;
  * anything but accept fails the call); `elicit-other [server] [kind]` (an elicitation from `server`,
@@ -25,7 +27,7 @@
  */
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { BackendObservation } from '../fake-backends.js';
+import { spawnBackgroundChild, type BackendObservation } from '../fake-backends.js';
 import { callMcpTool, type FakeMcpServer } from '../fake-mcp.js';
 import type {
   AskForApproval,
@@ -124,7 +126,7 @@ const accepted = (result: unknown): boolean => decisionOf(result) === 'accept' |
  * Runs `command` as Codex would: asks first unless the approval policy is `never`. Returns what
  * happened; `run` performs the command's effect.
  */
-async function command(t: TurnApi, cmd: string, run: () => string): Promise<'ran' | 'declined' | 'interrupted'> {
+async function command(t: TurnApi, cmd: string, run: () => string, networkHost?: string): Promise<'ran' | 'declined' | 'interrupted'> {
   const item = commandItem(t, cmd);
   itemStarted(t, item);
   if (t.approvalPolicy !== 'never') {
@@ -138,6 +140,7 @@ async function command(t: TurnApi, cmd: string, run: () => string): Promise<'ran
         command: cmd,
         cwd: t.cwd,
         reason: 'The command needs approval',
+        ...(networkHost !== undefined && { networkApprovalContext: { host: networkHost, protocol: 'https' } }),
       } satisfies CommandExecutionRequestApprovalParams),
       t.interrupted.then(() => undefined),
     ]);
@@ -259,6 +262,7 @@ const file: Scenario = async (t) => {
 };
 
 const slow: Scenario = async (t) => {
+  spawnBackgroundChild(t.obs);
   const id = itemId();
   itemStarted(t, agentMessageItem(id, ''));
   for (let i = 0; !t.isInterrupted(); i++) {
@@ -304,8 +308,22 @@ const notLoggedIn: Scenario = async () => ({
   error: { message: 'Not logged in. Run `codex login`.', codexErrorInfo: 'unauthorized', additionalDetails: null, misalignment: null },
 });
 
+const network: Scenario = async (t) => {
+  const r = await command(t, 'curl https://example.com', () => '<html>', 'example.com');
+  if (r === 'interrupted') return { status: 'interrupted' };
+  await agentMessage(t, [r === 'ran' ? 'Fetched it.' : 'Okay, I did not fetch it.']);
+  return { status: 'completed' };
+};
+
+const background: Scenario = async (t) => {
+  spawnBackgroundChild(t.obs);
+  return simple(t);
+};
+
 export const SCENARIOS: Record<string, Scenario> = {
   simple,
+  background,
+  network,
   approval,
   'site-tool': siteTool(false),
   'site-tool-approval': siteTool(true),
