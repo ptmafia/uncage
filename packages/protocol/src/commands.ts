@@ -17,7 +17,7 @@ export type CommandOp =
  * One command of a machine's log. `stale: true` marks a `startRun` the hub hands out after its run left
  * `queued` (it ran already, or was cancelled or failed): the agent records it and never launches it.
  */
-export type Command = { seq: number; id: string; op: string; args: unknown; at: string; stale?: true };
+export type Command = { seq: number; id: string; op: string; args: unknown; at: string; stale?: boolean };
 
 /**
  * An id the hub hands the agent (session, run, approval, tool call): letters, digits, `_` and `-`,

@@ -32,6 +32,9 @@ export type AgentChannel = {
    * Resolves once the channel has ended, after every `receive` call made before then has resolved:
    * `1008` (no or failed hello), `4401` (token revoked), `1001` (hub closing), `1000` (`close()`).
    * The transport sends the replies it got, then closes the socket with this code.
+   * Requirement for every transport: it must flush each reply it received before `closed` resolves
+   * to the peer, i.e. close the socket only after those sends have completed (a close frame that
+   * overtakes a reply would drop it).
    */
   closed: Promise<{ code: number; reason: string }>;
   /** The socket went away: aborts in-flight pulls; replies still pending resolve to null. */

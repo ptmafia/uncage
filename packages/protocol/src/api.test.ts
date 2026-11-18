@@ -56,11 +56,12 @@ describe('wire schemas', () => {
 });
 
 describe('command entries', () => {
-  it('carry an optional stale: true (and nothing else) for startRuns whose run left queued', () => {
+  it('carry an optional boolean stale (and nothing else) for startRuns whose run left queued', () => {
     const c = { seq: 3, id: 'c3', op: 'startRun', args: {}, at: 'a' };
     expect(AgentCommandsResponseSchema.parse({ commands: [{ ...c, stale: true }] }).commands[0]?.stale).toBe(true);
     expect(AgentCommandsResponseSchema.parse({ commands: [c] }).commands[0]).not.toHaveProperty('stale');
-    expect(AgentCommandsResponseSchema.safeParse({ commands: [{ ...c, stale: false }] }).success).toBe(false);
+    expect(AgentCommandsResponseSchema.parse({ commands: [{ ...c, stale: false }] }).commands[0]?.stale).toBe(false);
+    expect(AgentCommandsResponseSchema.safeParse({ commands: [{ ...c, stale: 'yes' }] }).success).toBe(false);
   });
 });
 

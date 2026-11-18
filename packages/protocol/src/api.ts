@@ -52,7 +52,7 @@ export const CommandSchema = z.looseObject({
   op: z.string(),
   args: z.unknown(),
   at: z.string(),
-  stale: z.literal(true).optional(),
+  stale: z.boolean().optional(),
 });
 
 /** `GET /agent/commands?after=` 200 body: commands with `seq > after`, ascending (empty on long-poll timeout). */
