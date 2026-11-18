@@ -1,5 +1,5 @@
 export { silentLogger, type AgentLogger } from './logger.js';
-export { agentDir, runtimeStateDir, siteDir, siteKey, workspaceDir } from './paths.js';
+export { agentDir, runtimeStateDir, secretsDir, siteDir, siteKey, workspaceDir } from './paths.js';
 export { SiteState, type SessionRef } from './state.js';
 export { AuditLog, readAudit, type AuditEntry } from './audit.js';
 export {
@@ -47,3 +47,16 @@ export {
 export { processCommand, type CommandDeps } from './commands.js';
 export type { SiteLink, SiteLinkOptions, SiteOptions, SiteStatus } from './site-link.js';
 export { createAgent, AGENT_VERSION, type Agent, type AgentOptions } from './agent.js';
+export {
+  openSecretStore,
+  keychainToken,
+  tokenAccount,
+  defaultSecretExec,
+  FILE_STORE_WARNING,
+  MAX_SECRET_LENGTH,
+  SECRET_SERVICE,
+  type KeychainTokenSource,
+  type OpenSecretStoreOptions,
+  type SecretExec,
+  type SecretStore,
+} from './secrets/index.js';

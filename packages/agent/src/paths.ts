@@ -27,3 +27,8 @@ export function workspaceDir(home: string, key: string): string {
 export function runtimeStateDir(home: string, key: string, runtimeId: string): string {
   return join(agentDir(home), 'runtime-state', key, runtimeId);
 }
+
+/** The file fallback of the secret store (no OS keychain): `<home>/.uncage/secrets`. */
+export function secretsDir(home: string): string {
+  return join(agentDir(home), 'secrets');
+}
