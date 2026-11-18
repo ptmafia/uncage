@@ -9,3 +9,16 @@ export {
   type OutgoingReport,
   type DistributiveOmit,
 } from './outbox.js';
+export {
+  TransportError,
+  httpTransport,
+  wsTransport,
+  autoTransport,
+  defaultWsUrl,
+  type AgentTransport,
+  type TokenSource,
+  type TransportErrorKind,
+  type HttpTransportOptions,
+  type WsTransportOptions,
+  type AutoTransportOptions,
+} from './transport/index.js';

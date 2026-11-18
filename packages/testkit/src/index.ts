@@ -15,3 +15,5 @@ export {
   type StartRunCommand,
   type ToolResultArgs,
 } from './fake-agent.js';
+export { startNodeHub, type NodeHub, type NodeHubServerOptions } from './node-hub.js';
+export { transportContract, type TransportTarget } from './transport-contract.js';

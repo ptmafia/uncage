@@ -26,9 +26,11 @@
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.5.15",
+    "@uncage/agent": "workspace:^",
     "@uncage/hub": "workspace:^",
     "@uncage/protocol": "workspace:^",
     "vitest": "^5.1.0",
+    "ws": "^8.18.3",
     "zod": "^4.6.7"
   },
   "private": true,
