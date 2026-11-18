@@ -161,6 +161,31 @@ describe('SiteState', () => {
     expect(r.activeRuns()).toEqual([{ runId: 'r', sessionId: 's' }]);
   });
 
+  it('a mutator that throws only on replay rejects the whole batch instead of leaving it pending', async () => {
+    const dir = await tmp();
+    const s = await SiteState.open(dir);
+    const boom = new Error('mutator bug');
+    let calls = 0;
+    type W = (m: (d: unknown) => void) => Promise<void>;
+    // Queued together, so they share one batch.
+    const first = s.commit({ seq: 1, id: 'a' });
+    // @ts-expect-error -- reach the private write to inject mutators
+    const flaky = (s.write as W).call(s, () => {
+      if (++calls > 1) throw new Error('replay bug');
+    });
+    // @ts-expect-error -- see above
+    const bad = (s.write as W).call(s, () => {
+      throw boom;
+    });
+    const after = s.commit({ seq: 2, id: 'b' });
+    const settled = await Promise.allSettled([first, flaky, bad, after]);
+    expect(settled.map((r) => r.status)).toEqual(['rejected', 'rejected', 'rejected', 'rejected']);
+    expect(s.commandCursor).toBe(0);
+    // The chain still works afterwards.
+    await s.commit({ seq: 3, id: 'c' });
+    expect(s.commandCursor).toBe(3);
+  });
+
   it('setSession ignores undefined patch values', async () => {
     const s = await SiteState.open(await tmp());
     await s.setSession('s', { runtime: 'x', nativeRef: 'n' });

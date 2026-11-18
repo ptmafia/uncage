@@ -197,7 +197,8 @@ export class SiteState {
    * memory stays unchanged and the returned promise rejects. Writes are serialized, one in flight;
    * mutations queued while one is in flight are applied together in the next single write. A
    * mutator that throws rejects its own write only: the copy it touched is discarded and the
-   * others are applied again to a fresh copy.
+   * others are applied again to a fresh copy (if one of those throws on replay, the whole batch
+   * rejects, so no write is left pending).
    */
   private write(mutate: (draft: Snap) => void): Promise<void> {
     return new Promise<void>((resolve, reject) => {
@@ -231,7 +232,13 @@ export class SiteState {
         // The throw may have left the copy half-changed: start over without it.
         batch = batch.filter((q) => q !== p);
         d = this.copy();
-        for (let j = 0; j < i; j++) (batch[j] as (typeof batch)[number]).mutate(d);
+        try {
+          for (let j = 0; j < i; j++) (batch[j] as (typeof batch)[number]).mutate(d);
+        } catch (again) {
+          // A mutator that succeeded once threw on replay: nothing in this batch can be applied.
+          for (const q of batch) q.reject(again);
+          return;
+        }
       }
     }
     if (batch.length === 0) return;
