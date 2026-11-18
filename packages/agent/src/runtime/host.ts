@@ -79,7 +79,11 @@ type ActiveRun = {
   permission: RunPermission;
   tools: ToolDescriptor[];
   startedAt: number;
-  /** The runtime's signal (`RunContext.signal`): aborted on cancel and at the terminal event. */
+  /**
+   * The runtime's signal (`RunContext.signal`): aborted on cancel, at a terminal event the host
+   * decided, and for a run whose runtime reported its end only when the linger bound fires or
+   * `stopAll` hurries it.
+   */
   ac: AbortController;
   /** Aborted when the host stops reading the runtime's events (the one listener per run, P2-T8). */
   cut: AbortController;
@@ -499,6 +503,8 @@ export class RuntimeHost {
         if (!run.ended) return this.finish(run, { type: 'run.incomplete', payload: { runId: run.runId, reason, droppedReports: 0 } });
         if (!run.hurried) {
           run.hurried = true;
+          // Stop a backend that may still linger after its run's end (ledger "Ruling (final B1)").
+          run.ac.abort();
           run.hurry?.();
         }
         return run.done;
@@ -1027,7 +1033,10 @@ export class RuntimeHost {
     if (run.ended) return run.done ?? Promise.resolve();
     run.ended = true;
     clearTimeout(run.graceTimer);
-    run.ac.abort();
+    // A run whose runtime reported its end keeps its signal: the backend may linger to flush its
+    // native session (the adapters kill it after `LINGER_KILL_MS`). It is aborted only when the
+    // linger bound fires or `stopAll` hurries it (ledger "Ruling (final B1)").
+    if (!run.reportedEnd) run.ac.abort();
     this.rejectWaits(run);
     run.cut.abort();
     run.done = (async () => {
@@ -1064,7 +1073,10 @@ export class RuntimeHost {
     const wasLate = await Promise.race([run.settled.then(() => false), late]);
     delete run.hurry;
     for (const t of timers) clearTimeout(t);
-    if (wasLate) this.logger.warn('runtime did not end in time; cleaning up anyway', { runId: run.runId, waitedMs: ms });
+    if (wasLate) {
+      run.ac.abort();
+      this.logger.warn('runtime did not end in time; cleaning up anyway', { runId: run.runId, waitedMs: ms });
+    }
   }
 
   /** Wait (at most `settleMs`, or until the run is cancelled or cut off) for the previous run of the session to end. */

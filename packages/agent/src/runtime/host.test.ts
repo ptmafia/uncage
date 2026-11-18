@@ -63,6 +63,7 @@ async function setup(
     cancelGraceMs?: number;
     settleMs?: number;
     drainMs?: number;
+    lingerMs?: number;
     environment?: RunEnvironment;
     logger?: AgentLogger;
     origin?: string;
@@ -96,6 +97,7 @@ async function setup(
     cancelGraceMs: o.cancelGraceMs,
     settleMs: o.settleMs,
     drainMs: o.drainMs,
+    ...(o.lingerMs !== undefined && { lingerMs: o.lingerMs }),
     ...(o.logger && { logger: o.logger }),
   });
   let seq = 0;
@@ -1560,6 +1562,53 @@ describe('RuntimeHost: lingering backends (phase-3 N1, N3, A13)', () => {
     vi.useRealTimers();
     await vi.waitFor(() => expect(stopped).toBe(true));
     expect(h.env.cleanedUp).toEqual(['r1']);
+  });
+
+  it('a run that ends by itself is not aborted: its backend may linger (ledger "Ruling (final B1)")', async () => {
+    let signal: AbortSignal | undefined;
+    const rt = scripted('fake', async function* (_input, ctx) {
+      signal = ctx.signal;
+      yield { type: 'run.ended', outcome: 'completed' };
+      // The backend keeps flushing its native session after run.ended.
+      await new Promise(() => {});
+    });
+    const h = await setup([rt]);
+    await h.start();
+    await vi.waitFor(() => expect(h.terminal()).toEqual(['run.completed']));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(signal!.aborted).toBe(false);
+    // stopAll hurries it: the runtime is told to stop now.
+    void h.host.stopAll('agent_stopped');
+    await vi.waitFor(() => expect(signal!.aborted).toBe(true));
+  });
+
+  it('the linger bound aborts a backend that does not end in time', async () => {
+    let signal: AbortSignal | undefined;
+    const rt = scripted('fake', async function* (_input, ctx) {
+      signal = ctx.signal;
+      yield { type: 'run.ended', outcome: 'completed' };
+      await new Promise(() => {});
+    });
+    const h = await setup([rt], { lingerMs: 200 });
+    await h.start();
+    await vi.waitFor(() => expect(h.terminal()).toEqual(['run.completed']));
+    expect(signal!.aborted).toBe(false);
+    await vi.waitFor(() => expect(signal!.aborted).toBe(true), { timeout: 2000 });
+    await vi.waitFor(() => expect(h.env.cleanedUp).toEqual(['r1']));
+  });
+
+  it('a failed or cancelled run is still aborted at its end', async () => {
+    let signal: AbortSignal | undefined;
+    const rt = scripted('fake', async function* (_input, ctx) {
+      signal = ctx.signal;
+      await new Promise(() => {});
+    });
+    const h = await setup([rt], { cancelGraceMs: 20 });
+    await h.start();
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    h.host.cancelRun('r1');
+    await vi.waitFor(() => expect(h.terminal()).toEqual(['run.cancelled']));
+    expect(signal!.aborted).toBe(true);
   });
 
   it('isolation reported comes from PreparedExec', async () => {
