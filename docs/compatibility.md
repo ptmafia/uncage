@@ -288,3 +288,35 @@ The kernel scenario (`packages/testkit/src/kernel.e2e.test.ts`) runs two hubs ov
 - The browser's SSE, resumed with `Last-Event-ID` after each 300 ms window, receives seqs 1..N contiguously, each event exactly once, where N is the session's stored event count.
 
 A third test covers the fake agent's resync after a 409 gap. The file passed 5 times in a row (about 2.7 s per run).
+
+## 1.0 agent (phase 2)
+
+`pnpm build && pnpm typecheck && pnpm lint && pnpm turbo run test --continue --concurrency=4` at the repo root on the `design/1.0` branch, 2026-11-18, after the final-review fixes: all passed. The protocol and hub builds each printed `check-web-entry: OK (dist/index.js is Web-standard only)`.
+
+- Environment: macOS (darwin-arm64), Node v24.15.0, pnpm 10.33.0. No real runtimes are involved. The agent is the real `@uncage/agent` (`createAgent`) with a scripted fake runtime from `@uncage/testkit`.
+
+| Package | Test files | Tests |
+| --- | --- | --- |
+| `@uncage/protocol` | 8 passed | 30 passed |
+| `@uncage/hub` | 15 passed | 181 passed |
+| `@uncage/agent` | 9 passed | 109 passed |
+| `@uncage/testkit` | 6 passed, 1 skipped | 118 passed, 36 skipped |
+
+The 36 skipped tests are `store.docker.test.ts`, which needs `UNCAGE_PG_URL`. Run separately against `postgres:16-alpine` in Docker (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`), all 154 testkit tests passed.
+
+The transport contract (`packages/testkit/src/transport.contract.test.ts`) runs the same cases against the agent's HTTP, WebSocket and auto transports. Each run uses a real hub behind `node:http` with `toNodeHandler` and `attachWebSocket`.
+
+The agent end-to-end suite (`packages/testkit/src/agent.e2e.test.ts`) runs over HTTP and over WebSocket, against two hub nodes on one store. The agent talks to node 0 and the browser to node 1. It covers:
+
+- The golden path: a session, then messages, then an approval decided on the other node, then a site tool that runs exactly once, then the run completes.
+- Cancel.
+- Sockets dropped mid-run. Every event is still stored exactly once.
+- Outbox overflow while the hub is unreachable. The run ends `incomplete` with `outcome` and `droppedReports`.
+- A denied grant.
+- A runtime that fails to import while the others keep working.
+- Revocation.
+- An oversized report, which is truncated rather than blocking the site.
+
+The e2e and contract files passed 3 runs in a row.
+
+Not verified on this machine: the Windows CI job (`windows-latest`, agent tests) was added but has not run, because the branch has not been pushed.
