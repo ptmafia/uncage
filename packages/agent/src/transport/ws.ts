@@ -27,6 +27,12 @@ export type WsTransportOptions = {
   requestTimeoutMs?: number;
   /** Timeout of the WebSocket handshake. Default 15 s. */
   connectTimeoutMs?: number;
+  /**
+   * A connection that receives nothing (no frame, ping or pong) for this long is terminated, so a
+   * half-open socket does not hold a pull forever. The agent pings every third of it. Default 75 s
+   * (2.5 x the hub's 30 s heartbeat).
+   */
+  idleTimeoutMs?: number;
   logger?: AgentLogger;
 };
 
@@ -63,6 +69,7 @@ function bodyOf<T>(frame: HubFrame): T {
 export function wsTransport(opts: WsTransportOptions): AgentTransport {
   const requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
   const connectTimeoutMs = opts.connectTimeoutMs ?? 15_000;
+  const idleTimeoutMs = opts.idleTimeoutMs ?? 75_000;
   const logger = opts.logger ?? silentLogger;
   let conn: Conn | null = null;
   /** Bumped by every `hello` and `close()`: a connection opened for an older one is dropped. */
@@ -100,6 +107,29 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
     if (frame.t === 'error') p.reject(errorFromStatus(frame.status, frame.error));
     else if (frame.t !== p.expect) p.reject(unavailable(`Expected a ${p.expect} frame, got ${frame.t}`));
     else p.resolve(frame);
+  }
+
+  /** Liveness: anything received resets the idle timer; on expiry the socket is terminated (-> close). */
+  function watch(ws: WebSocket): void {
+    let idle: ReturnType<typeof setTimeout>;
+    const reset = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => {
+        logger.warn('uncage agent: hub connection idle, terminating', { idleTimeoutMs });
+        ws.terminate();
+      }, idleTimeoutMs);
+    };
+    const ping = setInterval(() => {
+      if (ws.readyState === ws.OPEN) ws.ping();
+    }, Math.max(1, Math.floor(idleTimeoutMs / 3)));
+    reset();
+    ws.on('message', reset);
+    ws.on('ping', reset);
+    ws.on('pong', reset);
+    ws.once('close', () => {
+      clearTimeout(idle);
+      clearInterval(ping);
+    });
   }
 
   function connect(token: string): Promise<Conn> {
@@ -141,6 +171,7 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
         settled = true;
         clearTimeout(timer);
         const c: Conn = { ws, pending: new Map(), closed: false };
+        watch(ws);
         ws.on('message', (data) => onMessage(c, toText(data)));
         ws.on('close', (code) => drop(c, unavailable(`WebSocket closed (${code})`)));
         resolve(c);

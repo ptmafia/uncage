@@ -32,8 +32,8 @@ export interface AgentTransport {
  * - `unauthorized`: the hub refused the machine token (re-pair; do not retry).
  * - `incompatible`: no shared protocol version (upgrade; do not retry).
  * - `gap`: the hub's report cursor is `cursor`; re-post from there.
- * - `rejected`: the hub refused this request (4xx); retrying it unchanged will not help.
- * - `unavailable`: network, timeout, socket closed, 5xx or a non-hub answer; retry with backoff.
+ * - `rejected`: the hub refused this request (4xx other than 408/429); retrying it unchanged will not help.
+ * - `unavailable`: network, timeout, socket closed, 408, 429, 5xx or a non-hub answer; retry with backoff.
  */
 export type TransportErrorKind = 'unauthorized' | 'incompatible' | 'gap' | 'rejected' | 'unavailable';
 
@@ -92,6 +92,8 @@ export function errorFromStatus(status: number, rawBody: unknown): TransportErro
       return new TransportError('gap', message, { ...extra, cursor });
     }
   }
+  // A timeout or rate limit says "later", not "never".
+  if (status === 408 || status === 429) return new TransportError('unavailable', message, extra);
   if (status >= 400 && status < 500) return new TransportError('rejected', message, extra);
   return new TransportError('unavailable', message, extra);
 }

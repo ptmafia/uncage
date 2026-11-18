@@ -91,7 +91,7 @@ describe('httpTransport', () => {
     expect(e2.body).toBeUndefined();
   });
 
-  it('maps 409 incompatible, 409 gap, other 4xx and 5xx', async () => {
+  it('maps 409 incompatible, 409 gap, 408/429, other 4xx and 5xx', async () => {
     const cases: Array<[Response, TransportError['kind'], number | undefined]> = [
       [json(409, { code: 'incompatible_protocol', message: 'no', details: { hub: PROTOCOL, agent: PROTOCOL } }), 'incompatible', undefined],
       [json(409, { code: 'invalid_request', message: 'gap', details: { cursor: 5 } }), 'gap', 5],
@@ -99,6 +99,8 @@ describe('httpTransport', () => {
       [json(400, { code: 'invalid_request', message: 'bad' }), 'rejected', undefined],
       [json(413, { code: 'invalid_request', message: 'big' }), 'rejected', undefined],
       [new Response('Not Found', { status: 404 }), 'rejected', undefined],
+      [new Response('Request Timeout', { status: 408 }), 'unavailable', undefined],
+      [json(429, { code: 'rate_limited', message: 'slow down' }), 'unavailable', undefined],
       [json(500, { code: 'internal', message: 'boom' }), 'unavailable', undefined],
       [new Response('Bad gateway', { status: 502 }), 'unavailable', undefined],
     ];
