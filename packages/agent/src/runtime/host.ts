@@ -186,6 +186,14 @@ export class RuntimeHost {
     code: string,
     ctx: { sessionId?: string; runId?: string; detail?: AuditDetail } = {},
   ): Promise<void> {
+    await this.appendUnguarded(action, 'deny', { ...ctx, detail: { ...ctx.detail, code } });
+  }
+
+  private async appendUnguarded(
+    action: GrantAction,
+    decision: 'deny' | 'info',
+    ctx: { sessionId?: string; runId?: string; detail?: AuditDetail },
+  ): Promise<void> {
     const name = action.kind === 'command' ? `command.${action.op}` : action.kind === 'siteTool' ? `tool.${action.name}` : 'approval.decide';
     const sessionId = ctx.sessionId ?? action.sessionId;
     const runId = ctx.runId ?? action.runId;
@@ -194,9 +202,17 @@ export class RuntimeHost {
       ...(runId !== undefined && { runId }),
       action: name,
       grantRef: null,
-      decision: 'deny',
-      detail: { ...ctx.detail, code },
+      decision,
+      ...(ctx.detail && Object.keys(ctx.detail).length > 0 && { detail: ctx.detail }),
     });
+  }
+
+  /**
+   * Audit an action the host records without asking the guard (nothing is allowed or denied): one
+   * `info` entry named like `check` names it.
+   */
+  async note(action: GrantAction, ctx: { sessionId?: string; runId?: string; detail?: AuditDetail } = {}): Promise<void> {
+    await this.appendUnguarded(action, 'info', ctx);
   }
 
   /**

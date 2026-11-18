@@ -103,6 +103,20 @@ describe('hub.agentChannel', () => {
     expect(r).toEqual({ v: [1, 0], t: 'commands', id: 'p1', commands: [{ seq: 1, id: 'c1', op: 'cancelRun', args: { runId: 'r1' }, at: AT }] });
   });
 
+  it('a commands frame marks a startRun whose run left queued stale', async () => {
+    await store.tx(async (t) => {
+      await t.insertRun({ id: 'r1', sessionId: 's1', state: 'completed', createdAt: AT, endedAt: AT, tools: [] });
+      await t.appendCommand('m1', { id: 'c1', op: 'startRun', args: { sessionId: 's1', runId: 'r1' }, at: AT });
+    });
+    const ch = await open();
+    await hello(ch);
+    expect(await send(ch, { v: V, t: 'pull', id: 'p1', after: 0 })).toMatchObject({
+      t: 'commands',
+      commands: [{ seq: 1, id: 'c1', op: 'startRun', stale: true }],
+    });
+    ch.close();
+  });
+
   it('pull and reports run concurrently on one channel', async () => {
     await hub.close();
     hub = make({ longPollMs: 5000, pollIntervalMs: 5000 });

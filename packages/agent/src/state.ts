@@ -113,10 +113,14 @@ export class SiteState {
     return this.snap.recentSet.has(commandId);
   }
 
-  /** Advance the cursor, record the command id and optionally an active run, in one atomic write. */
+  /**
+   * Advance the cursor, record the command id and optionally an active run, in one atomic write. A
+   * `seq` past the replay floor clears it: every command above it is new to this agent.
+   */
   commit(c: { seq: number; id: string; addRun?: { runId: string; sessionId: string } }): Promise<void> {
     return this.write((d) => {
       d.cursor = c.seq;
+      if (c.seq > d.floor) d.floor = 0;
       if (!d.recentSet.has(c.id)) {
         d.recent.push(c.id);
         d.recentSet.add(c.id);

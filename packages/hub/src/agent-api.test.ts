@@ -102,6 +102,29 @@ describe('GET /agent/commands', () => {
     expect(r).toEqual({ status: 200, json: { commands: [{ seq: 2, id: 'c2', op: 'cancelRun', args: { runId: 'r1' }, at: AT }] } });
   });
 
+  it('a startRun whose run left queued is delivered stale', async () => {
+    await store.tx(async (t) => {
+      await t.insertRun({ id: 'r1', sessionId: 's1', state: 'queued', createdAt: AT, tools: [] });
+      await t.insertRun({ id: 'r2', sessionId: 's1', state: 'cancelled', createdAt: AT, endedAt: AT, tools: [] });
+      await t.appendCommand('m1', { id: 'c1', op: 'startRun', args: { sessionId: 's1', runId: 'r1' }, at: AT });
+      await t.appendCommand('m1', { id: 'c2', op: 'startRun', args: { sessionId: 's1', runId: 'r2' }, at: AT });
+      await t.appendCommand('m1', { id: 'c3', op: 'cancelRun', args: { runId: 'r2' }, at: AT });
+      await t.appendCommand('m1', { id: 'c4', op: 'startRun', args: { sessionId: 's1', runId: 'r404' }, at: AT });
+    });
+    const r = await call('GET', '/agent/commands?after=0');
+    expect(r.status).toBe(200);
+    expect((r.json.commands as Array<Record<string, unknown>>).map((c) => [c.id, c.stale])).toEqual([
+      ['c1', undefined],
+      ['c2', true],
+      ['c3', undefined],
+      ['c4', undefined],
+    ]);
+    // computed when the command is read, from the run's state at that moment
+    await store.tx((t) => t.transitionRun('r1', ['queued'], 'running', AT));
+    const again = await call('GET', '/agent/commands?after=0');
+    expect((again.json.commands as Array<Record<string, unknown>>).filter((c) => c.stale).map((c) => c.id)).toEqual(['c1', 'c2']);
+  });
+
   it('commands long-poll returns as soon as a command is appended', async () => {
     await hub.close();
     hub = make({ longPollMs: 5000, pollIntervalMs: 5000 });

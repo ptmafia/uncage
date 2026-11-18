@@ -427,7 +427,8 @@ describe('SiteLink: final review fixes', () => {
     await expect.poll(runState(th, runId), poll).toBe('completed');
     expect(rt.calls).toBe(1);
     const state = await SiteState.open(siteDir(home, siteKey(HUB_URL)));
-    expect(state.replayFloor).toBe(3);
+    // the floor cleared once a command past it was committed
+    expect(state.replayFloor).toBe(0);
   });
 
   it('a 5 MiB tool.completed is stored truncated, the run ends incomplete, later reports flow', async () => {

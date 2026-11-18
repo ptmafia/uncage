@@ -7,6 +7,7 @@ import {
   type AgentCommandsResponse,
   type AgentHelloResponse,
   type AgentReportsResponse,
+  type Command,
   type ProtocolRange,
 } from '@uncage/protocol';
 import { z } from 'zod';
@@ -16,7 +17,7 @@ import { HubHttpError } from './http/errors.js';
 import { publishHints } from './hints.js';
 import { ingest } from './ingest.js';
 import type { HubLogger } from './logger.js';
-import type { HubStore, MachineRecord } from './store/types.js';
+import type { HubStore, HubTx, MachineRecord } from './store/types.js';
 import type { ToolRunner } from './tools.js';
 
 export type AgentApiDeps = {
@@ -40,7 +41,10 @@ export type AgentCore = {
   authenticate(token: string | null): Promise<MachineRecord | null>;
   /** `body` is the hello request body (validated here). 409 when no protocol version is shared. */
   hello(m: MachineRecord, body: unknown): Promise<AgentHelloResponse>;
-  /** Commands after `after`, waiting up to `longPollMs`; `[]` on timeout, `signal` abort or hub close. */
+  /**
+   * Commands after `after`, waiting up to `longPollMs`; `[]` on timeout, `signal` abort or hub close.
+   * A `startRun` whose run is no longer `queued` is marked `stale: true` (see `markStale`).
+   */
   commands(m: MachineRecord, after: number, signal: AbortSignal): Promise<AgentCommandsResponse>;
   /** `body` is the reports request body (validated here); 413 over `MAX_REPORTS`, 409 on a gap. */
   reports(m: MachineRecord, body: unknown): Promise<AgentReportsResponse>;
@@ -54,6 +58,22 @@ const COMMAND_BATCH = 100;
 /** The most characters kept of a hello's `agentVersion`, `name` and `os`. */
 export const MAX_HELLO_FIELD_CHARS = 256;
 const field = (s: string) => s.slice(0, MAX_HELLO_FIELD_CHARS);
+
+/**
+ * Marks each `startRun` whose run is no longer `queued` when the command is read `stale: true`: the
+ * run already started (and maybe ended), or was cancelled or failed before the agent got to it. An
+ * agent that reads the log again (lost state, a reset cursor) then records the command without
+ * launching the run a second time. A run the hub does not know is left unmarked.
+ */
+async function markStale(t: HubTx, commands: Command[]): Promise<Command[]> {
+  const out: Command[] = [];
+  for (const c of commands) {
+    const runId = c.op === 'startRun' && typeof c.args === 'object' && c.args !== null ? (c.args as { runId?: unknown }).runId : undefined;
+    const run = typeof runId === 'string' ? await t.getRun(runId) : null;
+    out.push(run && run.state !== 'queued' ? { ...c, stale: true } : c);
+  }
+  return out;
+}
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const r = schema.safeParse(value);
@@ -109,7 +129,7 @@ export function createAgentCore(deps: AgentApiDeps): AgentCore {
         bus,
         log: { kind: 'machine', id: machine.id },
         after,
-        read: (a) => store.tx((t) => t.readCommands(machine.id, a, COMMAND_BATCH)),
+        read: (a) => store.tx(async (t) => markStale(t, await t.readCommands(machine.id, a, COMMAND_BATCH))),
         timeoutMs: deps.longPollMs,
         pollIntervalMs: deps.pollIntervalMs,
         signal: deps.closeSignal ? AbortSignal.any([signal, deps.closeSignal]) : signal,

@@ -42,9 +42,9 @@ async function setup(o: { guard?: GrantGuard; fake?: HostedRuntime & { inputs: H
   const guard = o.guard ?? unrestrictedGrantGuard();
   const host = new RuntimeHost({ site: 'site1', registry, guard, audit, state, sink });
   let seq = 0;
-  const run = async (op: string, args: unknown, id?: string) => {
+  const run = async (op: string, args: unknown, id?: string, extra: { stale?: true } = {}) => {
     seq++;
-    const cmd: Command = { seq, id: id ?? `c${seq}`, op, args, at: new Date().toISOString() };
+    const cmd: Command = { seq, id: id ?? `c${seq}`, op, args, at: new Date().toISOString(), ...extra };
     await processCommand(cmd, { host, state, sink, guard, audit, logger: silentLogger });
     return cmd;
   };
@@ -255,6 +255,25 @@ describe('processCommand', () => {
       { commandId: 'c2', ok: false, error: { code: 'grant_pending', message: 'waiting' } },
     ]);
     expect(t.state.session('s1')).toEqual({ runtime: 'fake' });
+  });
+
+  it('a stale startRun is committed and never launched', async () => {
+    const t = await setup();
+    await t.run('createSession', { sessionId: 's1', runtime: 'fake' });
+    await t.run('startRun', startArgs, undefined, { stale: true });
+    expect(t.state.commandCursor).toBe(2);
+    expect(t.state.seen('c2')).toBe(true);
+    expect(t.state.activeRuns()).toEqual([]);
+    expect(t.results()).toMatchObject([{ commandId: 'c1', ok: true }]);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(t.fake.inputs).toEqual([]);
+    expect((await t.auditEntries()).find((e) => e.action === 'command.startRun')).toMatchObject({
+      sessionId: 's1',
+      runId: 'r1',
+      decision: 'info',
+      grantRef: null,
+      detail: { stale: true },
+    });
   });
 
   it('a startRun at or below the replay floor is refused, audited and never launched', async () => {

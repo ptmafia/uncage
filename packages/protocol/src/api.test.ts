@@ -55,6 +55,15 @@ describe('wire schemas', () => {
   });
 });
 
+describe('command entries', () => {
+  it('carry an optional stale: true (and nothing else) for startRuns whose run left queued', () => {
+    const c = { seq: 3, id: 'c3', op: 'startRun', args: {}, at: 'a' };
+    expect(AgentCommandsResponseSchema.parse({ commands: [{ ...c, stale: true }] }).commands[0]?.stale).toBe(true);
+    expect(AgentCommandsResponseSchema.parse({ commands: [c] }).commands[0]).not.toHaveProperty('stale');
+    expect(AgentCommandsResponseSchema.safeParse({ commands: [{ ...c, stale: false }] }).success).toBe(false);
+  });
+});
+
 describe('report limits', () => {
   it('exports the batch limits', async () => {
     const { MAX_REPORTS, MAX_REPORTS_BODY_BYTES } = await import('./api.js');

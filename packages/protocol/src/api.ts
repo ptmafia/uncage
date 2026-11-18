@@ -42,13 +42,17 @@ export const AgentHelloResponseSchema = z.looseObject({
 });
 export type AgentHelloResponse = { protocol: ProtocolVersion; reportCursor: number; commandCursorHint: number };
 
-/** One entry of the machine command log. `op` is an open string: an agent ignores ops it does not know. */
+/**
+ * One entry of the machine command log. `op` is an open string: an agent ignores ops it does not know.
+ * `stale: true` is set by the hub when it hands out a `startRun` whose run is no longer `queued`.
+ */
 export const CommandSchema = z.looseObject({
   seq: Seq,
   id: z.string(),
   op: z.string(),
   args: z.unknown(),
   at: z.string(),
+  stale: z.literal(true).optional(),
 });
 
 /** `GET /agent/commands?after=` 200 body: commands with `seq > after`, ascending (empty on long-poll timeout). */

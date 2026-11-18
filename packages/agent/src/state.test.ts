@@ -110,6 +110,19 @@ describe('SiteState', () => {
     expect(r.seen('a')).toBe(true);
   });
 
+  it('the replay floor clears once the cursor passes it', async () => {
+    const dir = await tmp();
+    const s = await SiteState.open(dir);
+    await s.setReplayFloor(3);
+    await s.commit({ seq: 2, id: 'a' });
+    expect(s.replayFloor).toBe(3);
+    await s.commit({ seq: 3, id: 'b' });
+    expect(s.replayFloor).toBe(3);
+    await s.commit({ seq: 4, id: 'c' });
+    expect(s.replayFloor).toBe(0);
+    expect((await SiteState.open(dir)).replayFloor).toBe(0);
+  });
+
   it('a throwing mutator rejects its own write and later writes still land', async () => {
     const dir = await tmp();
     const s = await SiteState.open(dir);

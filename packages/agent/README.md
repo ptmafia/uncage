@@ -60,7 +60,13 @@ hub already has its reports, or that finds the hub's command log behind its own 
 its log), reads the command log again from the start. Commands up to the hub's newest seq at that
 `hello` may have run before, so a `startRun` among them is never launched: it is audited as a deny
 and answered `commandResult { ok: false, error: { code: 'invalid_request' } }`, and the hub fails the
-run if it is still queued. Other commands (`createSession`, settings, ...) are applied again.
+run if it is still queued. Other commands (`createSession`, settings, ...) are applied again. The
+floor clears once the agent commits a command past it.
+
+**Stale `startRun`.** The hub marks a `startRun` whose run is no longer `queued` when it hands the
+command out `stale: true` (the run already started, ended, or was cancelled). The agent audits it
+(`command.startRun`, decision `info`, `detail.stale: true`), advances its cursor and never launches
+it; no `commandResult` is sent.
 
 If the agent restarts while runs were active, each one is reported `run.incomplete` with reason
 `agent_restarted`; on `agent.stop()` active runs end `run.incomplete` with `agent_stopped`.

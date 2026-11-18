@@ -12,7 +12,11 @@ export type CommandOp =
   | 'grantUpdate'
   | 'revoke';
 
-export type Command = { seq: number; id: string; op: string; args: unknown; at: string };
+/**
+ * One command of a machine's log. `stale: true` marks a `startRun` the hub hands out after its run left
+ * `queued` (it ran already, or was cancelled or failed): the agent records it and never launches it.
+ */
+export type Command = { seq: number; id: string; op: string; args: unknown; at: string; stale?: true };
 
 export const CommandArgsSchemas: Record<CommandOp, z.ZodType> = {
   createSession: z.looseObject({ sessionId: z.string(), runtime: z.string(), title: z.string().optional() }),

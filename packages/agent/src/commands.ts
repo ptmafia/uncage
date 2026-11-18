@@ -46,6 +46,8 @@ const errMessage = (e: unknown): string => (e instanceof Error ? e.message : Str
  * - Unknown ops are logged and skipped (I5); every other op is audited through `host.check`.
  *   `cancelRun` is applied before its audit and never blocked (fail-safe); a denied `updateSettings` is answered
  *   `commandResult { ok: false }` with the guard's error.
+ * - A `startRun` the hub marks `stale` (its run already left `queued`) is audited as `info` and
+ *   committed, never launched and never answered.
  * - A `startRun` at or below the state's replay floor (commands redelivered after the agent lost its
  *   state) never launches: it is audited as a deny and answered `ok: false` (`invalid_request`).
  * - Args that fail their schema answer `commandResult { ok: false, error: { code: 'invalid_request' } }`.
@@ -115,6 +117,13 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
 
     case 'startRun': {
       const a = parsed.data as Args['startRun'];
+      if (cmd.stale) {
+        // The hub says the run already left `queued` (it ran, or was cancelled or failed): this is a
+        // redelivery. Record it and never launch; the run's outcome is already known to the hub.
+        logger.info('stale startRun recorded, not executed', { seq: cmd.seq, runId: a.runId });
+        await host.note({ kind: 'command', op: cmd.op, sessionId: a.sessionId, runId: a.runId }, { detail: { stale: true } });
+        return commit();
+      }
       if (cmd.seq <= state.replayFloor) {
         // Redelivered from a log this agent lost track of (state lost or hub log reset): the run may
         // have run already. Refuse it; the hub fails the run if it is still queued.
