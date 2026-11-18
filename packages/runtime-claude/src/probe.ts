@@ -1,7 +1,7 @@
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { RuntimeProbe } from '@uncage/protocol';
-import { safeExecFile } from '@uncage/protocol/node';
+import { isCmdLine, safeExecFile } from '@uncage/protocol/node';
 
 /** Runs a command without a shell; rejects on a non-zero exit (the error carries `stdout`). */
 export type ExecFile = (cmd: string, args: string[]) => Promise<{ stdout: string }>;
@@ -9,7 +9,9 @@ export type ExecFile = (cmd: string, args: string[]) => Promise<{ stdout: string
 export const NOT_FOUND_HINT = 'Install Claude Code and make sure `claude` is on PATH';
 export const LOGIN_HINT = 'Run `claude` and log in (or `claude setup-token` for per-site isolation)';
 
-const defaultExecFile: ExecFile = (cmd, args) => promisify(nodeExecFile)(cmd, args, { timeout: 10_000, windowsHide: true });
+const defaultExecFile: ExecFile = (cmd, args) =>
+  // A Windows cmd.exe command line (a `.cmd` install) is already quoted: pass it verbatim.
+  promisify(nodeExecFile)(cmd, args, { timeout: 10_000, windowsHide: true, windowsVerbatimArguments: isCmdLine(cmd, args) });
 
 /**
  * Not found: `ENOENT` everywhere; on Windows also `EINVAL`, which Node raises when asked to start a

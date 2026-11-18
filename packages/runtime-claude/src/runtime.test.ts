@@ -163,27 +163,29 @@ describe('createClaudeRuntime', () => {
   });
 
   it(
-    'the process is killed after interrupt + 3 s on abort',
+    'the process is killed after interrupt + 3 s on abort; the run ends once it is gone',
     async () => {
       const { runtime, calls } = setup();
       const ac = new AbortController();
       let abortedAt = 0;
+      let pid = 0;
+      let aliveDuringGrace = false;
       for await (const e of runtime.run(contractInput({ prompt: 'slow', dir }), contractContext({ signal: ac.signal }))) {
         if (e.type === 'message.delta' && !ac.signal.aborted) {
           abortedAt = Date.now();
           ac.abort();
+          pid = lastRun(calls).process!.pid!;
+          // The scripted Claude Code ignores the interrupt: it is still up within the grace period.
+          setTimeout(() => (aliveDuringGrace = isAlive(pid)), KILL_GRACE_MS - 500);
         }
       }
-      expect(Date.now() - abortedAt).toBeLessThan(1_000);
-      const call = lastRun(calls);
-      expect(call.interrupted).toBe(true);
-      const pid = call.process!.pid!;
-      // The scripted Claude Code ignores the interrupt: it is still up within the grace period…
-      await new Promise((r) => setTimeout(r, KILL_GRACE_MS - 500));
-      expect(isAlive(pid)).toBe(true);
-      // …and killed right after it.
-      await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 2_500, interval: 50 });
-      expect(Date.now() - abortedAt).toBeGreaterThanOrEqual(KILL_GRACE_MS);
+      const endedAt = Date.now();
+      expect(lastRun(calls).interrupted).toBe(true);
+      expect(aliveDuringGrace).toBe(true);
+      // Killed right after the grace, and the iterable ended only then (the run's backend is gone).
+      expect(isAlive(pid)).toBe(false);
+      expect(endedAt - abortedAt).toBeGreaterThanOrEqual(KILL_GRACE_MS);
+      expect(endedAt - abortedAt).toBeLessThan(KILL_GRACE_MS + 1_500);
     },
     15_000,
   );

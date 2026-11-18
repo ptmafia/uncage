@@ -11,7 +11,7 @@ import {
   type SpawnOptions,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { ApprovalAnswer, RunContext, RunExec, RunInput, Runtime, RuntimeCapabilities, RuntimeEvent, RuntimeMeta } from '@uncage/protocol';
-import { findCommand, killTree, resolveCommand, spawnRun } from '@uncage/protocol/node';
+import { KILL_GRACE_MS, LINGER_KILL_MS, findCommand, killTree, reapGroup, resolveCommand, spawnRun, waitExit } from '@uncage/protocol/node';
 import pkg from '../package.json' with { type: 'json' };
 import { CLAUDE_EFFORTS, CLAUDE_FALLBACK_MODELS, claudeCapabilities, toModelOptions } from './capabilities.js';
 import { buildPrompt } from './input.js';
@@ -20,6 +20,9 @@ import { SKILLS_PLUGIN_NAME, writeSkillsPlugin } from './plugin.js';
 import { probeClaude, type ExecFile } from './probe.js';
 import { siteMcpServer } from './site-tools.js';
 import { claudeTier, SHELL_TOOLS } from './tiers.js';
+
+/** The shared process-tree timings (`@uncage/protocol/node`). */
+export { KILL_GRACE_MS, LINGER_KILL_MS };
 
 export const CLAUDE_META: RuntimeMeta = {
   id: 'claude',
@@ -48,11 +51,6 @@ export const SDK_ENV_ADDITIONS = [
   'CLAUDE_CODE_AGENT_PROGRESS_SUMMARIES',
   'CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING',
 ] as const;
-
-/** After an interrupt (abort), give Claude Code this long before its process tree is killed. */
-export const KILL_GRACE_MS = 3_000;
-/** After a terminal event, Claude Code should exit by itself; it is killed if it lingers this long. */
-export const LINGER_KILL_MS = 10_000;
 
 /** How long a `supportedModels()` answer is reused. */
 const MODELS_TTL_MS = 10 * 60_000;
@@ -181,7 +179,8 @@ function drain(q: AsyncGenerator<unknown, void>): Promise<void> {
 /**
  * Claude Code's launch through `spawnRun` (X5): `exec.wrap` applied, cwd `cwd`, env exactly `env`
  * plus the SDK's protocol vars (`SDK_ENV_ADDITIONS`), never the SDK's (or this process's) other
- * env. `kill()` ends the process tree (`killTree`); the SDK's own forwarded abort does too.
+ * env. `kill()` ends the process tree (`killTree`), or, once Claude Code exited, reaps what it left
+ * in its process group (`reapGroup`); the SDK's own forwarded abort does too.
  */
 export function claudeLauncher(o: { cwd: string; env: Record<string, string>; wrap: RunExec['wrap'] }): {
   spawn: (so: SpawnOptions) => SpawnedProcess;
@@ -189,7 +188,14 @@ export function claudeLauncher(o: { cwd: string; env: Record<string, string>; wr
   child: () => ChildProcess | undefined;
 } {
   let child: ChildProcess | undefined;
-  const kill = (): Promise<void> => (child ? killTree(child, KILL_GRACE_MS) : Promise.resolve());
+  const kill = (): Promise<void> => {
+    if (!child) return Promise.resolve();
+    if (child.exitCode !== null || child.signalCode !== null) {
+      reapGroup(child);
+      return Promise.resolve();
+    }
+    return killTree(child, KILL_GRACE_MS);
+  };
   return {
     spawn(so) {
       const sdkEnv: Record<string, string> = {};
@@ -382,11 +388,15 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
     const map = createMapper({ denied, resuming });
     const q = queryFn({ prompt, options });
 
-    /** Kills the tree after `ms` unless Claude Code exits first. */
+    /**
+     * Kills the tree after `ms` unless Claude Code exits first; once it exited (by itself or killed),
+     * what it left in its process group (a backgrounded shell command) is reaped.
+     */
     const killAfter = (ms: number): void => {
       const child = launch.child();
       if (child && (child.exitCode !== null || child.signalCode !== null)) {
         abortController.abort();
+        reapGroup(child);
         return;
       }
       const timer = setTimeout(() => {
@@ -395,7 +405,10 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
       }, ms);
       // A live child keeps the event loop up through its pipes; the timer alone never does.
       timer.unref();
-      child?.once('exit', () => clearTimeout(timer));
+      child?.once('exit', () => {
+        clearTimeout(timer);
+        reapGroup(child);
+      });
     };
     let stopped = false;
     /** On abort: interrupt, then kill after `KILL_GRACE_MS`. */
@@ -440,8 +453,13 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
       yield runFailed(resuming && isResumeFailure(message) ? 'native_session_lost' : 'runtime_disconnected', message);
     } finally {
       ctx.signal.removeEventListener('abort', stop);
-      // Aborted, or the consumer stopped early: shut Claude Code down.
-      if (!ended) stop();
+      // Aborted, or the consumer stopped early: shut Claude Code down and wait for it to exit
+      // (killed after `KILL_GRACE_MS`), so the run ends only once its backend is gone.
+      if (!ended) {
+        stop();
+        const child = launch.child();
+        if (child) await waitExit(child, KILL_GRACE_MS + 1000);
+      }
     }
   }
 

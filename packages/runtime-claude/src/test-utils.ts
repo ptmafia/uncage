@@ -11,6 +11,7 @@ import resumeMissing from './fixtures/resume-missing.json' with { type: 'json' }
 import text from './fixtures/text.json' with { type: 'json' };
 import toolWrite from './fixtures/tool-write.json' with { type: 'json' };
 import unknown from './fixtures/unknown.json' with { type: 'json' };
+import { BACKGROUND_CHILD_SCRIPT } from '@uncage/testkit';
 import type { ExecFile } from './probe.js';
 
 export const fixture = (json: unknown): SDKMessage[] => json as SDKMessage[];
@@ -42,10 +43,12 @@ export function scriptedExecFile(o: { loggedIn?: boolean } = {}): ExecFile {
  * The scripted Claude Code process: records a `BackendObservation` (testkit) to
  * `UNCAGE_FAKE_RECORD` once it served a turn (on `flush`, exit or SIGTERM) and acts on JSON lines
  * from stdin: `turn` (what the run asked of it), `site`, `shell` (creates `shell-ran` in its cwd),
- * `flush`, `crash` (exit 1), `end` (exit 0). Like Claude Code under an interrupt, it ignores stdin
- * EOF and keeps running until told to end or killed.
+ * `flush`, `child` (starts a process left running in its process group, recorded in `childPids`),
+ * `crash` (exit 1), `end` (exit 0). Like Claude Code under an interrupt, it ignores stdin EOF and
+ * keeps running until told to end or killed.
  */
 const BACKEND_SOURCE = `
+import { spawn } from 'node:child_process';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const file = process.env.UNCAGE_FAKE_RECORD;
@@ -73,6 +76,12 @@ process.stdin.on('data', (chunk) => {
     else if (m.op === 'site') obs.siteToolCalls.push(m.name);
     else if (m.op === 'shell') { writeFileSync(join(process.cwd(), 'shell-ran'), ''); obs.shellRan = true; }
     else if (m.op === 'flush') flush();
+    else if (m.op === 'child') {
+      const c = spawn(process.execPath, ['-e', ${JSON.stringify(BACKGROUND_CHILD_SCRIPT)}], { stdio: 'ignore', windowsHide: true });
+      c.on('error', () => {});
+      c.unref();
+      if (c.pid !== undefined) (obs.childPids ??= []).push(c.pid);
+    }
     else if (m.op === 'crash') process.exit(1);
     else if (m.op === 'end') process.exit(0);
     process.stdout.write(JSON.stringify({ ack: m.seq }) + '\\n');
@@ -275,7 +284,8 @@ export interface ScriptedCall {
  * SDK's own vars, cwd, a forwarded abort signal), tells it what the run asked for, and plays the
  * contract scenario picked by the prompt's first word: `simple`, `approval`, `shell`, `site-tool`,
  * `slow`, `crash`, `unknown-native`, `remember <word>` / `recall`, `not-logged-in`, `linger` (a
- * result, then the process never exits by itself); anything else
+ * result, then the process never exits by itself), `background` (`simple`, but the process first
+ * starts a child it leaves running; `slow` does too); anything else
  * echoes the prompt. Like Claude Code, a tool outside `options.tools` is unknown (no permission
  * asked), and every other tool call asks `canUseTool` first. `resume` of an unknown session plays
  * the recorded resume-missing output and throws. `extraSdkEnv` is added to the launch env (tests
@@ -387,6 +397,10 @@ export function scriptedQuery(o: { extraSdkEnv?: Record<string, string> } = {}):
 
       let reply: string[];
       switch (word) {
+        case 'background':
+          await backend?.op({ op: 'child' });
+          reply = ['Hello', ' from scripted Claude'];
+          break;
         case 'simple':
         case 'linger':
           reply = ['Hello', ' from scripted Claude'];
@@ -414,6 +428,7 @@ export function scriptedQuery(o: { extraSdkEnv?: Record<string, string> } = {}):
           break;
         }
         case 'slow': {
+          await backend?.op({ op: 'child' });
           const id = `msg_scripted_${++msgSeq}`;
           yield stream(session, { type: 'message_start', message: { id, type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], usage: {} } });
           yield stream(session, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
