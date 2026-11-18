@@ -120,6 +120,9 @@ const MODEL_PROBE_ENV = [
   ...CLAUDE_META.requiredEnv,
 ];
 
+/** Settings every Claude Code launch gets, runs and the model-list probe alike (see the run's options for why). */
+const ISOLATION_SETTINGS = { disableSkillShellExecution: true, disableClaudeAiConnectors: true } as const;
+
 /** The entries of `env` named in `MODEL_PROBE_ENV` (case-insensitively on Windows). */
 export function modelProbeEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): Record<string, string> {
   const fold = (k: string): string => (platform === 'win32' ? k.toUpperCase() : k);
@@ -186,8 +189,11 @@ export function claudeLauncher(o: { cwd: string; env: Record<string, string>; wr
   spawn: (so: SpawnOptions) => SpawnedProcess;
   kill: () => Promise<void>;
   child: () => ChildProcess | undefined;
+  /** The error that kept Claude Code from starting (e.g. `ENOENT`), if any. */
+  spawnError: () => Error | undefined;
 } {
   let child: ChildProcess | undefined;
+  let spawnError: Error | undefined;
   const kill = (): Promise<void> => {
     if (!child) return Promise.resolve();
     if (child.exitCode !== null || child.signalCode !== null) {
@@ -209,13 +215,17 @@ export function claudeLauncher(o: { cwd: string; env: Record<string, string>; wr
       child = c;
       // Nobody reads stderr: keep it flowing so a chatty Claude Code never blocks on a full pipe.
       c.stderr?.resume();
-      c.on('error', () => undefined);
+      c.on('error', (err) => {
+        // Only a failed launch (`spawn …` ENOENT/EACCES), not a later signalling or stdio error.
+        if ((err as NodeJS.ErrnoException).syscall?.startsWith('spawn')) spawnError ??= err;
+      });
       so.signal.addEventListener('abort', () => void kill(), { once: true });
       // stdio is always 'pipe': stdin and stdout are set.
       return c as SpawnedProcess;
     },
     kill,
     child: () => child,
+    spawnError: () => spawnError,
   };
 }
 
@@ -260,7 +270,18 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
     try {
       q = queryFn({
         prompt: silentInput(),
-        options: { abortController, cwd, env, settingSources: [], pathToClaudeCodeExecutable: path, spawnClaudeCodeProcess: launch.spawn },
+        options: {
+          abortController,
+          cwd,
+          env,
+          // The same isolation as a run (B12): the user's settings, claude.ai connectors, plugins and skills stay out.
+          settingSources: [],
+          settings: { ...ISOLATION_SETTINGS },
+          plugins: [],
+          skills: [],
+          pathToClaudeCodeExecutable: path,
+          spawnClaudeCodeProcess: launch.spawn,
+        },
       });
       models = toModelOptions(await timeout(q.supportedModels(), MODELS_TIMEOUT_MS, 'supportedModels() timed out'));
       modelsAuthoritative = true;
@@ -370,7 +391,7 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
       // tool-wide ask rule sends every call of those tools through canUseTool (I4).
       // `disableClaudeAiConnectors`: with `settingSources: []` Claude Code still connects the
       // user's claude.ai MCP connectors (seen live, Task 9); a site's run never gets them.
-      settings: { disableSkillShellExecution: true, disableClaudeAiConnectors: true, permissions: { ask: tier.ask } },
+      settings: { ...ISOLATION_SETTINGS, permissions: { ask: tier.ask } },
       tools: tier.tools,
       permissionMode: tier.permissionMode,
       canUseTool,
@@ -449,6 +470,9 @@ export function createClaudeRuntime(o: ClaudeRuntimeOptions = {}): Runtime {
       abortController.abort();
       void launch.kill();
       if (ctx.signal.aborted) return;
+      // Claude Code never started (missing or not executable): the same code every adapter reports (B5).
+      const startFailure = launch.spawnError();
+      if (startFailure) return yield runFailed('runtime_unavailable', `Claude Code could not be started: ${errMessage(startFailure)}`);
       const message = errMessage(err);
       yield runFailed(resuming && isResumeFailure(message) ? 'native_session_lost' : 'runtime_disconnected', message);
     } finally {

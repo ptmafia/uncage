@@ -289,9 +289,10 @@ export interface ScriptedCall {
  * echoes the prompt. Like Claude Code, a tool outside `options.tools` is unknown (no permission
  * asked), and every other tool call asks `canUseTool` first. `resume` of an unknown session plays
  * the recorded resume-missing output and throws. `extraSdkEnv` is added to the launch env (tests
- * of the adapter's env filter).
+ * of the adapter's env filter). `command` replaces the launched executable (a missing file fails the
+ * launch; like the SDK, the query then throws that the process exited).
  */
-export function scriptedQuery(o: { extraSdkEnv?: Record<string, string> } = {}): { query: typeof query; calls: ScriptedCall[] } {
+export function scriptedQuery(o: { extraSdkEnv?: Record<string, string>; command?: string } = {}): { query: typeof query; calls: ScriptedCall[] } {
   const calls: ScriptedCall[] = [];
   const sessions = new Map<string, { memory?: string }>();
   let sessionSeq = 0;
@@ -306,7 +307,7 @@ export function scriptedQuery(o: { extraSdkEnv?: Record<string, string> } = {}):
     let backend: Backend | undefined;
     if (options.spawnClaudeCodeProcess) {
       const child = options.spawnClaudeCodeProcess({
-        command: process.execPath,
+        command: o.command ?? process.execPath,
         args: [scriptPath(), '--output-format', 'stream-json'],
         cwd: options.cwd,
         env: { ...(options.env ?? {}), ...SCRIPTED_SDK_ENV, ...o.extraSdkEnv },

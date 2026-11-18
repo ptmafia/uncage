@@ -61,7 +61,7 @@ would retry a 401 for about 20 s).
 - **Attachments**: images only (`localImage`, 20 MiB); another attachment fails `invalid_request`.
 - **Models** come from `model/list` (hidden models dropped, `default` first). `settings.model` and
   `settings.effort` (`low`, `medium`, `high`) are passed on `turn/start`; `default` and unknown
-  efforts are omitted.
+  efforts are omitted. The model-list probe runs outside a run, in the user's own `CODEX_HOME` (it needs their login), and starts no thread, so their configured MCP servers are not launched; Codex has no override to switch them off, and this is not checked live.
 - **Resume**: `thread/start` yields `session.ref` (the thread id). A `thread/resume` of a thread
   Codex no longer has fails `native_session_lost`.
 

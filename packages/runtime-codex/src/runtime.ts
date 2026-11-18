@@ -282,6 +282,10 @@ export function createCodexRuntime(o: CodexRuntimeOptions = {}): Runtime {
       modelsStaleAt = Date.now() + MODELS_RETRY_MS;
       return;
     }
+    // B12: the probe runs outside any run. It only sends `initialize` and `model/list` (no thread),
+    // so the user's `mcp_servers` are not started; Codex has no config override that clears them, and
+    // the probe keeps the user's CODEX_HOME so `model/list` can see their login. Not checked against a
+    // live CLI (none installed here).
     const child = spawnRun(spec, { cwd: tmpdir(), env: modelProbeEnv(process.env), wrap: null });
     const peer = new JsonRpcPeer(child, { requestTimeoutMs: MODELS_TIMEOUT_MS });
     try {

@@ -263,6 +263,17 @@ describe('createClaudeRuntime', () => {
     });
   });
 
+  it('the model-list probe loads what a run loads: no settings, connectors, plugins or skills (B12)', async () => {
+    const { runtime, calls } = setup();
+    await runtime.capabilities();
+    const { options } = calls[0]!;
+    expect(options.settingSources).toEqual([]);
+    expect(options.settings).toEqual({ disableSkillShellExecution: true, disableClaudeAiConnectors: true });
+    expect(options.plugins).toEqual([]);
+    expect(options.skills).toEqual([]);
+    expect(options.mcpServers).toBeUndefined();
+  });
+
   it('capabilities fall back to the alias list when supportedModels() fails', async () => {
     const sq = scriptedQuery();
     const query = ((p: Parameters<typeof sq.query>[0]) => Object.assign(sq.query(p), { supportedModels: async () => Promise.reject(new Error('no')) })) as typeof sq.query;
