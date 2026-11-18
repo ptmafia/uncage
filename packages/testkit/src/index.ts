@@ -41,4 +41,28 @@ export {
   STANDARD_ENV_ADDITIONS,
   type ContractTarget,
 } from './runtime-contract.js';
-export { descendants, LIVE, liveAgentE2e, runtimeLiveSuite, type LiveSuiteOptions, type SettingsInjection } from './runtime-live.js';
+export {
+  CLAUDE_PLANTED_FORBIDDEN,
+  CLAUDE_PLANTED_PROMPT,
+  descendants,
+  LIVE,
+  liveAgentE2e,
+  plantClaudeProject,
+  runtimeLiveSuite,
+  withUserInstallPaths,
+  type LiveSuiteOptions,
+  type SettingsInjection,
+} from './runtime-live.js';
+export {
+  TRUST_HUB_URL,
+  TRUST_SITE,
+  openAgentHome,
+  pairAgent,
+  startTrustHub,
+  trustHarness,
+  type AgentHomeStores,
+  type TrustBrowser,
+  type TrustHarness,
+  type TrustHarnessOptions,
+  type TrustHub,
+} from './trust-harness.js';

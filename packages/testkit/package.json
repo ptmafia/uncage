@@ -22,7 +22,8 @@
     "build": "tsup",
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "live": "vitest run --config vitest.live.config.ts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.7.0",

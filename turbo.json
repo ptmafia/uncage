@@ -11,7 +11,7 @@
     "live": {
       "dependsOn": ["^build", "build"],
       "cache": false,
-      "passThroughEnv": ["UNCAGE_LIVE", "UNCAGE_LIVE_GEMINI", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
+      "passThroughEnv": ["UNCAGE_LIVE", "UNCAGE_SANDBOX_TESTS", "UNCAGE_LIVE_GEMINI", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
     }
   }
 }
