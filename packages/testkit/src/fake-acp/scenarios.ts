@@ -75,6 +75,8 @@ export interface FakeAcpOptions {
   failSetMode?: boolean;
   /** What this process records about its run (`fake-backends.ts`). */
   obs?: BackendObservation;
+  /** Called when a prompt turn starts (the process now serves a run). */
+  onTurnStart?(): void;
   /** Called after each prompt turn ends, before the result is sent (flushes the record). */
   onTurnEnd?(): void;
   /** Where sessions persist across processes (default: in memory). */
@@ -166,6 +168,7 @@ export function createFakeAcpAgent(o: FakeAcpOptions): AgentApp {
 
   /** `detached`: the prompt result was already written raw; the SDK handler must not answer. */
   async function runTurn(client: AgentContext, s: FakeSession, prompt: ContentBlock[], requestId: unknown): Promise<StopReason | 'detached'> {
+    o.onTurnStart?.();
     const send = (update: SessionUpdate): Promise<void> => client.notify(methods.client.session.update, { sessionId: s.id, update });
     let reply = '';
     const say = async (t: string, messageId?: string): Promise<void> => {

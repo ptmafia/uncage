@@ -61,6 +61,7 @@ const app = createFakeAcpAgent({
   ...(env.UNCAGE_FAKE_ACP_CURRENT_MODE ? { currentMode: env.UNCAGE_FAKE_ACP_CURRENT_MODE } : {}),
   failSetMode: env.UNCAGE_FAKE_ACP_SET_MODE === 'fail',
   obs: recorder.obs,
+  onTurnStart: recorder.turnStarted,
   onTurnEnd: recorder.flush,
   ...(stateFile && {
     store: {

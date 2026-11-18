@@ -353,6 +353,8 @@ export function runtimeContract(name: string, make: (dir: string) => Promise<Con
         const events = await run(i);
         expectCompleted(events);
         expect(completedText(events)).toContain('Done with native items.');
+        const carried = events.filter((e) => e.extensions !== undefined && Object.keys(e.extensions).length > 0);
+        expect(carried.length, 'the unmapped native data reaches some event as extensions').toBeGreaterThan(0);
         await observed(i.runId);
       },
       timeout,
@@ -383,7 +385,9 @@ export function runtimeContract(name: string, make: (dir: string) => Promise<Con
         const events = await run(input('approval'), c);
         expectCompleted(events);
         expect(c.approvals).toHaveLength(1);
-        expect(events).toContainEqual(expect.objectContaining({ type: 'tool.failed', declined: true }));
+        const tool = events.find((e) => e.type === 'tool.started' && e.kind === 'shell') as Extract<RuntimeEvent, { type: 'tool.started' }> | undefined;
+        expect(tool).toBeDefined();
+        expect(events).toContainEqual(expect.objectContaining({ type: 'tool.failed', toolId: tool!.toolId, declined: true }));
         expect(events.some((e) => e.type === 'tool.completed')).toBe(false);
       },
       timeout,

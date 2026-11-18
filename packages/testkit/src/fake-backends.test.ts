@@ -15,10 +15,12 @@ import {
   type SessionNotification,
 } from '@agentclientprotocol/sdk';
 import { startSiteMcpServer } from '@uncage/agent';
-import { skillsPreamble, type SiteToolOutcome } from '@uncage/protocol';
+import { skillsPreamble, type Runtime, type RuntimeEvent, type SiteToolOutcome } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createFakeAcpAgent, type FakeAcpOptions } from './fake-acp/scenarios.js';
 import { fakeAcpCommand, fakeCodexCommand, readObservations, splitSkillsPreamble } from './fake-backends.js';
+import { FAKE_CAPABILITIES } from './fake-runtime.js';
+import { collect, contractContext, contractInput, contractRecordFile, recordingTarget } from './runtime-contract.js';
 
 const ECHO = { name: 'echo', description: 'Echoes text', inputSchema: { type: 'object' } };
 const echo = async (_n: string, input: unknown): Promise<SiteToolOutcome> => ({ ok: true, result: `echo: ${(input as { text: string }).text}` });
@@ -310,5 +312,46 @@ describe('fake ACP agent', () => {
       ac.abort();
       await mcp.close();
     }
+  });
+});
+
+describe('recordingTarget', () => {
+  afterEach(() => {
+    updates.length = 0;
+  });
+
+  it('a probe-only backend process that exits after the run started records nothing; observed() returns the run process', async () => {
+    let runPid: number | undefined;
+    const rt: Runtime = {
+      meta: { id: 'probe-race', displayName: 'Probe race', stateEnv: null, credentialEnv: [], requiredEnv: [], modelHosts: [] },
+      probe: async () => ({ available: true, login: 'unknown' }),
+      capabilities: async () => FAKE_CAPABILITIES,
+      run: (input) =>
+        (async function* (): AsyncGenerator<RuntimeEvent> {
+          // Probe/capabilities handshakes (initialize, then kill) that end while the run is under way.
+          const p1 = codex(input.exec.env);
+          await p1.init();
+          p1.proc.kill('SIGTERM');
+          await p1.exited;
+          const p2 = acpBuilt(input.exec.env);
+          await init(p2.conn);
+          const p2exit = new Promise((r) => p2.proc.once('exit', r));
+          p2.proc.kill('SIGTERM');
+          await p2exit;
+          const c = codex(input.exec.env);
+          await c.init();
+          const threadId = ((await c.request('thread/start', { cwd: dir, sandbox: 'read-only', approvalPolicy: 'on-request' })).thread as { id: string }).id;
+          await c.turn(threadId, 'simple');
+          runPid = c.proc.pid;
+          c.proc.stdin!.end();
+          await c.exited;
+          yield { type: 'run.ended', outcome: 'completed' };
+        })(),
+    };
+    const target = recordingTarget(rt);
+    const input = contractInput({ prompt: 'simple', dir });
+    await collect(target.runtime.run(input, contractContext()));
+    expect(readObservations(contractRecordFile(dir)).map((o) => o.pid)).toEqual([runPid]);
+    expect((await target.observed(input.runId)).pid).toBe(runPid);
   });
 });

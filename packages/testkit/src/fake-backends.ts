@@ -34,13 +34,18 @@ export type BackendObservation = {
   pid: number | null;
 };
 
-/** A backend's observation in the making; `flush()` appends it once (also run on exit and SIGTERM). */
-export type ObservationRecorder = { obs: BackendObservation; flush(): void };
+/**
+ * A backend's observation in the making. `turnStarted()` marks the process as having served a run;
+ * `flush()` then appends the observation once (also run on exit and SIGTERM). A process that never
+ * served a turn (a probe or capabilities handshake) records nothing, so it cannot be taken for a run.
+ */
+export type ObservationRecorder = { obs: BackendObservation; turnStarted(): void; flush(): void };
 
 /**
- * Starts recording inside a scripted backend process. The line is appended at most once, by the
- * first `flush()`, or when the process exits or is terminated (SIGTERM/SIGINT/SIGHUP) before that.
- * Without `UNCAGE_FAKE_RECORD` nothing is written.
+ * Starts recording inside a scripted backend process. Once a turn has started (`turnStarted()`),
+ * the line is appended at most once, by the first `flush()`, or when the process exits or is
+ * terminated (SIGTERM/SIGINT/SIGHUP) before that. Without `UNCAGE_FAKE_RECORD`, or without a turn,
+ * nothing is written.
  */
 export function startRecording(init: Partial<BackendObservation> = {}): ObservationRecorder {
   const file = process.env[FAKE_RECORD_ENV];
@@ -58,8 +63,9 @@ export function startRecording(init: Partial<BackendObservation> = {}): Observat
     ...init,
   };
   let written = false;
+  let served = false;
   const flush = (): void => {
-    if (written || !file) return;
+    if (written || !served || !file) return;
     written = true;
     appendFileSync(file, `${JSON.stringify(obs)}\n`);
   };
@@ -74,7 +80,13 @@ export function startRecording(init: Partial<BackendObservation> = {}): Observat
       process.exit(128 + n);
     });
   }
-  return { obs, flush };
+  return {
+    obs,
+    turnStarted: () => {
+      served = true;
+    },
+    flush,
+  };
 }
 
 /** Every observation in `file` (empty when the file does not exist). */

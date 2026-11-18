@@ -218,6 +218,7 @@ function startTurn(thread: LiveThread, params: TurnStartParams): { turn: Turn } 
   if (params.approvalPolicy) thread.approvalPolicy = params.approvalPolicy;
   const text = params.input.flatMap((i) => (i.type === 'text' ? [i.text] : [])).join('\n');
   const { skills, rest } = splitSkillsPreamble(text);
+  recorder.turnStarted();
   const obs = recorder.obs;
   if (skills.length) obs.skills = skills;
   obs.nativeMode = `${thread.sandbox ?? 'unset'}/${approvalName(thread.approvalPolicy)}`;
