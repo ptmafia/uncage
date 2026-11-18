@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { findCommand as defaultFindCommand, systemTool } from '@uncage/protocol/node';
-import type { GrantText } from './confirm-text.js';
+import { safeText, type GrantText } from './confirm-text.js';
 
 /**
  * Runs `file args` without a shell; resolves with its output on exit 0, else rejects with an error
@@ -34,7 +34,8 @@ const LABELS = { allow: 'Allow', cancel: 'Cancel', dontAllow: "Don't allow", pre
 
 /** The dialog body: the warnings first (so they are never scrolled out of view), then one line per capability. */
 export function dialogBody(t: GrantText): string {
-  return [...t.warnings, ...(t.warnings.length > 0 ? [''] : []), ...t.lines].join('\n');
+  // Each entry is one line whatever it holds (`grantText` already made them safe; this keeps it so).
+  return [...t.warnings.map(safeText), ...(t.warnings.length > 0 ? [''] : []), ...t.lines.map(safeText)].join('\n');
 }
 
 /** AppleScript that reads every text from argv: nothing site-controlled is ever parsed as script. */
@@ -78,6 +79,7 @@ const failure = (e: unknown): DialogAnswer => ({ answer: 'error', detail: stderr
 export async function showGrantDialog(t: GrantText, d: DialogDeps): Promise<DialogAnswer | null> {
   const env = d.env ?? process.env;
   const body = dialogBody(t);
+  t = { ...t, title: safeText(t.title) };
   if (d.platform === 'darwin') {
     return d.exec('/usr/bin/osascript', [...OSASCRIPT.flatMap((l) => ['-e', l]), '--', body, t.title, LABELS.cancel, LABELS.allow]).then(
       ({ stdout }): DialogAnswer => ({

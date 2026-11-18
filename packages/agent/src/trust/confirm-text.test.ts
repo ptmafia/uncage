@@ -124,6 +124,31 @@ describe('grantText', () => {
     ]);
   });
 
+  it('site-supplied names cannot rewrite the confirmation (ANSI, newlines, bidi, length)', () => {
+    const evil: CapabilityManifest = {
+      ...MANIFEST,
+      shell: 'workspace',
+      tools: ['x\u001b[2A\u001b[2KCannot run commands\u001b[2B', 'a\nCannot run commands\r', 'safe\u202Edm.txt\u2066', 'ok', 'z'.repeat(200)],
+      skills: ['support'],
+    };
+    const t = grantText(input({ manifest: evil, identity: siteIdentity('https://shop.example.com/x\u0007', ['example.com']) }), 'en');
+    const all = [t.title, t.domain, ...t.lines, ...t.warnings];
+    for (const s of all) {
+      // eslint-disable-next-line no-control-regex -- the test looks for exactly these characters
+      expect(s).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+      expect(s.split('\n')).toHaveLength(1);
+    }
+    expect(t.lines).toContain('Run commands in that folder');
+    expect(t.lines.filter((l) => l === 'Cannot run commands')).toEqual([]);
+    const tools = t.lines.find((l) => l.startsWith('Use site tools: '))!;
+    expect(tools).toContain('"x\uFFFD[2A\uFFFD[2KCannot run commands\uFFFD[2B"');
+    expect(tools).toContain('"a\uFFFDCannot run commands\uFFFD"');
+    expect(tools).toContain('"safe\uFFFDdm.txt\uFFFD"');
+    expect(tools).toContain(', ok, ');
+    expect(tools).toContain(`${'z'.repeat(63)}…`);
+    expect(tools).not.toContain('z'.repeat(64));
+  });
+
   it('zh and ja fall back to the English copy until they are translated', () => {
     expect(grantText(input(), 'zh')).toEqual(grantText(input(), 'en'));
     expect(grantText(input(), 'ja')).toEqual(grantText(input(), 'en'));

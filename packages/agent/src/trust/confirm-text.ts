@@ -76,6 +76,30 @@ const EN: Copy = {
 const COPY: Record<ConfirmLocale, Copy> = { en: EN, zh: EN, ja: EN };
 
 const hostOf = (origin: string): string => new URL(origin).host;
+
+/**
+ * Characters that could change what the user sees instead of being seen: C0/C1 controls (incl. ESC,
+ * CR, LF, TAB), DEL, format characters (`Cf`: bidi overrides and isolates, zero-width characters)
+ * and the line/paragraph separators.
+ */
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+/** The longest site-supplied name shown before it is cut with an ellipsis. */
+export const MAX_SHOWN_NAME = 64;
+
+/**
+ * `s` safe to print in a terminal or a dialog: every unsafe character (`UNSAFE`) becomes U+FFFD, so
+ * a site cannot move the cursor, recolour, add lines or reorder text in its own confirmation.
+ */
+export function safeText(s: string): string {
+  return s.replace(UNSAFE, '\uFFFD');
+}
+
+/** A site-supplied name: made safe, cut at `MAX_SHOWN_NAME` characters, quoted unless it is plain. */
+export function shownName(s: string): string {
+  const chars = [...safeText(s)];
+  const cut = chars.length > MAX_SHOWN_NAME ? `${chars.slice(0, MAX_SHOWN_NAME - 1).join('')}…` : chars.join('');
+  return /^[A-Za-z0-9._:@/*-]+$/.test(cut) ? cut : JSON.stringify(cut);
+}
 const added = (now: readonly string[], before: readonly string[] | undefined): boolean =>
   before !== undefined && now.some((x) => !before.includes(x));
 
@@ -103,9 +127,9 @@ export function grantText(i: GrantTextInput, locale: ConfirmLocale): GrantText {
   const lines: string[] = [];
   lines.push(mark(c.files(`~/Uncage/${siteKey(i.identity.origin)}`, readOnly), p !== undefined && p.maxPermission === 'read' && !readOnly));
   lines.push(mark(c.shell(m.shell === 'workspace'), p !== undefined && p.shell !== 'workspace' && m.shell === 'workspace'));
-  lines.push(mark(c.network([hostOf(i.identity.origin), ...m.network.allow]), added(m.network.allow, p?.network.allow)));
-  if (m.tools.length > 0) lines.push(mark(c.tools(m.tools), added(m.tools, p?.tools)));
-  if (m.skills.length > 0) lines.push(mark(c.skills(m.skills), added(m.skills, p?.skills)));
+  lines.push(mark(c.network([hostOf(i.identity.origin), ...m.network.allow.map(shownName)]), added(m.network.allow, p?.network.allow)));
+  if (m.tools.length > 0) lines.push(mark(c.tools(m.tools.map(shownName)), added(m.tools, p?.tools)));
+  if (m.skills.length > 0) lines.push(mark(c.skills(m.skills.map(shownName)), added(m.skills, p?.skills)));
   for (const r of runtimes) {
     if (!r.available) lines.push(c.unavailable(r.meta.displayName, r.reason));
     else if (r.meta.modelHosts.length > 0) {
@@ -118,6 +142,7 @@ export function grantText(i: GrantTextInput, locale: ConfirmLocale): GrantText {
   if (i.sandbox === 'weak') warnings.push(c.weak);
   for (const r of runtimes) if (r.available && r.isolation === 'shared') warnings.push(c.shared(r.meta.displayName));
 
-  const domain = i.identity.displayHost;
-  return { title: c.title(domain, widened), lines, warnings, domain };
+  // Belt and braces: whatever else reached a line (URL, runtime names, reasons) is made safe too.
+  const domain = safeText(i.identity.displayHost);
+  return { title: safeText(c.title(domain, widened)), lines: lines.map(safeText), warnings: warnings.map(safeText), domain };
 }

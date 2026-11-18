@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { request } from 'node:http';
+import { connect } from 'node:net';
 import { manifestHash, type CapabilityManifest, type PairExchangeResponse } from '@uncage/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { grantFile } from '../paths.js';
@@ -45,6 +46,18 @@ function raw(url: string, o: { host?: string; method?: string } = {}): Promise<{
     );
     req.on('error', reject);
     req.end();
+  });
+}
+
+/** Sends `text` as-is over a fresh TCP connection; resolves with whatever came back (empty when the server just closed). */
+function rawSocket(port: number, text: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sock = connect(port, '127.0.0.1', () => sock.end(text));
+    let got = '';
+    sock.setEncoding('utf8');
+    sock.on('data', (c: string) => (got += c));
+    sock.on('close', () => resolve(got));
+    sock.on('error', reject);
   });
 }
 
@@ -155,6 +168,32 @@ describe('connectLoopback', () => {
     // The server closed after the first valid callback: a replay reaches nobody.
     expect(answers.replay).toBe('ECONNREFUSED');
     expect(await h.machines()).toHaveLength(1);
+  });
+
+  it('malformed request targets get 400 and the pairing still completes', async () => {
+    const h = await hub();
+    const a = await agentHome();
+    const answers: string[] = [];
+    let browsing: Promise<void> | undefined;
+    const browse = async (url: string) => {
+      const { redirect } = await h.approve(url);
+      const port = Number(new URL(redirect).port);
+      const host = `Host: 127.0.0.1:${port}\r\n`;
+      const q = new URL(redirect).search;
+      answers.push(await rawSocket(port, `GET http://a:99999/cb${q} HTTP/1.1\r\n${host}\r\n`));
+      answers.push(await rawSocket(port, `GET http://127.0.0.1:${port}/cb${q} HTTP/1.1\r\n${host}\r\n`));
+      answers.push(await rawSocket(port, `GET //evil.test/cb${q} HTTP/1.1\r\n${host}\r\n`));
+      answers.push(await rawSocket(port, `GET * HTTP/1.1\r\n${host}\r\n`));
+      answers.push(await rawSocket(port, `GARBAGE\r\n\r\n`));
+      answers.push((await raw(redirect)).body);
+    };
+    const openBrowser = vi.fn((url: string) => (browsing = browse(url)));
+    const result = await connectLoopback({ url: SITE, ...a, fetch: h.fetch, ...base({ openBrowser }) });
+    await browsing;
+    expect(result.status).toBe('connected');
+    for (const r of answers.slice(0, 4)) expect(r).toMatch(/^HTTP\/1\.1 400 /);
+    expect(answers[4]).not.toMatch(/^HTTP\/1\.1 200/);
+    expect(answers[5]).toMatch(/You can close this tab/);
   });
 
   it('declined grant revokes the machine on the hub', async () => {

@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { dialogBody, DIALOG_TIMEOUT_S, powershellScript, type ExecFn } from './confirm-dialog.js';
-import type { GrantText } from './confirm-text.js';
+import { DEFAULT_MANIFEST } from '@uncage/protocol';
+import { grantText, type GrantText } from './confirm-text.js';
+import { siteIdentity } from './identity.js';
 import { confirmGrant, pickConfirmMode, type ConfirmDeps } from './confirm.js';
 
 const text: GrantText = {
@@ -193,6 +195,43 @@ describe('confirmGrant: gui', () => {
   it('the dialog body puts the warnings before the capability lines', () => {
     expect(dialogBody(text).split('\n')).toEqual([...text.warnings, '', ...text.lines]);
     expect(dialogBody({ ...text, warnings: [] }).split('\n')).toEqual(text.lines);
+  });
+});
+
+describe('site-controlled text', () => {
+  const evil = grantText(
+    {
+      identity: siteIdentity('https://example.com', ['example.com']),
+      manifest: { ...DEFAULT_MANIFEST, shell: 'workspace', tools: ['x\u001b[2A\u001b[2KCannot run commands', 'y\nCannot run commands', 'z\u202Etxt.exe'] },
+      manifestHash: HASH,
+      runtimes: [],
+      sandbox: 'seatbelt',
+    },
+    'en',
+  );
+  // Raw (unsanitized) entries too, as if a caller built the text itself.
+  const raw: GrantText = { ...evil, title: 'T\u001b[31m', warnings: ['w\nfake line'], lines: [...evil.lines, 'raw\u001b[1A\nCannot run commands'] };
+  // eslint-disable-next-line no-control-regex -- the test looks for exactly these characters
+  const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+
+  it('the terminal never prints control, bidi or extra line characters from the site', async () => {
+    const out = vi.fn();
+    await confirmGrant({ text: raw, manifestHash: HASH, mode: 'tty', deps: deps({ isTTY: true, prompt: async () => 'no', out }) });
+    const printed = out.mock.calls.flat().join('\n');
+    expect(printed).not.toMatch(CONTROL);
+    expect(printed).toContain('  - Run commands in that folder');
+    expect(printed.split('\n').filter((l) => l.trim() === 'Cannot run commands' || l.trim() === '- Cannot run commands')).toEqual([]);
+    expect(printed).not.toMatch(/^fake line$/m);
+  });
+
+  it('the dialog body has one line per entry and no control or bidi characters', async () => {
+    const exec = ok('button returned:Cancel');
+    await confirmGrant({ text: raw, manifestHash: HASH, mode: 'gui', deps: deps({ exec }) });
+    const args = exec.mock.calls[0]![1];
+    const rest = args.slice(args.indexOf('--') + 1);
+    expect(rest[0]).not.toMatch(CONTROL);
+    expect(rest[0]!.split('\n')).toHaveLength(raw.warnings.length + 1 + raw.lines.length);
+    expect(rest[1]).not.toMatch(CONTROL);
   });
 });
 

@@ -34,8 +34,16 @@ async function startCallbackServer(state: string): Promise<{ callback: string; c
     res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', connection: 'close' });
     res.end(text);
   };
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const handle = (req: IncomingMessage, res: ServerResponse): void => {
+    // Only an origin-form target (`/cb?…`); an absolute or malformed one is refused, never parsed loosely.
+    const target = req.url ?? '';
+    let url: URL;
+    try {
+      if (!target.startsWith('/') || target.startsWith('//')) throw new TypeError('not an origin-form target');
+      url = new URL(target, 'http://127.0.0.1');
+    } catch {
+      return reply(res, 400, 'Bad request\n');
+    }
     if (url.pathname !== '/cb') return reply(res, 404, 'Not found\n');
     if (req.method !== 'GET') return reply(res, 405, 'Method not allowed\n');
     if (req.headers.host !== `127.0.0.1:${port}`) return reply(res, 400, 'Bad request\n');
@@ -47,7 +55,18 @@ async function startCallbackServer(state: string): Promise<{ callback: string; c
     server.close();
     reply(res, 200, CLOSE_PAGE);
     settle(c);
+  };
+  // Nothing a request carries may throw out of the listener (that would end the process).
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    try {
+      handle(req, res);
+    } catch {
+      if (!res.headersSent) reply(res, 400, 'Bad request\n');
+      else res.destroy();
+    }
   });
+  // Malformed HTTP (a bad request line) ends that connection only.
+  server.on('clientError', (_e, socket) => socket.destroy());
   const close = () => {
     server.close();
     server.closeIdleConnections();

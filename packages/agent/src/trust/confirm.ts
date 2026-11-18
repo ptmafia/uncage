@@ -1,6 +1,6 @@
 import { findCommand as defaultFindCommand } from '@uncage/protocol/node';
 import { DIALOG_TIMEOUT_S, showGrantDialog, type DialogAnswer, type DialogDeps } from './confirm-dialog.js';
-import type { GrantText } from './confirm-text.js';
+import { safeText, type GrantText } from './confirm-text.js';
 
 export type ConfirmMode = 'gui' | 'tty' | 'none';
 export type ConfirmOutcome = 'accepted' | 'declined' | 'pending';
@@ -85,10 +85,11 @@ export async function confirmGrant(o: {
 
   const inTerminal = async (): Promise<ConfirmOutcome> => {
     if (!d.prompt) return byHash();
-    out([t.title, '', ...t.warnings, ...(t.warnings.length > 0 ? [''] : []), ...t.lines.map((l) => `  - ${l}`), ''].join('\n'));
+    const lines = t.lines.map((l) => `  - ${safeText(l)}`);
+    out([safeText(t.title), '', ...t.warnings.map(safeText), ...(t.warnings.length > 0 ? [''] : []), ...lines, ''].join('\n'));
     const ac = new AbortController();
     const answer = await bounded(
-      d.prompt(`Type ${t.domain} to allow, anything else cancels: `, ac.signal).catch(() => ''),
+      d.prompt(`Type ${safeText(t.domain)} to allow, anything else cancels: `, ac.signal).catch(() => ''),
       timeoutMs,
       () => {
         ac.abort();
