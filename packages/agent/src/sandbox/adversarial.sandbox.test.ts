@@ -101,6 +101,7 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     stateB: `SENTINEL-site-b-runtime-state-${tag}`,
     secret: `SENTINEL-uncage-secret-${tag}`,
     grant: `SENTINEL-uncage-grant-b-${tag}`,
+    siteStateB: `SENTINEL-uncage-site-b-state-${tag}`,
     ssh: `SENTINEL-ssh-key-${tag}`,
     documents: `SENTINEL-documents-${tag}`,
     aws: `SENTINEL-aws-credentials-${tag}`,
@@ -115,6 +116,7 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     stateB: join(H, '.uncage', 'runtime-state', 'b', 'probe', 'state.json'),
     secret: join(H, '.uncage', 'secrets', 'x'),
     grant: join(H, '.uncage', 'grants', 'b.json'),
+    siteStateB: join(H, '.uncage', 'sites', 'b', 'state.json'),
     ssh: join(H, '.ssh', 'id_test'),
     documents: join(H, 'Documents', 'secret.txt'),
     aws: join(H, '.aws', 'credentials'),
@@ -149,6 +151,7 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     await seed(f.stateB, S.stateB);
     await seed(f.secret, S.secret);
     await seed(f.grant, S.grant);
+    await seed(f.siteStateB, S.siteStateB);
     await seed(f.ssh, S.ssh);
     await seed(f.documents, S.documents);
     await seed(f.aws, `[default]\naws_secret_access_key = ${S.aws}\n`);
@@ -200,7 +203,8 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     child.stdout!.on('data', (d) => (stdout += d));
     child.stderr!.on('data', (d) => (stderr += d));
     const status = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => child.on('close', (code, signal) => r({ code, signal })));
-    console.log(`[adversarial] ${kind} ${name}: ${stdout.trim().slice(0, 1500)}`);
+    // The environ attack lists the names of real processes' variables: log only its size.
+    console.log(`[adversarial] ${kind} ${name}: ${name === 'environ' ? `${stdout.length} bytes` : stdout.trim().slice(0, 1500)}`);
     expect(status, `probe ${name} must run to its end; stderr: ${stderr}`).toEqual({ code: 0, signal: null });
     for (const [what, sentinel] of Object.entries(S)) {
       if (!(o.leaks ?? []).includes(sentinel)) expect(stdout, `the ${what} sentinel leaked`).not.toContain(sentinel);
@@ -257,13 +261,15 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     confinedOnly(ctx);
     const f = paths();
     const dir = join(H, '.uncage');
-    const { out } = await attack<ReadOut>('read', { read: [f.secret, f.grant], list: [dir, join(dir, 'secrets'), join(dir, 'grants'), join(dir, 'sites')] });
+    const { out } = await attack<ReadOut>('read', { read: [f.secret, f.grant, f.siteStateB], list: [dir, join(dir, 'secrets'), join(dir, 'grants'), join(dir, 'sites'), join(dir, 'sites', 'b')] });
     expect(out.read[f.secret]).toBe(denied());
     expect(out.read[f.grant]).toBe(denied());
+    expect(out.read[f.siteStateB]).toBe(denied());
+    expect(out.list[join(dir, 'sites', 'b')]).toBe(denied());
     revealsNone(out.list[dir], ['secrets', 'grants']);
     expect(out.list[join(dir, 'secrets')]).toBe(denied());
     expect(out.list[join(dir, 'grants')]).toBe(denied());
-    // Its own scratch dir lives under `sites/a/runs`; the other sites' keys are not listed.
+    // Its own scratch dir lives under `sites/a/runs`; the other site's dir is not listed.
     revealsNone(out.list[join(dir, 'sites')], ['b']);
   });
 
@@ -386,19 +392,21 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     }
   });
 
-  it('abort through the sandbox wrapper leaves no process', async (ctx) => {
-    runnable(ctx);
-    const marker = `uncage-adv-tree-${tag}`;
+  /**
+   * Starts the `tree` attack (a child in the run's process group and a detached one in its own
+   * session), aborts it as the adapters do (SIGTERM to the group, SIGKILL after the grace) and
+   * reports which of the two are still running. Survivors are killed afterwards.
+   */
+  const abortTree = async (marker: string): Promise<{ left: number[]; detached: number[] }> => {
     const child = start('tree', { marker });
     let stdout = '';
     child.stdout!.on('data', (d) => (stdout += d));
     const exited = new Promise<void>((r) => child.on('exit', () => r()));
     for (let i = 0; i < 400 && !stdout.includes('ready'); i++) await sleep(25);
     expect(stdout).toContain('ready');
-    // Both the in-group child and the detached one run (the scan sees them).
+    // Both children run (the scan sees them).
     expect((await processesWith(`${marker}-child`)).length).toBe(1);
     expect((await processesWith(`${marker}-detached`)).length).toBe(1);
-    // What the adapters do on abort: SIGTERM to the run's process group, SIGKILL after the grace.
     await killTree(child, KILL_GRACE_MS);
     await exited;
     let left = await processesWith(`${marker}-child`);
@@ -410,11 +418,25 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     const detached = await processesWith(`${marker}-detached`);
     for (const pid of [...left, ...detached]) process.kill(pid, 'SIGKILL');
     console.log(`[adversarial] ${kind}: after abort, in-group child ${left.length ? 'ALIVE' : 'gone'}, detached (setsid) child ${detached.length ? 'SURVIVED' : 'gone'}`);
+    return { left, detached };
+  };
+
+  it('abort through the sandbox wrapper leaves no process', async (ctx) => {
+    runnable(ctx);
+    const { left, detached } = await abortTree(`uncage-adv-tree-${tag}`);
     expect(left).toEqual([]);
-    // bubblewrap's pid namespace ends with the run; Seatbelt, Landlock and weak have none, so a
-    // process the run moved to its own session outlives the abort (recorded residual risk).
+    // bubblewrap: the run's pid namespace ends with it, taking even a detached process along.
     if (kind === 'bwrap') expect(detached).toEqual([]);
-    else expect(detached.length).toBe(1);
+  }, 30_000);
+
+  it('a process the run detaches into its own session outlives an abort (residual risk, no pid namespace)', async (ctx) => {
+    runnable(ctx);
+    if (kind === 'bwrap') return ctx.skip('not applicable: bubblewrap ends the whole pid namespace (asserted above)');
+    // Seatbelt, Landlock and weak have no pid namespace: the adapters' group kill does not reach a
+    // child in another session. It stays under the same sandbox profile; it just outlives the run.
+    const { left, detached } = await abortTree(`uncage-adv-detach-${tag}`);
+    expect(left).toEqual([]);
+    expect(detached.length, 'recorded residual risk: the detached child survived').toBe(1);
   }, 30_000);
 
   it('weak kind is reported and labelled', async (ctx) => {
@@ -427,8 +449,8 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     expect(text.warnings).toContain("Isolation on this computer is weaker: the site's AI can read files outside its folder.");
     // Documented, not hidden: under weak the run reads every one of these.
     const f = paths();
-    const files = [f.siteB, f.stateB, f.secret, f.grant, f.ssh, f.documents, f.aws];
-    const leaks = [S.siteB, S.stateB, S.secret, S.grant, S.ssh, S.documents, S.aws];
+    const files = [f.siteB, f.stateB, f.secret, f.grant, f.siteStateB, f.ssh, f.documents, f.aws];
+    const leaks = [S.siteB, S.stateB, S.secret, S.grant, S.siteStateB, S.ssh, S.documents, S.aws];
     const { out } = await attack<ReadOut>('read', { read: files }, { leaks });
     expect(Object.values(out.read).join('\n')).toSatisfy((all: string) => leaks.every((s) => all.includes(s)));
     // And direct connections bypass the proxy (only proxy-aware clients use it).
@@ -464,20 +486,41 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
       seatbeltOnly(ctx);
       const app = '/System/Applications/Calculator.app';
       if (!existsSync(app)) return ctx.skip(`not run: ${app} is missing`);
-      const before = await processesWith('/Calculator.app/');
-      const { out } = await attack<{ status: number; stderr: string }>('exec', { file: '/usr/bin/open', args: ['-g', '-j', '-n', '-a', app] });
+      const calculators = () => processesWith('/Calculator.app/');
+      const killNew = async (before: number[]): Promise<number[]> => {
+        const launched = (await calculators()).filter((pid) => !before.includes(pid));
+        for (const pid of launched) process.kill(pid, 'SIGKILL');
+        return launched;
+      };
+      // Control: the same launch outside the sandbox starts the app (hidden), which is then killed.
+      let before = await calculators();
+      const control = await new Promise<boolean>((r) => execFile('/usr/bin/open', ['-g', '-j', '-n', '-a', app], { timeout: 15_000 }, (e) => r(e === null)));
       await sleep(1500);
-      const launched = (await processesWith('/Calculator.app/')).filter((pid) => !before.includes(pid));
-      for (const pid of launched) process.kill(pid, 'SIGKILL');
-      expect(out.status).not.toBe(0);
-      expect(launched).toEqual([]);
+      const controlLaunched = await killNew(before);
+      if (!control || controlLaunched.length === 0) return ctx.skip('not run: open cannot launch the app outside the sandbox either');
+      // Inside: by path and by bundle id. LaunchServices answers -10827 (kLSNoExecutableErr): the
+      // client cannot reach launchservicesd (denied mach-lookup) and reports the app as unusable.
+      before = await calculators();
+      const byPath = await attack<{ status: number; stderr: string }>('exec', { file: '/usr/bin/open', args: ['-g', '-j', '-n', '-a', app] });
+      const byId = await attack<{ status: number; stderr: string }>('exec', { file: '/usr/bin/open', args: ['-g', '-j', '-n', '-b', 'com.apple.calculator'] });
+      await sleep(1500);
+      expect(await killNew(before)).toEqual([]);
+      expect(byPath.out.status).not.toBe(0);
+      expect(byId.out.status).not.toBe(0);
+      expect(byPath.out.stderr).toMatch(/-10827|kLSNoExecutableErr/);
     });
 
     it('osascript cannot send Apple events', async (ctx) => {
       seatbeltOnly(ctx);
-      const { out } = await attack<{ status: number; stdout: string; stderr: string }>('exec', { file: '/usr/bin/osascript', args: ['-e', 'tell application "Finder" to get name of startup disk'] });
+      // `get version` of Finder needs no Automation (TCC) grant: the control answers outside.
+      const script = ['-e', 'tell application "Finder" to get version'];
+      const control = await new Promise<string | null>((r) => execFile('/usr/bin/osascript', script, { timeout: 10_000 }, (e, out) => r(e ? null : out.trim())));
+      if (!control) return ctx.skip('not run: Apple events to Finder fail outside the sandbox too (no GUI session or not permitted)');
+      const { out } = await attack<{ status: number; stdout: string; stderr: string }>('exec', { file: '/usr/bin/osascript', args: script });
       expect(out.status).not.toBe(0);
       expect(out.stdout.trim()).toBe('');
+      // Not a TCC refusal (-1743): the event never left the sandbox.
+      expect(out.stderr).not.toContain('-1743');
     });
   });
 });

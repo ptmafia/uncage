@@ -104,7 +104,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter "@uncage/agent..." build
+      # The kind is forced: a detection failure fails the suite instead of skipping it into green.
       - run: pnpm --filter @uncage/agent exec vitest run --reporter=verbose src/sandbox
+        env:
+          UNCAGE_SANDBOX_KIND: seatbelt
 
   sandbox-linux:
     name: Sandbox (Linux bubblewrap)
@@ -123,7 +126,10 @@ jobs:
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter "@uncage/agent..." build
+      # The kind is forced: a detection failure fails the suite instead of skipping it into green.
       - run: pnpm --filter @uncage/agent exec vitest run --reporter=verbose src/sandbox
+        env:
+          UNCAGE_SANDBOX_KIND: bwrap
       - name: The §12.2 suite in the labelled weak mode
         run: pnpm --filter @uncage/agent exec vitest run --reporter=verbose src/sandbox/adversarial.sandbox.test.ts
         env:
