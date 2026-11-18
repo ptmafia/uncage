@@ -1,4 +1,4 @@
-import { readFile, rename } from 'node:fs/promises';
+import { lstat, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { ensureDir, writeFileAtomic } from './fsutil.js';
@@ -14,6 +14,19 @@ const sessionRef = z.object({
   nativeRef: z.string().optional(),
   settings: z.record(z.string(), z.unknown()).optional(),
 });
+
+/** `base`, or `base-<n>` for the first n >= 1 that names no file yet. */
+async function freeName(base: string): Promise<string> {
+  for (let n = 0; ; n++) {
+    const name = n === 0 ? base : `${base}-${n}`;
+    try {
+      await lstat(name);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return name;
+      throw e;
+    }
+  }
+}
 
 const fileSchema = z.object({
   v: z.literal(1),
@@ -48,7 +61,10 @@ export class SiteState {
 
   private constructor(private readonly file: string) {}
 
-  /** Load (or create) the state in `dir`. A corrupt file is renamed `state.json.corrupt-<ts>` and state starts empty. */
+  /**
+   * Load (or create) the state in `dir`. A corrupt file is renamed `state.json.corrupt-<ts>` (with a
+   * `-<n>` suffix when that name is taken) and state starts empty.
+   */
   static async open(dir: string): Promise<SiteState> {
     await ensureDir(dir);
     const file = join(dir, 'state.json');
@@ -68,7 +84,7 @@ export class SiteState {
       /* corrupt */
     }
     if (!parsed) {
-      await rename(file, `${file}.corrupt-${Date.now()}`);
+      await rename(file, await freeName(`${file}.corrupt-${Date.now()}`));
       return s;
     }
     s.empty = false;

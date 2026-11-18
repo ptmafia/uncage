@@ -238,10 +238,21 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
       }
       return res;
     };
+    // The script stops at two gates, so each drop happens mid-stream whatever the timing.
+    let openFirst!: () => void;
+    const first = new Promise<void>((r) => (openFirst = r));
+    let openSecond!: () => void;
+    const second = new Promise<void>((r) => (openSecond = r));
+    const deltas = (from: number, to: number) =>
+      Array.from({ length: to - from }, (_, i): FakeRuntimeStep[] => [delta(from + i), { sleepMs: 20 }]).flat();
     const rt = fakeRuntime({
       script: () => [
         { emit: { type: 'message.started', payload: { messageId: 'msg_1', role: 'assistant' } } },
-        ...Array.from({ length: CHUNKS }, (_, i): FakeRuntimeStep[] => [delta(i), { sleepMs: 20 }]).flat(),
+        ...deltas(0, 10),
+        { waitFor: () => first },
+        ...deltas(10, 20),
+        { waitFor: () => second },
+        ...deltas(20, CHUNKS),
         { emit: { type: 'message.completed', payload: { messageId: 'msg_1', text: 'done' } } },
       ],
     });
@@ -250,14 +261,12 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
     const runId = await s.startRun(session.id);
 
     const deltasStored = async () => (await s.stored(session.id)).filter((e) => e.type === 'message.delta').length;
-    await vi.waitFor(async () => expect(await deltasStored()).toBeGreaterThanOrEqual(5), WAIT);
+    await vi.waitFor(async () => expect(await deltasStored()).toBe(10), WAIT);
     s.n.dropConnections(0);
-    const atFirstDrop = await deltasStored();
-    await vi.waitFor(async () => expect(await deltasStored()).toBeGreaterThanOrEqual(atFirstDrop + 5), WAIT);
+    openFirst();
+    await vi.waitFor(async () => expect(await deltasStored()).toBe(20), WAIT);
     s.n.dropConnections(0);
-    const atSecondDrop = await deltasStored();
-    // The run was still streaming when the sockets went away.
-    expect(atSecondDrop).toBeLessThan(CHUNKS);
+    openSecond();
 
     await s.waitRunState(runId, 'completed');
     const all = await s.stored(session.id);
@@ -389,13 +398,34 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
     expect(rt.runs).toHaveLength(1);
   });
 
-  it('revocation stops the agent', async () => {
-    const rt = fakeRuntime({ script: () => [{ waitForCancel: true }] });
+  it('a runtime that fails or throws ends the run failed', async () => {
+    const rt = fakeRuntime({
+      script: (input) =>
+        input.prompt === 'fail'
+          ? [{ fail: { code: 'runtime_error', message: 'scripted failure' } }]
+          : [{ throw: 'scripted throw' }],
+    });
     const s = await setup({ runtimes: [fakeRuntimeSource(rt)] });
+    const session = await s.createSession('fake');
+    for (const prompt of ['fail', 'throw']) {
+      const runId = await s.startRun(session.id, prompt);
+      await s.waitRunState(runId, 'failed');
+      const failed = (await s.stored(session.id)).filter((e) => e.type === 'run.failed').at(-1);
+      expect(failed?.payload).toMatchObject({ runId, error: { code: 'runtime_error' } });
+    }
+    expect(rt.finished).toHaveLength(2);
+  });
+
+  it('revocation stops the agent', async () => {
+    let fetches = 0;
+    const countingFetch: typeof fetch = (input, init) => (fetches++, fetch(input, init));
+    const rt = fakeRuntime({ script: () => [{ waitForCancel: true }] });
+    const s = await setup({ runtimes: [fakeRuntimeSource(rt)], fetch: countingFetch });
     const session = await s.createSession('fake');
     const runId = await s.startRun(session.id);
     await s.waitRunState(runId, 'running');
     expect(s.a.status()[0]!.state).toBe('online');
+    expect(s.a.status()[0]!.transport).toBe(transport);
 
     await s.h.store.tx((t) => t.updateMachine(s.h.machineId, { revokedAt: new Date().toISOString() }));
     await vi.waitFor(() => expect(s.a.status()[0]!.state).toBe('revoked'), WAIT);
@@ -409,8 +439,12 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
       expect((await readAudit(s.auditFile)).some((e) => e.action === 'site.revoked')).toBe(true);
     }, WAIT);
 
-    // It stays stopped: no reconnect attempts follow.
+    // It stays stopped: no request and no reconnect attempt follows.
+    const before = { fetches, connections: s.n.connections(0) };
+    if (transport === 'http') expect(before.fetches).toBeGreaterThan(0);
+    else expect(before.fetches).toBe(0);
     await new Promise((r) => setTimeout(r, 400));
+    expect({ fetches, connections: s.n.connections(0) }).toEqual(before);
     expect(s.a.status()[0]!.state).toBe('revoked');
   });
 });

@@ -1,5 +1,6 @@
 import { appendFile, chmod, readFile, rename, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { z } from 'zod';
 import { ensureDir } from './fsutil.js';
 
 /** One audited command or runtime action. Never contains prompt text or tool inputs (lengths only). */
@@ -14,6 +15,17 @@ export type AuditEntry = {
   detail?: Record<string, string | number | boolean | null>;
 };
 
+const AuditEntrySchema = z.object({
+  at: z.string(),
+  site: z.string(),
+  sessionId: z.string().optional(),
+  runId: z.string().optional(),
+  action: z.string(),
+  grantRef: z.string().nullable(),
+  decision: z.enum(['allow', 'deny', 'info']),
+  detail: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
+});
+
 /** Bytes of `v` as JSON, for audit details (0 for undefined, -1 when it cannot be serialized). */
 export function jsonBytes(v: unknown): number {
   if (v === undefined) return 0;
@@ -24,7 +36,10 @@ export function jsonBytes(v: unknown): number {
   }
 }
 
-/** Append-only JSONL audit log; at `maxBytes` the file moves to `<file>.1` (one generation kept). */
+/**
+ * Append-only JSONL audit log (mode 0600, also set on a file it finds); at `maxBytes` the file moves
+ * to `<file>.1` (one generation kept).
+ */
 export class AuditLog {
   private readonly maxBytes: number;
   private readonly now: () => Date;
@@ -48,8 +63,12 @@ export class AuditLog {
     const run = this.chain.then(async () => {
       try {
         await ensureDir(dirname(this.file));
+        // On open (first write, or after a failed one) and after a rotation, the file is (re)made 0600:
+        // `mode` only applies when appendFile creates it.
+        let opening = false;
         if (this.size === undefined) {
           this.size = await stat(this.file).then((s) => s.size, () => 0);
+          opening = true;
         }
         const bytes = Buffer.byteLength(line);
         if (this.size > 0 && this.size + bytes > this.maxBytes) {
@@ -57,7 +76,7 @@ export class AuditLog {
           this.size = 0;
         }
         await appendFile(this.file, line, { mode: 0o600 });
-        if (process.platform !== 'win32' && this.size === 0) await chmod(this.file, 0o600);
+        if (process.platform !== 'win32' && (opening || this.size === 0)) await chmod(this.file, 0o600);
         this.size += bytes;
       } catch (err) {
         this.size = undefined;
@@ -74,7 +93,10 @@ export class AuditLog {
   }
 }
 
-/** Read an audit file; unparsable lines (e.g. a torn last line) are skipped, a missing file gives `[]`. */
+/**
+ * Read an audit file; unparsable lines (e.g. a torn last line) and lines that are not audit entries
+ * are skipped, a missing file gives `[]`.
+ */
 export async function readAudit(file: string): Promise<AuditEntry[]> {
   let raw: string;
   try {
@@ -86,11 +108,14 @@ export async function readAudit(file: string): Promise<AuditEntry[]> {
   const out: AuditEntry[] = [];
   for (const line of raw.split('\n')) {
     if (!line) continue;
+    let value: unknown;
     try {
-      out.push(JSON.parse(line) as AuditEntry);
+      value = JSON.parse(line);
     } catch {
-      /* skip */
+      continue;
     }
+    const r = AuditEntrySchema.safeParse(value);
+    if (r.success) out.push(r.data);
   }
   return out;
 }

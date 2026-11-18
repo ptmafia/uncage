@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { PROTOCOL, type AgentHelloRequest } from '@uncage/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { autoTransport, TransportError, wsTransport } from './index.js';
 
@@ -77,6 +77,57 @@ describe('wsTransport liveness', () => {
   });
 });
 
+describe('wsTransport close', () => {
+  it('close during the handshake rejects hello unavailable', async () => {
+    const held: Array<{ destroy(): void }> = [];
+    const s = createServer();
+    s.on('upgrade', (_req, socket) => void held.push(socket)); // never answers the upgrade
+    const t = wsTransport({ url: `ws://${await listen(s)}/x`, token: 't' }); // 15 s handshake timeout
+    const t0 = Date.now();
+    const pending = t.hello(hello).catch((err: unknown) => err);
+    await new Promise((r) => setTimeout(r, 50));
+    await t.close();
+    const e = (await pending) as TransportError;
+    expect(e).toBeInstanceOf(TransportError);
+    expect(e.kind).toBe('unavailable');
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    for (const so of held) so.destroy();
+  });
+
+  it('close rejects every pending call', async () => {
+    const { url } = await silentHub();
+    const t = wsTransport({ url, token: 't' });
+    await t.hello(hello);
+    const calls = [
+      t.pull(0, new AbortController().signal),
+      t.pull(1, new AbortController().signal),
+      t.post(0, []),
+      t.post(0, []),
+    ].map((p) => p.then(() => 'resolved', (err: unknown) => err));
+    await t.close();
+    const results = await Promise.all(calls);
+    for (const r of results) {
+      expect(r).toBeInstanceOf(TransportError);
+      expect((r as TransportError).kind).toBe('unavailable');
+    }
+  });
+
+  it('a non-JSON 502 upgrade body is unavailable', async () => {
+    const s = createServer();
+    s.on('upgrade', (_req, socket) => {
+      const body = '<html>Bad Gateway</html>';
+      socket.end(`HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/html\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`);
+    });
+    const t = wsTransport({ url: `ws://${await listen(s)}/x`, token: 't' });
+    const e = (await t.hello(hello).catch((err: unknown) => err)) as TransportError;
+    expect(e).toBeInstanceOf(TransportError);
+    expect(e.kind).toBe('unavailable');
+    expect(e.status).toBe(502);
+    expect(e.body).toBeUndefined();
+    await t.close();
+  });
+});
+
 describe('autoTransport refused upgrades', () => {
   /** An HTTP server that refuses every upgrade with `status` and answers HTTP hello with a welcome. */
   async function refusing(status: number) {
@@ -98,15 +149,23 @@ describe('autoTransport refused upgrades', () => {
   for (const status of [404, 405, 426, 501]) {
     it(`falls back to http on ${status} and retries ws after retryWsAfterMs`, async () => {
       const { hubUrl, counts } = await refusing(status);
-      const t = autoTransport({ hubUrl, token: 't', retryWsAfterMs: 100 });
-      await t.hello(hello);
-      expect(t.kind).toBe('http');
-      await t.hello(hello);
-      expect(counts()).toEqual({ upgrades: 1, hellos: 2 });
-      await new Promise((r) => setTimeout(r, 120));
-      await t.hello(hello);
-      expect(counts()).toEqual({ upgrades: 2, hellos: 3 });
-      await t.close();
+      // A controlled clock: the retry window depends on elapsed time, not on how fast the hellos run.
+      let now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        const t = autoTransport({ hubUrl, token: 't', retryWsAfterMs: 100 });
+        await t.hello(hello);
+        expect(t.kind).toBe('http');
+        now += 99;
+        await t.hello(hello);
+        expect(counts()).toEqual({ upgrades: 1, hellos: 2 });
+        now += 1;
+        await t.hello(hello);
+        expect(counts()).toEqual({ upgrades: 2, hellos: 3 });
+        await t.close();
+      } finally {
+        clock.mockRestore();
+      }
     });
   }
 

@@ -475,6 +475,28 @@ describe('SiteLink: final review fixes', () => {
     expect(l.status().state).toBe('online');
   });
 
+  it('stop() during a pending hello resolves', async () => {
+    const th = await startHub();
+    let helloSeen!: () => void;
+    const helloPending = new Promise<void>((r) => (helloSeen = r));
+    const pass = th.fetch;
+    th.fetch = async (input, init) => {
+      const req = new Request(input, init);
+      if (!new URL(req.url).pathname.endsWith('/agent/hello')) return pass(input, init);
+      helloSeen();
+      // a hub that never answers the hello (the request ends only when it is aborted)
+      return new Promise<Response>((_, reject) => req.signal.addEventListener('abort', () => reject(req.signal.reason), { once: true }));
+    };
+    const rt = scripted(chatty);
+    const l = link(th, await newHome(), await registryOf(rt));
+    await l.start();
+    await helloPending;
+    const started = Date.now();
+    await l.stop();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(l.status().state).toBe('stopped');
+  });
+
   it('stop() waits at most 5 s for a command stuck in the guard; the run never starts', async () => {
     const th = await startHub();
     let hang = false;

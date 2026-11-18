@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, readdir, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { siteKey } from './paths.js';
 import { SiteState } from './state.js';
 
@@ -35,9 +35,21 @@ describe('SiteState', () => {
     expect(s.commandCursor).toBe(0);
     const files = await readdir(dir);
     expect(files.some((f) => f.startsWith('state.json.corrupt-'))).toBe(true);
-    await writeFile(join(dir, 'state.json'), JSON.stringify({ v: 2 }));
-    await SiteState.open(dir);
-    expect((await readdir(dir)).filter((f) => f.startsWith('state.json.corrupt-')).length).toBeGreaterThan(0);
+    // a second corrupt file in the same millisecond keeps both copies
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    try {
+      await writeFile(join(dir, 'state.json'), JSON.stringify({ v: 2 }));
+      await SiteState.open(dir);
+      await writeFile(join(dir, 'state.json'), '{again');
+      await SiteState.open(dir);
+    } finally {
+      now.mockRestore();
+    }
+    const copies = (await readdir(dir)).filter((f) => f.startsWith('state.json.corrupt-')).sort();
+    expect(copies).toHaveLength(3);
+    expect(copies).toContain('state.json.corrupt-1700000000000');
+    expect(copies).toContain('state.json.corrupt-1700000000000-1');
+    expect(await readFile(join(dir, 'state.json.corrupt-1700000000000-1'), 'utf8')).toBe('{again');
   });
 
   it('startedEmpty and the replay floor survive a reopen', async () => {

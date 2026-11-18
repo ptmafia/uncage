@@ -64,7 +64,8 @@ function bodyOf<T>(frame: HubFrame): T {
 /**
  * The agent API over one WebSocket (`hello` / `pull` / `reports` frames, replies matched by `id`).
  * `hello` opens a new connection; when it closes, pending calls reject `unavailable` and later calls
- * fail `unavailable` until the next `hello`.
+ * fail `unavailable` until the next `hello`. `close()` (or a newer `hello`) also ends a handshake in
+ * progress: its `hello` rejects `unavailable` at once.
  */
 export function wsTransport(opts: WsTransportOptions): AgentTransport {
   const requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
@@ -74,6 +75,8 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
   let conn: Conn | null = null;
   /** Bumped by every `hello` and `close()`: a connection opened for an older one is dropped. */
   let epoch = 0;
+  /** Fails the handshake in progress (a later `hello` or `close()` does not wait for it). */
+  let abortHandshake: ((e: TransportError) => void) | null = null;
 
   function drop(c: Conn, error: TransportError): void {
     if (!c.closed) {
@@ -143,10 +146,12 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (abortHandshake === fail) abortHandshake = null;
         reject(e);
         if (ws.readyState !== ws.CLOSED) ws.terminate();
       };
       const timer = setTimeout(() => fail(unavailable('WebSocket handshake timed out')), connectTimeoutMs);
+      abortHandshake = fail;
       ws.on('error', (e) => fail(unavailable('WebSocket connection failed', e)));
       ws.once('close', (code) => fail(unavailable(`WebSocket closed during the handshake (${code})`)));
       ws.once('unexpected-response', (_req, res) => {
@@ -170,6 +175,7 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (abortHandshake === fail) abortHandshake = null;
         const c: Conn = { ws, pending: new Map(), closed: false };
         watch(ws);
         ws.on('message', (data) => onMessage(c, toText(data)));
@@ -215,6 +221,7 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
     kind: 'ws',
     async hello(hello) {
       const mine = ++epoch;
+      abortHandshake?.(unavailable('Superseded by another hello'));
       closeConn(conn, 'reconnecting');
       const token = await resolveToken(opts.token);
       if (mine !== epoch) throw unavailable('Superseded by another hello or close');
@@ -240,6 +247,7 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
     },
     async close() {
       epoch++;
+      abortHandshake?.(unavailable('Transport closed during the handshake'));
       closeConn(conn, 'closed');
     },
   };

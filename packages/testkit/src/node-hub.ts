@@ -11,6 +11,8 @@ export type NodeHub = {
   dropConnections(node?: number): void;
   /** While offline, node `node` destroys every new connection at once (open ones are left alone). */
   setOffline(node: number, offline: boolean): void;
+  /** TCP connections node `node` (default 0) accepted so far, refused ones included. */
+  connections(node?: number): number;
   /** Detaches WebSocket, closes the servers (and their connections), then closes the harness. */
   close(): Promise<void>;
 };
@@ -20,7 +22,7 @@ export type NodeHubServerOptions = {
   webSocket?: boolean;
 };
 
-type Node = { server: Server; sockets: Set<Socket>; offline: boolean; detach?: () => Promise<void> };
+type Node = { server: Server; sockets: Set<Socket>; offline: boolean; connections: number; detach?: () => Promise<void> };
 
 /**
  * Starts a hub harness and serves each of its nodes on a real `node:http` server on 127.0.0.1
@@ -32,9 +34,10 @@ export async function startNodeHub(opts: HubHarnessOptions = {}, server: NodeHub
   try {
     for (const hub of harness.hubs) {
       const handler = toNodeHandler(hub);
-      const node: Node = { server: createServer((req, res) => handler(req, res)), sockets: new Set(), offline: false };
+      const node: Node = { server: createServer((req, res) => handler(req, res)), sockets: new Set(), offline: false, connections: 0 };
       nodes.push(node);
       node.server.on('connection', (socket) => {
+        node.connections++;
         if (node.offline) {
           socket.destroy();
           return;
@@ -73,6 +76,7 @@ export async function startNodeHub(opts: HubHarnessOptions = {}, server: NodeHub
     setOffline(i, offline) {
       nodeAt(i).offline = offline;
     },
+    connections: (i = 0) => nodeAt(i).connections,
     close: () =>
       (closed ??= (async () => {
         try {
