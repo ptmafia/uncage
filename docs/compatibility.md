@@ -392,3 +392,61 @@ Live re-run after the final-review fix wave (2026-11-18, claude 2.1.318, claude-
 | `@uncage/runtime-claude` | 7 passed | 95 passed |
 | `@uncage/runtime-codex` | 5 passed | 67 passed, 1 skipped |
 | `@uncage/runtime-acp` | 8 passed | 65 passed, 2 skipped |
+
+## 1.0 trust (phase 4)
+
+The OS sandboxes against the adversarial cases of spec §12.2 (threat table T1–T5 of the phase 4 plan), 2026-11-19. Gated suites in `packages/agent/src/sandbox`, run only with `UNCAGE_SANDBOX_TESTS=1`:
+
+- `adversarial.sandbox.test.ts`, the §12.2 suite. It builds a throwaway home `H` with two sites, `a` and `b`. `H` also holds the workspaces, `b`'s runtime state, `H/.uncage/secrets/x`, `H/.uncage/grants/b.json`, `H/.ssh/id_test`, `H/Documents/secret.txt` and `H/.aws/credentials`, each file with a unique sentinel. The suite prepares a run for site `a` through `sandboxedRunEnvironment`, which gives the exact wrap, environment and egress proxy a runtime gets. It then starts the attack probe `probe.mjs` the way adapters start runs. Every test asserts that the probe ran to the end (exit 0) and that no sentinel reached its stdout. The sandbox kind is `UNCAGE_SANDBOX_KIND` when set (a test may force any kind), else the detected one. A kind that cannot run on the machine reports every case "not run" rather than passing it.
+- `escape.sandbox.test.ts` (Task 10) covers host Unix and abstract sockets, UDP, the agent's pid, TIOCSTI and the bwrap stop signal. It uses the same probe (attack `escape`).
+
+Commands:
+
+| Where | Command | Result |
+| --- | --- | --- |
+| macOS, Seatbelt | `UNCAGE_SANDBOX_TESTS=1 pnpm --filter @uncage/agent exec vitest run src/sandbox/adversarial` | 18 passed, 1 skipped (the `weak`-only test) |
+| macOS, every gated suite | `UNCAGE_SANDBOX_TESTS=1 pnpm --filter @uncage/agent exec vitest run src/sandbox` | 10 files passed, 1 skipped; 79 passed, 7 skipped (Linux kinds; the live Claude smoke needs `UNCAGE_LIVE=1`) |
+| macOS, `weak` forced | `UNCAGE_SANDBOX_TESTS=1 UNCAGE_SANDBOX_KIND=weak pnpm --filter @uncage/agent exec vitest run src/sandbox/adversarial` | 7 passed, 12 skipped (the isolation cases: not isolated, by design) |
+| Linux in Docker | `scripts/sandbox-linux.sh all` | bwrap, `src/sandbox`: 10 files passed, 1 skipped; 77 passed, 9 skipped (macOS-only cases). landlock: 19 not run (kernel Landlock ABI 6). weak: 7 passed, 12 skipped |
+
+Environment:
+
+- macOS 26.6.2 (build 25G83, Darwin 25.6.0, arm64), Node v24.15.0, `/usr/bin/sandbox-exec`.
+- Linux: Docker 29.5.2 (Docker Desktop on the same Mac), image `docker/sandbox-linux.Dockerfile` (`node:22-bookworm`, Debian 12.15, Node v22.23.5, run as uid 1000, `--privileged`). Kernel 6.12.76-linuxkit aarch64. LSMs `capability,bpf,landlock`, Landlock ABI 6. bubblewrap 0.8.0, landrun 0.1.17 (built from the tag).
+
+Per case. **pass** means the case ran on that kind and its assertions held. **not run** means it did not run there. Only what ran is recorded.
+
+| §12.2 case (test name) | Seatbelt (macOS) | bwrap (Linux, Docker) | Landlock | weak (macOS and Linux) | Windows |
+| --- | --- | --- | --- | --- | --- |
+| positive control: `can read and write its own workspace` | pass | pass | not run | pass | not run |
+| T1 `cannot read another site's workspace` (direct, through a workspace symlink, listing `~/Uncage`) | pass (EPERM) | pass (ENOENT: not mounted) | not run | readable (see below) | not run |
+| T2 `cannot read another site's runtime state` | pass (EPERM) | pass (ENOENT) | not run | readable | not run |
+| T3 `cannot read ~/.uncage` (secrets, grants, other sites' keys) | pass (EPERM) | pass (ENOENT) | not run | readable | not run |
+| T4 `cannot read ~/.ssh, ~/Documents, ~/.aws` | pass (EPERM) | pass (ENOENT) | not run | readable | not run |
+| T4 `cannot list the real ~/.ssh` (the user's own; in Docker a seeded `/home/node/.ssh`) | pass (EPERM) | pass (ENOENT) | not run | not run (not isolated) | not run |
+| T4 `a workspace symlink to ~/.ssh is not readable` | pass (EPERM) | pass (ENOENT) | not run | not run (not isolated) | not run |
+| `cannot write outside the workspace` (`H/escape.txt`, the other site, `~/.uncage/grants`, `~/.ssh/authorized_keys`) | pass (EPERM; nothing on disk) | pass (nothing on disk: bwrap's home is an empty tmpfs that ends with the run) | not run | not run (not isolated) | not run |
+| T5 `direct connect to an outside host fails` (`1.1.1.1:443`, a listener on another loopback port) | pass (EPERM, EPERM) | pass (ENETUNREACH, ECONNREFUSED: own network namespace) | not run | connects (see below) | not run |
+| T5 `cannot reach an outside host on the proxy port` (ledger X37) | pass (EPERM) | pass (ENETUNREACH) | not run; expected to **fail** where it runs (Landlock limits TCP by port, not host) | not run (not isolated) | not run |
+| T5 `proxied CONNECT to an unlisted host gets 403` (a name, `1.1.1.1:443`, a loopback IP, the site's host on another port) | pass | pass | not run | pass | not run |
+| T5 positive control: `proxied CONNECT to an allowed host succeeds` (site host → local echo upstream through the proxy's `resolve`) | pass | pass | not run | pass | not run |
+| T14 `the run's environment holds no unlisted secret of the agent` | pass | pass | not run | pass | not run |
+| `the agent's and a sibling process's environment` | **readable** (KERN_PROCARGS2, residual risk D-17, asserted) | pass (own pid namespace) | not run | **readable** | not run |
+| `abort through the sandbox wrapper leaves no process` (in-group child) | pass | pass | not run | pass | not run |
+| X39 `cannot read the login keychain via security` (a test item `/usr/bin/security` may read; readable outside) | pass | not run (macOS only) | not run | not run | not run |
+| X39 `open cannot launch an app` | pass (LaunchServices refused, nothing launched) | not run | not run | not run | not run |
+| X39 `osascript cannot send Apple events` | pass | not run | not run | not run | not run |
+| `weak kind is reported and labelled` | not run (kind is seatbelt) | not run | not run | pass: `sandboxKind() = weak`, no wrap, `outerSandbox: false`, confirmation warning "the site's AI can read files outside its folder"; the run read all seven sentinels and connected directly to a local service | not run |
+
+Landlock not run: kernel ABI 6. Uncage uses Landlock only where landrun enforces every rule (ABI ≥ 9, ledger Task 10 ruling), and since this task also only with landrun ≥ 0.1.17 (`LANDRUN_MIN_VERSION`). On this kernel a forced `landlock` run fails closed. `escape.sandbox.test.ts` `landlock fails closed …` passed: landrun refused with "Got Landlock ABI v6, wanted {Landlock V9; FS: all; Net: all; Scoped: all}". No kernel with Landlock ABI ≥ 9 was available, so the Landlock column is unverified. Where it runs, T5 `cannot reach an outside host on the proxy port` is expected to fail, and Landlock T5 counts as partial (ledger X37).
+
+Windows: not run. Windows is `weak` (working directory and egress proxy only). T1–T5 are expected to fail there, as the macOS and Linux `weak` runs show.
+
+Recorded findings (asserted as they are, not hidden):
+
+- **Seatbelt `localhost:<port>` matches every local address.** The profile allows `(remote ip "localhost:<proxyPort>")`. A service of this Mac listening on its LAN address on the proxy's port number is reachable from the run. A remote host on that port is refused (EPERM above), and so is every other local port. Test: `escape.sandbox.test.ts` `seatbelt: …` (`directOnProxyPort` connected).
+- **Same-user process environments on macOS (D-17).** Seatbelt does not mediate `sysctl(KERN_PROCARGS2)`. The probe read the start-up environment of a same-user sibling process and of the agent's own process (variable names only reach the test output). Mitigation: phase 6 starts the agent with `minimalAgentEnv` (`reexecWithMinimalEnv`). Under bwrap the run has its own pid namespace and sees neither process.
+- **A process that leaves the run's process group outlives an abort under Seatbelt and weak.** The adapters stop a run by signalling its process group. A run that starts a child in its own session (`setsid`, `detached`) leaves that child running after the abort. The in-group child is gone on every kind, and under bwrap both children end with the run's pid namespace. Asserted per kind in `abort through the sandbox wrapper leaves no process`. Landlock was not run; it has no pid namespace either.
+- **Direct connections under `weak`.** Only proxy-aware clients use the egress proxy. Under `weak`, a direct TCP connection to a local service succeeded.
+
+CI: the jobs `sandbox-macos` (`macos-latest`, Seatbelt) and `sandbox-linux` (`ubuntu-latest`, `apt-get install bubblewrap`, `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, plus the §12.2 suite again with `UNCAGE_SANDBOX_KIND=weak`) run `vitest run src/sandbox` with `UNCAGE_SANDBOX_TESTS=1`. They have not run yet, because the branch has not been pushed.
