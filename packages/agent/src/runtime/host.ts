@@ -53,6 +53,13 @@ const DEFAULT_CANCEL_GRACE_MS = 5000;
 export const MAX_TOOL_INPUT_BYTES = MAX_REPORTS_BODY_BYTES - 64 * 1024;
 /** Events a runtime yields after `run.ended` that are still read (and dropped) before the host stops reading. */
 const MAX_DRAIN_EVENTS = 1000;
+/**
+ * How long a run's end waits for the runtime's iterator to finish (its backend has exited) before the
+ * host cleans up anyway: the adapters' `KILL_GRACE_MS` (3 s) plus 2 s.
+ */
+export const DEFAULT_SETTLE_MS = 5000;
+/** How long the host keeps reading (and dropping) a runtime's events after `run.ended`: `LINGER_KILL_MS`. */
+export const DEFAULT_DRAIN_MS = 10_000;
 
 type Terminal = { type: 'run.completed' | 'run.failed' | 'run.cancelled' | 'run.incomplete'; payload: Record<string, unknown> };
 
@@ -86,6 +93,12 @@ type ActiveRun = {
   extensionsDropped: boolean;
   /** Resolves when the terminal event is enqueued and the run is removed from state. */
   done?: Promise<void>;
+  /**
+   * Resolves once the runtime's iterator has ended (normal end, drain end, or `return()` settled), or
+   * when no runtime was started. The run's end waits for it (bounded) before cleanup.
+   */
+  settled: Promise<void>;
+  settle(): void;
 };
 
 const CANCELLED = (runId: string): Terminal => ({ type: 'run.cancelled', payload: { runId } });
@@ -154,6 +167,8 @@ export class RuntimeHost {
   private readonly sink: ReportSink;
   private readonly logger: AgentLogger;
   private readonly cancelGraceMs: number;
+  private readonly settleMs: number;
+  private readonly drainMs: number;
   private readonly now: () => Date;
 
   private readonly runs = new Map<string, ActiveRun>();
@@ -178,6 +193,10 @@ export class RuntimeHost {
     sink: ReportSink;
     logger?: AgentLogger;
     cancelGraceMs?: number;
+    /** Bound on waiting for a runtime to end before cleanup (default `DEFAULT_SETTLE_MS`). */
+    settleMs?: number;
+    /** Bound on reading a runtime's events after `run.ended` (default `DEFAULT_DRAIN_MS`). */
+    drainMs?: number;
     now?: () => Date;
   }) {
     this.site = o.site;
@@ -190,6 +209,8 @@ export class RuntimeHost {
     this.sink = o.sink;
     this.logger = o.logger ?? silentLogger;
     this.cancelGraceMs = o.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+    this.settleMs = o.settleMs ?? DEFAULT_SETTLE_MS;
+    this.drainMs = o.drainMs ?? DEFAULT_DRAIN_MS;
     this.now = o.now ?? (() => new Date());
   }
 
@@ -395,7 +416,11 @@ export class RuntimeHost {
     return [...this.runs.keys()];
   }
 
-  /** Abort every run and report `run.incomplete { runId, reason, droppedReports: 0 }` as its terminal event. */
+  /**
+   * Abort every run and report `run.incomplete { runId, reason, droppedReports: 0 }` as its terminal
+   * event. Resolves once every run's runtime has ended (each bounded by `settleMs`) and its
+   * environment is cleaned up.
+   */
   async stopAll(reason: string): Promise<void> {
     if (!this.halted) this.halted = { reason, silent: false };
     await Promise.all(
@@ -451,7 +476,11 @@ export class RuntimeHost {
       })();
       return;
     }
+    let settle!: () => void;
+    const settled = new Promise<void>((r) => (settle = r));
     const run: ActiveRun = {
+      settled,
+      settle,
       runId: a.runId,
       sessionId: a.sessionId,
       runtime: a.runtime,
@@ -488,18 +517,28 @@ export class RuntimeHost {
         permission: run.permission,
       });
     } catch (e) {
+      run.settle();
       this.logger.error('could not prepare the run environment', { runId: run.runId, error: errMessage(e) });
       await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: 'could not prepare the run environment' }));
       return;
     }
     if (run.ended) {
       // Cut off (stopAll, cancel grace) while preparing: finish already ran without it.
+      run.settle();
       await this.cleanup(run.runId, prepared);
       return;
     }
     run.prepared = prepared;
     if (run.cancelled) {
+      run.settle();
       await this.finish(run, CANCELLED(run.runId));
+      return;
+    }
+    // The grant may have changed since `startRun` was validated: the shell this run gets is the one
+    // that must be enforceable (§6.4).
+    if (prepared.shell === 'none' && !caps.enforcement.shellNone) {
+      run.settle();
+      await this.finish(run, FAILED(run.runId, { code: 'runtime_unavailable', message: `runtime "${run.runtime}" cannot enforce shell: none` }));
       return;
     }
 
@@ -515,13 +554,14 @@ export class RuntimeHost {
         run.mcp = server;
         mcp = { name: server.name, url: server.url, token: server.token };
       } catch (e) {
+        run.settle();
         this.logger.error('could not start the site MCP server', { runId: run.runId, error: errMessage(e) });
         await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: 'could not start the site tool server' }));
         return;
       }
-      if (run.ended) return;
-      if (run.cancelled) {
-        await this.finish(run, CANCELLED(run.runId));
+      if (run.ended || run.cancelled) {
+        run.settle();
+        if (!run.ended) await this.finish(run, CANCELLED(run.runId));
         return;
       }
     }
@@ -562,7 +602,7 @@ export class RuntimeHost {
     // One listener per run on `cut` (not one per event, P2-T8): it ends whichever read is pending.
     let cutStep: (() => void) | undefined;
     run.cut.signal.addEventListener('abort', () => cutStep?.(), { once: true });
-    let endedByRuntime = false;
+    let ending: Promise<void> | undefined;
     try {
       iterator = runtime.run(input, ctx)[Symbol.asyncIterator]();
       const it = iterator;
@@ -574,34 +614,34 @@ export class RuntimeHost {
         });
         cutStep = undefined;
         if (step === CUT || run.ended) break;
-        if (step.done) break;
+        if (step.done) {
+          run.settle();
+          break;
+        }
         const terminal = await this.onEvent(run, step.value);
         if (terminal) {
-          endedByRuntime = true;
-          // A failure reported in response to a cancel is still a cancellation.
-          await this.finish(run, run.cancelled ? CANCELLED(run.runId) : terminal);
+          // A failure reported in response to a cancel is still a cancellation. `finish` waits for
+          // the drain below (the runtime's end) before it cleans up.
+          ending = this.finish(run, run.cancelled ? CANCELLED(run.runId) : terminal);
           break;
         }
       }
     } catch (e) {
+      run.settle();
       if (!run.ended) {
         await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, { code: 'runtime_error', message: errMessage(e) }));
       }
+      await ending;
       return;
     }
-    if (endedByRuntime && iterator) {
-      this.drain(run.runId, iterator);
+    if (ending && iterator) {
+      this.drain(run, iterator);
+      await ending;
       return;
     }
     if (run.ended) {
-      // Cut off (cancel grace, stopAll): stop the runtime best-effort, don't wait for it.
-      if (iterator?.return) {
-        try {
-          void Promise.resolve(iterator.return()).catch(() => {});
-        } catch {
-          /* ignore */
-        }
-      }
+      // Cut off (cancel grace, stopAll): ask the runtime to stop; `finish` waits for it (bounded).
+      this.stopIterator(run, iterator);
       return;
     }
     await this.finish(
@@ -610,24 +650,54 @@ export class RuntimeHost {
     );
   }
 
+  /** Ask a cut-off runtime to return; the run settles when `return()` settles. */
+  private stopIterator(run: ActiveRun, it: AsyncIterator<RuntimeEvent> | undefined): void {
+    if (!it?.return) {
+      run.settle();
+      return;
+    }
+    try {
+      void Promise.resolve(it.return()).then(
+        () => run.settle(),
+        () => run.settle(),
+      );
+    } catch {
+      run.settle();
+    }
+  }
+
   /**
    * After `run.ended`, read the rest of the runtime's events so it ends normally; they are dropped
-   * (logged once). Stops after `MAX_DRAIN_EVENTS` and asks the runtime to return.
+   * (logged once). Stops after `MAX_DRAIN_EVENTS` events or `drainMs` and asks the runtime to return.
+   * The run settles when the runtime's iterator ends.
    */
-  private drain(runId: string, it: AsyncIterator<RuntimeEvent>): void {
+  private drain(run: ActiveRun, it: AsyncIterator<RuntimeEvent>): void {
+    const runId = run.runId;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<'timeout'>((r) => {
+      timer = setTimeout(() => r('timeout'), this.drainMs);
+    });
     void (async () => {
       for (let n = 0; ; n++) {
-        if (n >= MAX_DRAIN_EVENTS) {
-          await it.return?.();
+        if (n >= MAX_DRAIN_EVENTS) break;
+        const step = await Promise.race([it.next(), timedOut]);
+        if (step === 'timeout') {
+          this.logger.warn('runtime did not end after run.ended; stopping it', { runId, drainMs: this.drainMs });
+          break;
+        }
+        if (step.done) {
+          run.settle();
           return;
         }
-        const step = await it.next();
-        if (step.done) return;
         if (n === 0) this.logger.warn('runtime sent events after run.ended; dropped', { runId });
       }
-    })().catch((e: unknown) => {
-      this.logger.debug('runtime failed after run.ended', { runId, error: errMessage(e) });
-    });
+      this.stopIterator(run, it);
+    })()
+      .catch((e: unknown) => {
+        run.settle();
+        this.logger.debug('runtime failed after run.ended', { runId, error: errMessage(e) });
+      })
+      .finally(() => clearTimeout(timer));
   }
 
   /** Map one runtime event to its report; returns the terminal event for `run.ended`. */
@@ -807,7 +877,10 @@ export class RuntimeHost {
     }
   }
 
-  /** End a run once: enqueue its terminal event, stop the runtime, clean up, then forget the run. */
+  /**
+   * End a run once: enqueue its terminal event, stop the runtime and wait for it to end (at most
+   * `settleMs`), clean up, then forget the run.
+   */
   private finish(run: ActiveRun, terminal: Terminal): Promise<void> {
     if (run.ended) return run.done ?? Promise.resolve();
     run.ended = true;
@@ -822,6 +895,7 @@ export class RuntimeHost {
           this.logger.error('could not close the site MCP server', { runId: run.runId, error: errMessage(e) });
         });
       }
+      await this.waitSettled(run);
       if (run.prepared) await this.cleanup(run.runId, run.prepared);
       try {
         await this.state.removeRun(run.runId);
@@ -831,6 +905,19 @@ export class RuntimeHost {
       this.runs.delete(run.runId);
     })();
     return run.done;
+  }
+
+  /** Wait until the run's runtime has ended, at most `settleMs`. */
+  private async waitSettled(run: ActiveRun): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = await Promise.race([
+      run.settled.then(() => false),
+      new Promise<boolean>((r) => {
+        timer = setTimeout(() => r(true), this.settleMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    if (late) this.logger.warn('runtime did not end in time; cleaning up anyway', { runId: run.runId, settleMs: this.settleMs });
   }
 
   /** Enqueue one event of `run`. */

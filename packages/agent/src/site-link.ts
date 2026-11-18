@@ -217,7 +217,8 @@ export class SiteLink {
   }
 
   /**
-   * Stops the link: every active run ends as `run.incomplete` (`agent_stopped`), queued reports are
+   * Stops the link: every active run ends as `run.incomplete` (`agent_stopped`) and its runtime is
+   * waited for (each at most 5 s, so its backend has exited before the process may exit), queued reports are
    * flushed for up to 2 s while online, then the transport is closed. A command being processed is
    * waited for up to 5 s first.
    */

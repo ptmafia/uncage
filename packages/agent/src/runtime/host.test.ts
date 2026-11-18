@@ -24,6 +24,22 @@ import { processCommand } from '../commands.js';
 import { RuntimeRegistry } from './registry.js';
 import { TEST_CAPABILITIES, scriptedRuntime, stubEnvironment, type Script } from './test-support.js';
 
+/** Set to make the next site MCP server fail to start. */
+const mcpFail = vi.hoisted(() => ({ next: false }));
+vi.mock('./site-mcp.js', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('./site-mcp.js')>();
+  return {
+    ...orig,
+    startSiteMcpServer: async (...a: Parameters<typeof orig.startSiteMcpServer>) => {
+      if (mcpFail.next) {
+        mcpFail.next = false;
+        throw new Error('EADDRINUSE');
+      }
+      return orig.startSiteMcpServer(...a);
+    },
+  };
+});
+
 const scripted = (id: string, script: Script, caps?: RuntimeCapabilities) =>
   scriptedRuntime(id, script, caps ? { capabilities: async () => caps } : {});
 type Scripted = ReturnType<typeof scripted>;
@@ -40,7 +56,14 @@ const raw = (v: unknown) => v as RuntimeEvent;
 
 async function setup(
   runtimes: Scripted[],
-  o: { guard?: GrantGuard; cancelGraceMs?: number; environment?: RunEnvironment; logger?: AgentLogger } = {},
+  o: {
+    guard?: GrantGuard;
+    cancelGraceMs?: number;
+    settleMs?: number;
+    drainMs?: number;
+    environment?: RunEnvironment;
+    logger?: AgentLogger;
+  } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'uncage-host-'));
   const state = await SiteState.open(join(dir, 'site'));
@@ -67,6 +90,8 @@ async function setup(
     state,
     sink,
     cancelGraceMs: o.cancelGraceMs,
+    settleMs: o.settleMs,
+    drainMs: o.drainMs,
     ...(o.logger && { logger: o.logger }),
   });
   let seq = 0;
@@ -388,8 +413,15 @@ describe('RuntimeHost', () => {
     expect(h.terminal()).toEqual([]);
     expect(h.host.active()).toEqual(['r1']);
     await vi.advanceTimersByTimeAsync(1);
+    expect(h.terminal()).toEqual(['run.cancelled']);
+    // The runtime is still running: cleanup waits for it, at most settleMs (5 s by default).
+    expect(h.env.cleanedUp).toEqual([]);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(h.env.cleanedUp).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
     vi.useRealTimers();
     await h.ended();
+    expect(h.env.cleanedUp).toEqual(['r1']);
     expect(h.types()).toEqual(['run.started', 'message.started', 'run.cancelled']);
     late.open();
     await new Promise((r) => setTimeout(r, 20));
@@ -527,6 +559,30 @@ describe('RuntimeHost', () => {
     ]);
     expect(audits[1]).toMatchObject({ sessionId: 's1', runId: 'r1', grantRef: 'g-grant', detail: { kind: 'shell' } });
     expect(JSON.stringify(audits)).not.toContain('make build');
+  });
+
+  it('grant tier auto-allows a requiresConfirmation site tool (no approval asked), audited approval.auto', async () => {
+    const outcomes: unknown[] = [];
+    const rt = scripted('fake', async function* (_i, ctx) {
+      outcomes.push(await ctx.callSiteTool('buy', { sku: 1 }));
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const h = await setup([rt]);
+    await h.start({ permission: 'grant', tools: [tool('buy', { requiresConfirmation: true })] });
+    const call = await vi.waitFor(() => {
+      const c = h.reports.find((r) => r.kind === 'toolCall');
+      expect(c).toBeDefined();
+      return c as Extract<OutgoingReport, { kind: 'toolCall' }>;
+    });
+    h.host.toolResult({ toolCallId: call.toolCallId, ok: true, result: 'bought' });
+    await h.ended();
+    expect(outcomes).toEqual([{ ok: true, result: 'bought' }]);
+    expect(h.types()).not.toContain('approval.requested');
+    expect((await h.auditEntries()).map((a) => [a.action, a.decision])).toEqual([
+      ['tool.buy', 'allow'],
+      ['runtime.site', 'allow'],
+      ['approval.auto', 'allow'],
+    ]);
   });
 
   it('a guard-denied runtimeAction answers deny without asking the site', async () => {
@@ -828,6 +884,68 @@ describe('RuntimeHost', () => {
     expect(h.env.cleanedUp.sort()).toEqual(['a', 'b']);
   });
 
+  it('stopAll resolves only after the runtime has ended, and cleanup runs after it', async () => {
+    const order: string[] = [];
+    const rt = scripted('fake', async function* (_i, ctx) {
+      try {
+        yield { type: 'message.started', messageId: 'm' };
+        await new Promise((resolve) => ctx.signal.addEventListener('abort', resolve));
+        // The backend takes a while to exit after the abort.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      } finally {
+        order.push('runtime ended');
+      }
+    });
+    const h = await setup([rt]);
+    const cleanup = h.env.prepare.bind(h.env);
+    h.env.prepare = async (a) => {
+      const p = await cleanup(a);
+      return { ...p, cleanup: async () => (order.push('cleanup'), p.cleanup()) };
+    };
+    await h.start();
+    await vi.waitFor(() => expect(h.types()).toContain('message.started'));
+    await h.host.stopAll('agent_stopped');
+    order.push('stopAll resolved');
+    expect(order).toEqual(['runtime ended', 'cleanup', 'stopAll resolved']);
+  });
+
+  it('stopAll is bounded by settleMs when the runtime never ends', async () => {
+    const rt = scripted('fake', async function* () {
+      yield { type: 'message.started', messageId: 'm' };
+      await new Promise(() => {}); // ignores the abort and return() entirely
+    });
+    const h = await setup([rt], { settleMs: 100 });
+    await h.start();
+    await vi.waitFor(() => expect(h.types()).toContain('message.started'));
+    const t0 = Date.now();
+    await h.host.stopAll('agent_stopped');
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(90);
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(h.host.active()).toEqual([]);
+    expect(h.env.cleanedUp).toEqual(['r1']);
+  });
+
+  it('after run.ended, a runtime that keeps going is drained for at most drainMs, then cleanup runs', async () => {
+    let returned = false;
+    const rt = scripted('fake', async function* () {
+      try {
+        yield { type: 'run.ended', outcome: 'completed' };
+        for (;;) {
+          await new Promise((r) => setTimeout(r, 10));
+          yield { type: 'message.delta', messageId: 'm', text: 'late' };
+        }
+      } finally {
+        returned = true;
+      }
+    });
+    const h = await setup([rt], { drainMs: 100 });
+    await h.start();
+    await h.ended();
+    expect(h.types()).toEqual(['run.started', 'run.completed']);
+    expect(returned).toBe(true);
+    expect(h.env.cleanedUp).toEqual(['r1']);
+  });
+
   it('a run launched after stopAll is reported run.incomplete and never reaches the runtime', async () => {
     const rt = scripted('fake', async function* () {});
     const h = await setup([rt]);
@@ -956,6 +1074,29 @@ describe('RuntimeHost', () => {
     expect(h2.host.describeRuntimes()).toEqual([expect.objectContaining({ id: 'weak', available: true, isolation: 'shared' })]);
   });
 
+  it('a prepared shell none the runtime cannot enforce fails runtime_unavailable before the runtime runs', async () => {
+    const weak = scripted('weak', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    }, { ...TEST_CAPABILITIES, enforcement: { ...TEST_CAPABILITIES.enforcement, shellNone: false } });
+    const stub = await stubEnvironment();
+    // The site's shell said workspace at startRun; the grant changed before prepare.
+    const environment: RunEnvironment = {
+      ...stub,
+      siteShell: () => 'workspace',
+      prepare: async (a) => ({ ...(await stub.prepare(a)), shell: 'none' }),
+    };
+    const h = await setup([weak], { environment });
+    await h.start();
+    await h.ended();
+    expect(weak.inputs).toEqual([]);
+    expect(h.types()).toEqual(['run.started', 'run.failed']);
+    expect(h.events().at(-1)?.payload).toEqual({
+      runId: 'r1',
+      error: { code: 'runtime_unavailable', message: 'runtime "weak" cannot enforce shell: none' },
+    });
+    expect(stub.cleanedUp).toEqual(['r1']);
+  });
+
   it('a prepared proxy reaches the run env with NO_PROXY for loopback', async () => {
     const rt = scripted('fake', async function* () {
       yield { type: 'run.ended', outcome: 'completed' };
@@ -1068,6 +1209,23 @@ describe('RuntimeHost', () => {
           ['tool.unoffered', 'deny'],
         ]),
       );
+    });
+
+    it('a site MCP server that fails to start fails the run runtime_error without calling the runtime', async () => {
+      const rt = scripted('mcp', async function* () {
+        yield { type: 'run.ended', outcome: 'completed' };
+      }, MCP_CAPS);
+      const h = await setup([rt]);
+      mcpFail.next = true;
+      await h.start({ tools: [tool('t')] });
+      await h.ended();
+      expect(rt.inputs).toEqual([]);
+      expect(h.types()).toEqual(['run.started', 'run.failed']);
+      expect(h.events().at(-1)?.payload).toEqual({
+        runId: 'r1',
+        error: { code: 'runtime_error', message: 'could not start the site tool server' },
+      });
+      expect(h.env.cleanedUp).toEqual(['r1']);
     });
 
     it('cancel during an MCP site tool call answers an error and closes the server', async () => {
