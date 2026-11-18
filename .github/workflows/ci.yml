@@ -13,7 +13,8 @@ permissions:
   contents: read
 
 jobs:
-  # On the design/1.0 rebuild branch protocol, hub, testkit and agent are in the workspace.
+  # On the design/1.0 rebuild branch protocol, hub, testkit, agent and the three runtime packages are in the workspace.
+  # Live runtime suites (UNCAGE_LIVE=1) never run in CI: the runtimes run against scripted backends here.
   # e2e, site, docs and the Linux agent job return with their phases (docs/superpowers/plans/REBUILD.md).
   test:
     name: Node ${{ matrix.node }}
@@ -66,9 +67,10 @@ jobs:
       - run: pnpm --filter @uncage/testkit test
 
   # The agent touches the filesystem (atomic writes, rotation, file modes) and Node's WebSocket client,
-  # so its package tests also run on Windows.
+  # and the runtimes start and kill process trees and resolve commands without a shell, so their
+  # package tests also run on Windows.
   windows-agent:
-    name: Agent on Windows
+    name: Agent and runtimes on Windows
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -80,3 +82,5 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @uncage/agent... build
       - run: pnpm --filter @uncage/agent test
+      - run: pnpm --filter "@uncage/runtime-*..." build
+      - run: pnpm --filter "@uncage/runtime-*" test

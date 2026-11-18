@@ -377,7 +377,7 @@ Observed, not changed:
 
 Open (release gate §12.4 stays open for Codex): every Codex model-turn test, and the Task 7 checks carried here, have not run live. Those checks are: a site tool under `write` (approve) and `grant` (`never`), elicitation vs `requestUserInput` and `_meta` placement, and whether a workspace `.codex/config.toml` is ignored. Also open: what Codex does when a ChatGPT login's token has expired and must be refreshed (the adapter answers an `account/chatgptAuthTokens/refresh` request with "method not found"): whether a run then fails `auth_required` within 30 s. Codex stays **contract-verified (scripted app-server); live pending login**, and `settingsInjectionSafe` stays `false`. The one missing piece is a Codex login on this machine: `npx -y @openai/codex@0.170.0 login` (or `CODEX_API_KEY` in the environment). For Gemini: run `npx -y @google/gemini-cli@0.68.0` once and sign in with Google (or set `GEMINI_API_KEY`), then `UNCAGE_LIVE=1 UNCAGE_LIVE_GEMINI=1 pnpm --filter @uncage/runtime-acp live`.
 
-Repo checks after these changes: `pnpm build && pnpm typecheck && pnpm lint && pnpm turbo run test --continue --concurrency=4` passed.
+Repo checks at the end of phase 3 (2026-11-18, after the docs and CI task): `pnpm build && pnpm typecheck && pnpm lint && pnpm turbo run test --continue --concurrency=4 --force` passed. The testkit suite also passed against `postgres:16-alpine` in Docker (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`): 9 files, 185 tests, none skipped. CI runs the runtime packages' scripted tests on Linux (Node 22 and 24) and on Windows; the Windows job has not run yet, because the branch has not been pushed.
 
 | Package | Test files | Tests |
 | --- | --- | --- |
@@ -387,4 +387,4 @@ Repo checks after these changes: `pnpm build && pnpm typecheck && pnpm lint && p
 | `@uncage/testkit` | 8 passed, 1 skipped | 149 passed, 36 skipped (`UNCAGE_PG_URL`) |
 | `@uncage/runtime-claude` | 7 passed | 94 passed |
 | `@uncage/runtime-codex` | 5 passed | 64 passed, 1 skipped |
-| `@uncage/runtime-acp` | 8 passed | 61 passed, 2 skipped (after fix round 1) |
+| `@uncage/runtime-acp` | 8 passed | 61 passed, 2 skipped |
