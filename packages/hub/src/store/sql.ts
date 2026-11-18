@@ -19,6 +19,7 @@ export type Tables = {
   blobs: string;
   files: string;
   fileChunks: string;
+  runFiles: string;
 };
 
 export function tableNames(prefix: string): Tables {
@@ -39,6 +40,7 @@ export function tableNames(prefix: string): Tables {
     blobs: `${prefix}blobs`,
     files: `${prefix}files`,
     fileChunks: `${prefix}file_chunks`,
+    runFiles: `${prefix}run_files`,
   };
 }
 
@@ -209,7 +211,19 @@ export function migrations(t: Tables): string[][] {
       `ALTER TABLE ${t.machines} ADD COLUMN runtimes jsonb`,
       `ALTER TABLE ${t.machines} ADD COLUMN runtimes_reported_at text`,
     ],
+    [
+      // Phase 5 (additive): which files a run was started with (the agent may download only those),
+      // and lookups by hash so a shared blob is deleted only when nothing references it.
+      `CREATE TABLE ${t.runFiles} (
+        run_id text NOT NULL,
+        file_id text NOT NULL,
+        PRIMARY KEY (run_id, file_id)
+      )`,
+      `CREATE INDEX ${t.runFiles}_file_idx ON ${t.runFiles} (file_id)`,
+      `CREATE INDEX ${t.files}_sha_idx ON ${t.files} (sha256)`,
+      `CREATE INDEX ${t.fileChunks}_sha_idx ON ${t.fileChunks} (sha256)`,
+    ],
   ];
 }
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;

@@ -4,7 +4,7 @@ import { pglitePool } from '../node/pglite.js';
 import { migrateHubStore, sqlHubStore } from './postgres.js';
 import { SCHEMA_VERSION, migrations, tableNames } from './sql.js';
 
-describe('migration 6 is additive', () => {
+describe('migrations 6 and 7 are additive', () => {
   it('upgrades a version-5 database in place and keeps its rows', async () => {
     const pool = pglitePool(new PGlite());
     const t = tableNames('uncage_');

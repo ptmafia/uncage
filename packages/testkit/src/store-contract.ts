@@ -470,6 +470,18 @@ export function hubStoreContract(make: StoreFactory): void {
       });
     });
 
+    it('lastCommandOf finds the newest command of an op', async () => {
+      await store.tx((t) => t.insertMachine(machineFixture()));
+      expect(await store.tx((t) => t.lastCommandOf('m1', 'grantUpdate'))).toBeNull();
+      await store.tx(async (t) => {
+        await t.appendCommand('m1', { ...cmd('g1', 1), op: 'grantUpdate' });
+        await t.appendCommand('m1', { ...cmd('g2', 2), op: 'grantUpdate' });
+        await t.appendCommand('m1', cmd('c3', 3));
+      });
+      expect((await store.tx((t) => t.lastCommandOf('m1', 'grantUpdate')))?.id).toBe('g2');
+      expect(await store.tx((t) => t.lastCommandOf('m2', 'grantUpdate'))).toBeNull();
+    });
+
     it('concurrent appendCommand never duplicates seq and dedupes ids', async () => {
       await store.tx((t) => t.insertMachine(machineFixture()));
       const out = await Promise.all(
@@ -752,6 +764,38 @@ export function hubStoreContract(make: StoreFactory): void {
         { index: 2, sha256: 'c'.repeat(64) },
       ]);
       expect(await store.tx((t) => t.fileChunks('other'))).toEqual([]);
+    });
+    it('run attachments: a file attached to a run is attached on that run’s machine only; attaching twice is a no-op', async () => {
+      await seed();
+      await store.tx(async (t) => {
+        await t.insertMachine(machineFixture({ id: 'm2', tokenHash: 'h2' }));
+        await t.insertFile(fileFixture());
+        await t.insertFile(fileFixture({ id: 'f2' }));
+      });
+      expect(await store.tx((t) => t.fileAttachedOnMachine('f1', 'm1'))).toBe(false);
+      await store.tx((t) => t.attachRunFiles('r1', ['f1']));
+      await store.tx((t) => t.attachRunFiles('r1', ['f1']));
+      expect(await store.tx((t) => t.fileAttachedOnMachine('f1', 'm1'))).toBe(true);
+      expect(await store.tx((t) => t.fileAttachedOnMachine('f1', 'm2'))).toBe(false);
+      expect(await store.tx((t) => t.fileAttachedOnMachine('f2', 'm1'))).toBe(false);
+      await store.tx((t) => t.attachRunFiles('r1', []));
+    });
+    it('blob references count files and chunks; deleting chunks returns their hashes', async () => {
+      await seed();
+      const a = 'a'.repeat(64);
+      const b = 'b'.repeat(64);
+      await store.tx(async (t) => {
+        await t.insertFile(fileFixture({ chunks: 2, sha256: 'f'.repeat(64) }));
+        await t.putFileChunk('f1', 0, a);
+        await t.putFileChunk('f1', 1, b);
+      });
+      expect(await store.tx((t) => t.blobReferenced(a))).toBe(true);
+      expect(await store.tx((t) => t.blobReferenced('f'.repeat(64)))).toBe(true);
+      expect(await store.tx((t) => t.blobReferenced('c'.repeat(64)))).toBe(false);
+      expect((await store.tx((t) => t.deleteFileChunks('f1'))).sort()).toEqual([a, b]);
+      expect(await store.tx((t) => t.fileChunks('f1'))).toEqual([]);
+      expect(await store.tx((t) => t.blobReferenced(a))).toBe(false);
+      expect(await store.tx((t) => t.deleteFileChunks('f1'))).toEqual([]);
     });
     it('file state pending to ready is irreversible', async () => {
       await seed();

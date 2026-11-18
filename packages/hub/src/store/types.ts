@@ -201,6 +201,8 @@ export interface HubTx {
   readCommands(machineId: string, after: number, limit: number): Promise<Command[]>;
   /** The command with this id in the machine's log, or null. */
   getCommand(machineId: string, id: string): Promise<Command | null>;
+  /** The machine's newest command with this `op`, or null. */
+  lastCommandOf(machineId: string, op: string): Promise<Command | null>;
   /** The newest command seq of the machine's log (0 when empty or unknown). */
   lastCommandSeq(machineId: string): Promise<number>;
 
@@ -259,6 +261,14 @@ export interface HubTx {
   putFileChunk(fileId: string, index: number, sha256: string): Promise<void>;
   fileChunks(fileId: string): Promise<Array<{ index: number; sha256: string }>>;
   findFileByIdempotencyKey(sessionId: string, key: string): Promise<FileRecord | null>;
+  /** Removes the file's chunk rows and returns their (distinct) hashes. */
+  deleteFileChunks(fileId: string): Promise<string[]>;
+  /** True while a file (any state) or a file chunk names this hash: its blob must not be deleted. */
+  blobReferenced(sha256: string): Promise<boolean>;
+  /** Records that the run was started with these files (re-attaching is a no-op). */
+  attachRunFiles(runId: string, fileIds: string[]): Promise<void>;
+  /** True when the file is attached to a run of a session on this machine. */
+  fileAttachedOnMachine(fileId: string, machineId: string): Promise<boolean>;
 }
 
 export interface HubStore {

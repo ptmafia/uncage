@@ -413,6 +413,12 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
       ),
     getCommand: (machineId, id) =>
       one(`SELECT ${withAbsent('args')} FROM ${t.commands} WHERE machine_id = $1 AND id = $2`, [machineId, id], toCommand),
+    lastCommandOf: (machineId, op) =>
+      one(
+        `SELECT ${withAbsent('args')} FROM ${t.commands} WHERE machine_id = $1 AND op = $2 ORDER BY seq DESC LIMIT 1`,
+        [machineId, op],
+        toCommand,
+      ),
     async lastCommandSeq(machineId) {
       const { rows } = await c.query<{ last_command_seq: unknown }>(
         `SELECT last_command_seq FROM ${t.machines} WHERE id = $1`,
@@ -566,6 +572,32 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
       })),
     findFileByIdempotencyKey: (sessionId, key) =>
       one(`SELECT * FROM ${t.files} WHERE session_id = $1 AND idempotency_key = $2`, [sessionId, key], toFile),
+    async deleteFileChunks(fileId) {
+      const { rows } = await c.query<{ sha256: unknown }>(`DELETE FROM ${t.fileChunks} WHERE file_id = $1 RETURNING sha256`, [fileId]);
+      return [...new Set(rows.map((r) => String(r.sha256)))];
+    },
+    async blobReferenced(sha256) {
+      const { rows } = await c.query(
+        `SELECT 1 FROM ${t.files} WHERE sha256 = $1 UNION ALL SELECT 1 FROM ${t.fileChunks} WHERE sha256 = $1 LIMIT 1`,
+        [sha256],
+      );
+      return rows.length > 0;
+    },
+    async attachRunFiles(runId, fileIds) {
+      for (const fileId of fileIds) {
+        await c.query(`INSERT INTO ${t.runFiles} (run_id, file_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [runId, fileId]);
+      }
+    },
+    async fileAttachedOnMachine(fileId, machineId) {
+      const { rows } = await c.query(
+        `SELECT 1 FROM ${t.runFiles} rf
+         JOIN ${t.runs} r ON r.id = rf.run_id
+         JOIN ${t.sessions} s ON s.id = r.session_id
+         WHERE rf.file_id = $1 AND s.machine_id = $2 LIMIT 1`,
+        [fileId, machineId],
+      );
+      return rows.length > 0;
+    },
   };
 }
 
