@@ -64,3 +64,24 @@ export function parseAgentFrame(raw: unknown): Decoded<AgentFrame> {
 export function parseHubFrame(raw: unknown): Decoded<HubFrame> {
   return decodeTolerant<HubFrame>(raw, 't', HubFrameSchemas as unknown as Record<string, z.ZodType<HubFrame>>);
 }
+
+// Compile-time guards: each hand-written frame type must keep the same fields (names, optionality and
+// types, recursively) as its schema's inferred type. Index signatures (open objects) and `readonly`
+// (the protocol's version tuples) are deliberate differences and are ignored.
+type Shape<T> = T extends readonly unknown[]
+  ? { -readonly [I in keyof T]: Shape<T[I]> }
+  : T extends object
+    ? { -readonly [K in keyof T as string extends K ? never : number extends K ? never : K]: Shape<T[K]> }
+    : T;
+type Equal<A, B> = (<X>() => X extends Shape<A> ? 1 : 2) extends <X>() => X extends Shape<B> ? 1 : 2 ? true : false;
+type Assert<T extends true> = T;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- a type-level check, never used
+type FrameTypesMatchSchemas = [
+  Assert<Equal<HelloFrame, z.infer<typeof AgentFrameSchemas.hello>>>,
+  Assert<Equal<PullFrame, z.infer<typeof AgentFrameSchemas.pull>>>,
+  Assert<Equal<ReportsFrame, z.infer<typeof AgentFrameSchemas.reports>>>,
+  Assert<Equal<WelcomeFrame, z.infer<typeof HubFrameSchemas.welcome>>>,
+  Assert<Equal<CommandsFrame, z.infer<typeof HubFrameSchemas.commands>>>,
+  Assert<Equal<AckFrame, z.infer<typeof HubFrameSchemas.ack>>>,
+  Assert<Equal<ErrorFrame, z.infer<typeof HubFrameSchemas.error>>>,
+];
