@@ -1,4 +1,5 @@
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { join, relative, isAbsolute } from 'node:path';
 import { rm } from 'node:fs/promises';
 import type { RunExec, RunPermission, RuntimeCapabilities, RuntimeMeta } from '@uncage/protocol';
 import { ensureDir } from '../fsutil.js';
@@ -81,6 +82,12 @@ export const BASE_ENV_ALLOW: readonly string[] = [
 /** A runtime id usable as one path segment. */
 const SAFE_SEGMENT = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
 
+/** True when `child` is strictly below `parent`. */
+function isInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
 /** The entries of `env` named in `names` (case-insensitively on Windows), unset ones skipped. */
 export function pickEnv(
   env: Record<string, string | undefined>,
@@ -99,10 +106,12 @@ export function pickEnv(
 /**
  * The phase-3 run environment (phase 4 replaces it with one built from the grant, the OS sandbox and
  * the proxy):
- * - workspace `<home>/Uncage/<siteKey>` and scratch dir `<home>/.uncage/sites/<siteKey>/runs/<runId>`
- *   (both `0700`; `cleanup` removes the scratch dir);
+ * - workspace `<home>/Uncage/<siteKey>` and scratch dir `<home>/.uncage/sites/<siteKey>/runs/<uuid>`
+ *   (both `0700`; `cleanup` removes the scratch dir). The scratch dir name is a fresh random UUID, never
+ *   wire input such as the hub's `runId`;
  * - `isolated` native state in `<home>/.uncage/runtime-state/<siteKey>/<runtimeId>` (`0700`) when the
- *   runtime can relocate its state (`meta.stateEnv`) and one of its `credentialEnv` vars is set,
+ *   runtime can relocate its state (`meta.stateEnv`) and one of its `credentialEnv` vars is set
+ *   to a non-empty value,
  *   else `shared` (the user's own runtime state, `stateDir: null`);
  * - the child environment is `env` (default `process.env`) cut to `BASE_ENV_ALLOW`, the runtime's
  *   `requiredEnv` and `credentialEnv`, and `extraEnv` (names compare case-insensitively on Windows);
@@ -118,7 +127,9 @@ export function defaultRunEnvironment(o: {
   const source = o.env ?? process.env;
   const shell = o.shell ?? 'workspace';
   const isolation = (meta: RuntimeMeta): 'isolated' | 'shared' =>
-    meta.stateEnv !== null && Object.keys(pickEnv(source, meta.credentialEnv)).length > 0 ? 'isolated' : 'shared';
+    meta.stateEnv !== null && Object.values(pickEnv(source, meta.credentialEnv)).some((v) => v !== '')
+      ? 'isolated'
+      : 'shared';
   return {
     siteShell: () => shell,
     isolation,
@@ -126,7 +137,9 @@ export function defaultRunEnvironment(o: {
       const meta = a.runtime;
       const mode = isolation(meta);
       const workspace = workspaceDir(o.home, a.siteKey);
-      const scratchDir = join(siteDir(o.home, a.siteKey), 'runs', a.runId);
+      const runsDir = join(siteDir(o.home, a.siteKey), 'runs');
+      const scratchDir = join(runsDir, randomUUID());
+      if (!isInside(runsDir, scratchDir)) throw new Error('scratch dir escapes the site dir');
       let stateDir: string | null = null;
       if (mode === 'isolated') {
         if (!SAFE_SEGMENT.test(meta.id)) throw new Error('runtime id is not a safe directory name');
@@ -146,7 +159,9 @@ export function defaultRunEnvironment(o: {
         wrap: null,
         outerSandbox: false,
         isolation: mode,
-        cleanup: () => rm(scratchDir, { recursive: true, force: true }),
+        cleanup: async () => {
+          if (isInside(runsDir, scratchDir)) await rm(scratchDir, { recursive: true, force: true });
+        },
       };
     },
   };

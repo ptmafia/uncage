@@ -1,6 +1,6 @@
 import { mkdtemp, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { RuntimeMeta } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
 import { defaultRunEnvironment, pickEnv, type PrepareArgs } from './environment.js';
@@ -73,7 +73,8 @@ describe('defaultRunEnvironment', () => {
     expect(env.siteShell('site1')).toBe('none');
     const p = await env.prepare(args(meta()));
     expect(p.workspace).toBe(join(h, 'Uncage', 'key1'));
-    expect(p.scratchDir).toBe(join(h, '.uncage', 'sites', 'key1', 'runs', 'r1'));
+    expect(dirname(p.scratchDir)).toBe(join(h, '.uncage', 'sites', 'key1', 'runs'));
+    expect(basename(p.scratchDir)).toMatch(/^[0-9a-f-]{36}$/);
     expect(p.shell).toBe('none');
     if (process.platform !== 'win32') {
       expect((await stat(p.workspace)).mode & 0o777).toBe(0o700);
@@ -82,5 +83,26 @@ describe('defaultRunEnvironment', () => {
     await p.cleanup();
     expect(await exists(p.scratchDir)).toBe(false);
     expect(await exists(p.workspace)).toBe(true);
+  });
+
+  it('a hostile runId never names the scratch dir (no traversal, cleanup stays inside runs/)', async () => {
+    const h = await home();
+    const env = defaultRunEnvironment({ home: h, env: {} });
+    const runs = join(h, '.uncage', 'sites', 'key1', 'runs');
+    for (const runId of ['..', '../x', '../../../..', '/etc']) {
+      const p = await env.prepare(args(meta(), runId));
+      expect(dirname(p.scratchDir)).toBe(runs);
+      expect(basename(p.scratchDir)).toMatch(/^[0-9a-f-]{36}$/);
+      await p.cleanup();
+      expect(await exists(p.scratchDir)).toBe(false);
+    }
+    // Nothing above the runs dir was touched.
+    expect(await exists(join(h, '.uncage', 'sites', 'key1'))).toBe(true);
+    expect(await exists(h)).toBe(true);
+  });
+
+  it('an empty credential env var counts as unset (shared state)', () => {
+    const env = defaultRunEnvironment({ home: '/nowhere', env: { X_KEY: '' } });
+    expect(env.isolation(meta())).toBe('shared');
   });
 });
