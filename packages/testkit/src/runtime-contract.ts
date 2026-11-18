@@ -452,6 +452,56 @@ export function runtimeContract(name: string, make: (dir: string) => Promise<Con
       Math.max(timeout, 30_000),
     );
 
+    /** Runs the `slow` scenario and aborts it at its first delta; resolves once the iterable ended. */
+    async function abortSlow(i: RunInput): Promise<RuntimeEvent[]> {
+      const ac = new AbortController();
+      const events: RuntimeEvent[] = [];
+      for await (const e of target.runtime.run(i, contractContext({ signal: ac.signal }))) {
+        events.push(e);
+        if (e.type === 'message.delta' && !ac.signal.aborted) ac.abort();
+      }
+      expect(ac.signal.aborted, 'the slow scenario streams a delta before it is cancelled').toBe(true);
+      return events;
+    }
+
+    it(
+      'the iterator ends only after the backend process is gone',
+      async () => {
+        // Completed: the iterable ends once the backend has exited (closed, or killed after lingering).
+        const done = input('simple');
+        expectCompleted(await run(done));
+        expect(isAlive((await observed(done.runId)).pid!), 'backend of a completed run alive after its iterable ended').toBe(false);
+        if (!caps.cancel) return;
+        // Aborted: the iterable ends once the backend has exited (SIGKILL after the grace).
+        const aborted = input('slow');
+        expectWellFormed(await abortSlow(aborted));
+        expect(isAlive((await observed(aborted.runId)).pid!), 'backend of an aborted run alive after its iterable ended').toBe(false);
+      },
+      Math.max(timeout, 40_000),
+    );
+
+    it(
+      'abort through a signal-forwarding wrapper leaves no backend process',
+      async (ctx) => {
+        if (!caps.cancel) ctx.skip();
+        const wrapper = join(dir, 'wrap-forwarder.mjs');
+        const log = join(dir, 'wrap.jsonl');
+        writeFileSync(wrapper, WRAPPER_SOURCE);
+        const exec = contractExec(dir, { wrap: (cmd) => ({ file: process.execPath, args: [wrapper, log, cmd.file, ...cmd.args] }) });
+        const i = input('slow', { exec });
+        expectWellFormed(await abortSlow(i));
+        const obs = await observed(i.runId);
+        const launches = readFileSync(log, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as { wrapperPid: number; childPid: number | null });
+        const pids = launches.flatMap((l) => [l.wrapperPid, ...(l.childPid !== null ? [l.childPid] : [])]);
+        expect(pids, 'the observed backend is the wrapped launch').toContain(obs.pid);
+        await expectAllGone([...new Set([...pids, ...runProcesses(obs)])]);
+      },
+      Math.max(timeout, 30_000),
+    );
+
     it(
       'a completed run leaves no backend process, nor a child it left running, within 15 s',
       async () => {
