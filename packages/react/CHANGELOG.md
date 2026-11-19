@@ -1,5 +1,15 @@
 # @uncage/react
 
+## 1.0.0-next.0 (unreleased)
+
+### Major Changes
+
+- Rebuilt on `@uncage/client` 1.0 and protocol 1.0. `createUncageStore(client, { visibility?, storage?, files?, now? })`: the session log is replayed from `after=0` and then followed by cursor (no snapshot or active-run polling); streams are counted per session and paused while the visibility adapter says hidden, resumed from the cursor when visible; the storage adapter keeps the last session id and composer drafts; the file adapter turns picker results into uploads.
+- Hooks: `useMachines`, `useSessions`, `useSession(id)` (`session`, `runs`, `items` in `seq` order, `activeRun`, `connection`, `error`), `useComposer(id)` (draft, attachments uploaded on add, model / effort via `updateSettings`, permission tier capped by the site, `send`, `stop`, `canSend`), `useApprovals(id)`, `useConnection`, `useUncageError`.
+- Event reduction: `message.delta` chunks keyed by `messageId` + `chunkIndex` (duplicates ignored), `message.completed.text` replaces the text, spilled fields expose `file: FileRef` on the item, unknown types ignored.
+- New subpaths: `@uncage/react/web` (`webVisibility`, `webStorage`, `webFiles`, `webAdapters`, `useSpeechInput`) and `@uncage/react/native` (`appStateVisibility(AppState)`, `asyncStorage`, `nativeFiles`, `nativeAdapters`; no `react-native` dependency). The main entry uses no DOM globals (enforced by ESLint).
+- Removed (0.4 only): `useRuntimes`, `useRun`, `useMessages`, `useRuntimeCapabilities`, `useSessionSettings`, `useAttachments`, `useAttachmentUrl`, `useRunningSessions`, `usePersistSession`, `useDeviceApproval`, `useReconnect`, draft sessions (`openDraft` / `commitDraft`); `useSpeechInput` moved to `@uncage/react/web`.
+
 ## 0.4.0
 
 ### Minor Changes
