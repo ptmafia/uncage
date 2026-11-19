@@ -25,7 +25,8 @@ export {
   type ToolCallState,
 } from './store/types.js';
 export { memoryBus, pollBus, postgresBus, waitForLog, type Bus, type LogRef, type PgListen } from './bus/index.js';
-export { createHub, type Hub, type HubOptions, type MachineConnectedEvent } from './hub.js';
+export { createHub, type Hub, type HubOptions, type MachineConnectedEvent, type HubAttentionOptions } from './hub.js';
+export type { Attention } from './attention.js';
 export type { AgentChannel } from './agent-channel.js';
 export type { AgentCore } from './agent-core.js';
 export type { HubLogger } from './logger.js';

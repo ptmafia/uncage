@@ -2,6 +2,7 @@ import { CapabilityManifestSchema, DEFAULT_MANIFEST, MAX_FILE_BYTES_DEFAULT, man
 import { z } from 'zod';
 import { agentAuth, registerAgentRoutes } from './agent-api.js';
 import { createAgentChannel, type AgentChannel } from './agent-channel.js';
+import type { Attention } from './attention.js';
 import { createAgentCore, type AgentCore, type ServedManifest } from './agent-core.js';
 import { UNAUTHORIZED, bearerToken } from './auth.js';
 import { browserAuth, registerBrowserRoutes, uploadCsrfRefusal } from './browser-api.js';
@@ -16,8 +17,9 @@ import type { HubStore } from './store/types.js';
 import { createToolRunner, type SiteTool } from './tools.js';
 
 export type { HubUser, MachineConnectedEvent } from './pairing.js';
+export type { Attention } from './attention.js';
 
-export type HubOptions = {
+export type HubOptions = HubAttentionOptions & {
   /**
    * The site's public URL. Its origin is the only `Origin` a browser POST may carry (CSRF guard);
    * browser POSTs must also be `content-type: application/json`.
@@ -86,6 +88,16 @@ export type HubOptions = {
   blobs?: BlobStore;
   /** Per-file size limit in bytes (uploads over it are refused 413 `file_too_large`). Default 25 MiB (`MAX_FILE_BYTES_DEFAULT`). */
   maxFileBytes?: number;
+};
+
+export type HubAttentionOptions = {
+  /**
+   * Called (in the background, after commit) once per approval request and per run that ended
+   * `completed` or `failed`: push the user. Failures are logged and never fail ingest.
+   */
+  onAttention?: (a: Attention) => void | Promise<void>;
+  /** Include approval/run text in `Attention.content`. Default false: attentions are content-free. */
+  attentionContent?: boolean;
 };
 
 export type Hub = {
@@ -222,6 +234,19 @@ export function createHub(opts: HubOptions): Hub {
     track(p);
     opts.waitUntil?.(p);
   };
+  const emitAttention = (list: readonly Attention[]) => {
+    const hook = opts.onAttention;
+    if (!hook) return;
+    for (const a of list) {
+      const p = (async () => hook(a))().catch((error: unknown) =>
+        logger.warn('uncage hub: onAttention failed', { sessionId: a.sessionId, kind: a.kind, error: String(error) }),
+      );
+      background.add(p);
+      void p.then(() => background.delete(p));
+      track(p);
+      opts.waitUntil?.(p);
+    }
+  };
   const clientIp = (req: Request): string | null => {
     try {
       return opts.clientIp?.(req) || null;
@@ -231,7 +256,7 @@ export function createHub(opts: HubOptions): Hub {
     }
   };
 
-  const core = createAgentCore({ store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, served, closeSignal: closing.signal });
+  const core = createAgentCore({ store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, served, closeSignal: closing.signal, attention: { content: opts.attentionContent === true, emit: emitAttention } });
   /** A hello or reports that arrives once close() has begun is refused (503): it would not be waited for. */
   const open = () => {
     if (closing.signal.aborted) throw new HubHttpError(503, { code: 'internal', message: 'The hub is closing; retry shortly' });

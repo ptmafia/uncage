@@ -83,7 +83,7 @@ describe('ingestReports', () => {
     expect(got.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
     expect(got.map((e) => (e.payload as { text: string }).text)).toEqual(['t1', 't2', 't3', 't4']);
     // a fully duplicate batch changes nothing and publishes nothing
-    expect(await run(2, [ev(3), ev(4)])).toEqual({ cursor: 4, skipped: 0, hints: [], toolCalls: [] });
+    expect(await run(2, [ev(3), ev(4)])).toEqual({ cursor: 4, skipped: 0, hints: [], toolCalls: [], attention: [] });
     expect(await events()).toHaveLength(4);
   });
 
@@ -316,7 +316,7 @@ describe('ingest (transaction + CAS retry)', () => {
 
   it('answers with the stored cursor and applies nothing when the CAS loses twice', async () => {
     const r = await ingest(losingCas(store, 2), machine, 0, [ev(1), ev(2)]);
-    expect(r).toEqual({ cursor: 0, skipped: 0, hints: [], toolCalls: [] });
+    expect(r).toEqual({ cursor: 0, skipped: 0, hints: [], toolCalls: [], attention: [] });
     expect(await events()).toEqual([]);
   });
 });

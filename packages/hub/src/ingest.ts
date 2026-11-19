@@ -3,16 +3,17 @@ import { logKey, type LogRef } from './bus/index.js';
 import { HubHttpError } from './http/errors.js';
 import { silentLogger, type HubLogger } from './logger.js';
 import type { HubStore, HubTx, MachineRecord, RunRecord, RunState, SessionRecord, ToolCallRecord } from './store/types.js';
+import { deepLinkOf, type Attention } from './attention.js';
 import { refuseUnoffered } from './tools.js';
 
 /** "Log `log` reached `seq`": published on the bus after the ingest transaction commits. */
 export type Hint = { log: LogRef; seq: number };
 
 /** `toolCalls`: ids of tool calls inserted by this batch that are runnable (run them after commit). */
-export type IngestResult = { cursor: number; skipped: number; hints: Hint[]; toolCalls: string[] };
+export type IngestResult = { cursor: number; skipped: number; hints: Hint[]; toolCalls: string[]; attention: Attention[] };
 
 /** `tools`: names of the site tools registered on this hub (default none: every tool call is refused). */
-export type IngestOptions = { now?: string; logger?: HubLogger; tools?: ReadonlySet<string> };
+export type IngestOptions = { now?: string; logger?: HubLogger; tools?: ReadonlySet<string>; attentionContent?: boolean };
 
 /** How each run lifecycle event moves its run. Terminal runs never move (see `transitionRun`). */
 const RUN_TRANSITIONS: Record<string, { from: RunState[]; to: RunState }> = {
@@ -36,6 +37,8 @@ type Ctx = {
   skipped: number;
   tools: ReadonlySet<string>;
   toolCalls: string[];
+  attention: Attention[];
+  attentionContent: boolean;
 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -98,7 +101,7 @@ export async function ingestReports(
     fresh.push(raw);
     next++;
   });
-  if (fresh.length === 0) return { cursor, skipped: 0, hints: [], toolCalls: [] };
+  if (fresh.length === 0) return { cursor, skipped: 0, hints: [], toolCalls: [], attention: [] };
 
   const to = next - 1;
   if (!(await t.advanceReportCursor(machine.id, cursor, to))) throw new CursorMoved();
@@ -112,9 +115,11 @@ export async function ingestReports(
     skipped: 0,
     tools: opts.tools ?? new Set(),
     toolCalls: [],
+    attention: [],
+    attentionContent: opts.attentionContent === true,
   };
   for (const raw of fresh) await applyIsolated(ctx, raw);
-  return { cursor: to, skipped: ctx.skipped, hints: [...ctx.hints.values()], toolCalls: ctx.toolCalls };
+  return { cursor: to, skipped: ctx.skipped, hints: [...ctx.hints.values()], toolCalls: ctx.toolCalls, attention: ctx.attention };
 }
 
 /**
@@ -137,7 +142,7 @@ export async function ingest(
     }
   }
   const cursor = await store.tx((t) => t.getReportCursor(machine.id));
-  return { cursor, skipped: 0, hints: [], toolCalls: [] };
+  return { cursor, skipped: 0, hints: [], toolCalls: [], attention: [] };
 }
 
 /** SQLSTATE class 40 (rollback), 08 (connection), 57 (operator intervention) or 55P03 (lock not available). */
@@ -235,6 +240,12 @@ async function applyToolCall(ctx: Ctx, run: RunRecord, r: Extract<Report, { kind
   else hint(ctx, { kind: 'machine', id: ctx.machine.id }, seq);
 }
 
+/** Queues an attention for after commit; `content` only when the site opted in. */
+function attend(ctx: Ctx, session: SessionRecord, a: Pick<Attention, 'kind' | 'runId' | 'approvalId'>, content: Attention['content']): void {
+  const text = ctx.attentionContent && content && (content.title !== undefined || content.text !== undefined) ? { content } : {};
+  ctx.attention.push({ kind: a.kind, userId: session.userId, sessionId: session.id, ...(a.runId ? { runId: a.runId } : {}), ...(a.approvalId ? { approvalId: a.approvalId } : {}), deepLink: deepLinkOf(session.id), ...text });
+}
+
 /** The run when it exists and belongs to `session`, else null. */
 async function sessionRun(ctx: Ctx, session: SessionRecord, runId: string | undefined): Promise<RunRecord | null> {
   const run = runId === undefined ? null : await ctx.t.getRun(runId);
@@ -300,6 +311,13 @@ async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void>
       if (!(await ctx.t.transitionRun(run.id, move.from, move.to, ctx.now))) {
         return skip(ctx, raw, `${r.type}: run ${run.id} cannot move from ${run.state} to ${move.to}`);
       }
+      if (move.to === 'completed' || move.to === 'failed') {
+        const err = isRecord(r.payload) && isRecord(r.payload.error) ? str(r.payload.error.message) : undefined;
+        attend(ctx, session, { kind: move.to === 'failed' ? 'run.failed' : 'run.completed', runId: run.id }, {
+          ...(session.title !== undefined ? { title: session.title } : {}),
+          ...(err !== undefined ? { text: err } : {}),
+        });
+      }
     }
     if (r.type === 'approval.requested') {
       const a = (r.payload as { approval: Record<string, unknown> & { id: string } }).approval;
@@ -315,6 +333,10 @@ async function applyEvent(ctx: Ctx, raw: unknown, r: EventReport): Promise<void>
         createdAt: ctx.now,
       });
       if (inserted === 'exists') return skip(ctx, raw, `approval ${a.id} already exists`);
+      attend(ctx, session, { kind: 'approval', runId: run.id, approvalId: a.id }, {
+        title: str(a.title) ?? 'Approval requested',
+        ...(str(a.detail) !== undefined ? { text: str(a.detail)! } : {}),
+      });
     }
   }
   await append(ctx, envelope);
@@ -369,4 +391,5 @@ async function failQueuedRun(ctx: Ctx, raw: unknown, r: Extract<Report, { kind: 
     at: ctx.now,
     payload: { runId: run.id, error: r.error ?? { code: 'internal', message: 'The agent could not start the run' } },
   });
+  attend(ctx, session, { kind: 'run.failed', runId: run.id }, { text: r.error?.message ?? 'The agent could not start the run' });
 }

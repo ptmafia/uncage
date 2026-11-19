@@ -20,6 +20,7 @@ import { resolveMachineToken, type MachineAuth } from './auth.js';
 import { waitForLog, type Bus } from './bus/index.js';
 import { HubHttpError } from './http/errors.js';
 import { publishHints } from './hints.js';
+import type { Attention } from './attention.js';
 import { ingest, type Hint } from './ingest.js';
 import type { HubLogger } from './logger.js';
 import type { HubStore, HubTx, MachineRecord } from './store/types.js';
@@ -34,6 +35,8 @@ export type AgentApiDeps = {
   now: () => Date;
   logger: HubLogger;
   toolRunner: ToolRunner;
+  /** Called after commit with the attentions an ingest produced (fire-and-track). */
+  attention?: { content: boolean; emit: (list: readonly Attention[]) => void };
   /** The manifest the hub serves and its hash (computed once). */
   served: () => Promise<ServedManifest>;
   /** Aborted when the hub closes: open long-polls end at once. */
@@ -252,7 +255,8 @@ export function createAgentCore(deps: AgentApiDeps): AgentCore {
       if (body.reports.length > MAX_REPORTS) {
         throw new HubHttpError(413, { code: 'invalid_request', message: `At most ${MAX_REPORTS} reports per request` });
       }
-      const result = await ingest(store, machine, body.from, body.reports, { now: nowIso(), logger, tools: deps.toolRunner.names });
+      const result = await ingest(store, machine, body.from, body.reports, { now: nowIso(), logger, tools: deps.toolRunner.names, attentionContent: deps.attention?.content === true });
+      if (result.attention.length > 0) deps.attention?.emit(result.attention);
       await publishHints(bus, result.hints, logger);
       // Tool handlers run after commit, in the background; this also retries the machine's expired leases.
       deps.toolRunner.afterIngest(machine.id, result.toolCalls);
