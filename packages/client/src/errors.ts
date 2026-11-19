@@ -1,33 +1,50 @@
-import type { ErrorBody, ErrorCode } from '@uncage/protocol';
-
 /**
- * `details.reason` values the client and proxy attach so UIs can tell transport failures apart:
- * `network` (the request never got a response), `http_status` (a non-JSON error response;
- * `details.status`), `daemon_unreachable` (the proxy has no token or cannot reach the daemon), `headers` (the
- * `headers()` option threw).
+ * Codes the client itself assigns (every other `code` is the hub's error code, an open string):
+ * - `network_error`: the request never got a response.
+ * - `http_error`: a non-JSON (or malformed) error response; `status` says which.
+ * - `timeout`: a response or stream went silent past the client's watchdog.
+ * - `invalid_response`: a 2xx response whose body is not what the route returns.
+ * - `stream_unsupported`: `transport: 'sse'` on a platform whose fetch has no streaming body.
+ * - `headers_failed`: the `headers()` option threw (e.g. a failed token refresh).
+ * - `offline`: a subscription gave up after 10 consecutive failures (`reconnect()` resumes).
  */
-export const ERROR_REASONS = {
-  network: 'network',
-  httpStatus: 'http_status',
-  daemonUnreachable: 'daemon_unreachable',
-  /** The `headers()` option threw (e.g. a failed token refresh); code `unauthorized`, status 0. */
-  headers: 'headers',
+export const CLIENT_ERROR_CODES = {
+  network: 'network_error',
+  http: 'http_error',
+  timeout: 'timeout',
+  invalidResponse: 'invalid_response',
+  streamUnsupported: 'stream_unsupported',
+  headers: 'headers_failed',
+  offline: 'offline',
 } as const;
 
-export class UncageClientError extends Error {
-  readonly code: ErrorCode;
-  readonly hint?: string;
-  readonly status: number;
-  readonly retryable: boolean;
-  readonly details?: Record<string, unknown>;
+export type UncageClientErrorInit = {
+  code: string;
+  message: string;
+  status?: number;
+  /** True when trying again unchanged will not help (see `UncageClientError.terminal`). */
+  terminal: boolean;
+  details?: unknown;
+};
 
-  constructor(body: Pick<ErrorBody, 'code' | 'message' | 'retryable' | 'hint' | 'details'>, status: number) {
-    super(body.message);
+/**
+ * Every failure of `@uncage/client`. `code` is the hub's error code (`not_found`, `session_busy`,
+ * `file_too_large`, …) or one of `CLIENT_ERROR_CODES`; `status` is the HTTP status when there was a
+ * response. `terminal` means retrying the same thing unchanged will not help: for a request, a 4xx
+ * other than 408 / 429; for a subscription, the end of it (`failed` or `offline`).
+ */
+export class UncageClientError extends Error {
+  readonly code: string;
+  readonly status?: number;
+  readonly terminal: boolean;
+  readonly details?: unknown;
+
+  constructor(init: UncageClientErrorInit) {
+    super(init.message);
     this.name = 'UncageClientError';
-    this.code = body.code;
-    this.status = status;
-    this.retryable = body.retryable;
-    if (body.hint !== undefined) this.hint = body.hint;
-    if (body.details !== undefined) this.details = body.details;
+    this.code = init.code;
+    this.terminal = init.terminal;
+    if (init.status !== undefined) this.status = init.status;
+    if (init.details !== undefined) this.details = init.details;
   }
 }

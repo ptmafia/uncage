@@ -6,3 +6,4 @@ packages:
   - 'packages/runtime-claude'
   - 'packages/runtime-codex'
   - 'packages/runtime-acp'
+  - 'packages/client'

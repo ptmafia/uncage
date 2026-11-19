@@ -1,54 +1,65 @@
 import type {
-  ActiveRunInfo,
-  ApprovalDecision,
-  ApprovalRequest,
-  Attachment,
-  CreateSessionBody,
-  ErrorBody,
-  MachineInfo,
-  Run,
-  RuntimeInfo,
-  Session,
-  SessionSettings,
-  SessionSnapshot,
-  StartRunBody,
-  UncageEvent,
+  ApprovalView,
+  CreateSessionRequest,
+  FileView,
+  HubEvent,
+  MachineView,
+  PairApproveRequest,
+  PairApproveResponse,
+  PairInfoResponse,
+  RunPermission,
+  RunView,
+  SessionView,
+  SiteInfoResponse,
+  TicketIssueResponse,
+  UpdateSettingsRequest,
 } from '@uncage/protocol';
-import { ERROR_REASONS, UncageClientError } from './errors.js';
-import { isErrorBody, isUncageEvent } from './guards.js';
+import { CLIENT_ERROR_CODES as CODES, UncageClientError } from './errors.js';
+import { isErrorBody, isHubEvent } from './guards.js';
 import { readSSE } from './sse.js';
 
-export type ConnectionState = 'connecting' | 'live' | 'reconnecting' | 'offline';
+/**
+ * Where a subscription is:
+ * - `connecting`: opening (first attempt, after `resume()` or `reconnect()`).
+ * - `live`: an SSE stream is open.
+ * - `polling`: JSON long-poll is delivering (no streaming body, or SSE failed twice in a row).
+ * - `reconnecting`: an attempt failed; waiting out the backoff.
+ * - `paused`: `pause()` closed the stream; `resume()` continues from the cursor.
+ * - `offline` (terminal): 10 consecutive failures; `reconnect()` resumes.
+ * - `failed` (terminal): the hub answered 401 / 403 / 404; `reconnect()` tries again.
+ */
+export type ConnectionState = 'connecting' | 'live' | 'polling' | 'reconnecting' | 'paused' | 'offline' | 'failed';
+
+/** `auto` (default): SSE over fetch, long-poll when SSE cannot work. `sse` / `poll`: only that one. */
+export type Transport = 'auto' | 'sse' | 'poll';
 
 export interface SubscribeHandlers {
-  after: number;
-  onEvent(e: UncageEvent): void;
+  /** Every event after the cursor, once, in `seq` order. Unknown types are delivered too (I5). */
+  onEvent(e: HubEvent): void;
   onState?(s: ConnectionState): void;
   /**
-   * Called in two cases:
-   * - **Terminal**: the stream stopped for good (state `'offline'`, no more retries) on a definitive
-   *   4xx answer (`not_found`, `unauthorized`, …) or `event_replay_unavailable`. Subscribe again
-   *   (after a fresh snapshot) to resume.
-   * - **Non-terminal**: `headers()` threw (`unauthorized`, `details.reason: 'headers'`, e.g. a failed
-   *   token refresh). Reported once per failure streak while the stream keeps retrying; the next
-   *   `onState('live')` means it recovered. A UI can ask the user to sign in again meanwhile.
+   * A terminal error (`terminal: true`: the subscription stopped in `failed` or `offline`), or the
+   * first error of a failure streak (`terminal: false`; it keeps retrying).
    */
   onError?(e: UncageClientError): void;
 }
 
-/** `GET <base>/machines/install` (hub only): the commands that connect a computer. */
-export interface InstallInfo {
-  /** Installs the Uncage CLI (macOS / Linux). */
-  install: string;
-  /** `uncage setup <url>`: pairs the computer with this website and starts the agent. */
-  setup: string;
-  /** Windows install command; `null` when the hub serves no Windows installer (custom clients). */
-  windows: string | null;
-  /**
-   * `uncage://connect?url=<setup url>`: connects a computer that already runs Uncage in one click
-   * (the OS hands it to the installed agent). Absent on hubs that do not offer it.
-   */
-  connectUrl?: string;
+export interface SubscribeOptions {
+  /** Deliver events with `seq > after` (default 0: the whole log). */
+  after?: number;
+}
+
+export interface Subscription {
+  /** Stops for good. */
+  close(): void;
+  /** Closes the stream or poll (e.g. an app going to the background); state `paused`. */
+  pause(): void;
+  /** Continues from the cursor after `pause()`. */
+  resume(): void;
+  /** Starts again at once from the cursor: failure count reset, backoff skipped, SSE tried again. */
+  reconnect(): void;
+  /** The `seq` of the last event delivered. */
+  readonly cursor: number;
 }
 
 /** A file picked in React Native (e.g. expo-image-picker): a local `file://` or `content://` URI. */
@@ -58,98 +69,103 @@ export interface RNFile {
   type: string;
 }
 
-/** `lookupDevice`: what the approve screen shows about a pending code (same shape as the hub's `lookupDevice`). */
-export interface DeviceLookup {
-  name?: string;
-  os?: string;
-  expiresAt: string;
-  /** Set when approving would re-pair this existing computer instead of adding one. */
-  repairsMachine: { id: string; name: string } | null;
+export interface StartRunOptions {
+  prompt: string;
+  permission?: RunPermission;
+  /** Ids of ready files of this session (`uploadFile`), at most 20. */
+  attachments?: string[];
+  /** Generated (`crypto.randomUUID()`) when absent; reused when the client retries. */
+  idempotencyKey?: string;
 }
 
-/** Outcome of approving or denying a device code. */
-export type DeviceDecision = 'ok' | 'not_found' | 'expired';
-
-/** `createSession` body; `machineId` (connected mode only) picks the computer that runs it. */
-export type CreateSessionRequest = CreateSessionBody & { machineId?: string };
+export interface UploadOptions {
+  signal?: AbortSignal;
+  /** Generated when absent; reused when the client retries. The hub answers a replay with the same file. */
+  idempotencyKey?: string;
+}
 
 export interface UncageClient {
-  health(): Promise<{ ok: true; protocol: '1.0' }>;
-  runtimes(): Promise<RuntimeInfo[]>;
-  createSession(b: CreateSessionRequest): Promise<Session>;
-  listSessions(): Promise<Session[]>;
-  snapshot(sessionId: string): Promise<SessionSnapshot>;
-  startRun(sessionId: string, b: StartRunBody): Promise<Run>;
-  cancelRun(runId: string): Promise<Run>;
-  updateSettings(sessionId: string, patch: Partial<SessionSettings>): Promise<Session>;
-  /**
-   * Uploads a file: a browser `File` (`Blob & { name }`) or, in React Native, a picked file
-   * reference `{ uri, name, type }` (read through the runtime's built-in `fetch(uri)`).
-   */
-  uploadAttachment(sessionId: string, file: (Blob & { name: string }) | RNFile, opts?: { signal?: AbortSignal }): Promise<Attachment>;
-  attachmentUrl(attachmentId: string): string;
-  listActiveRuns(): Promise<ActiveRunInfo[]>;
-  decide(approvalId: string, d: ApprovalDecision, idempotencyKey?: string): Promise<ApprovalRequest>;
-  subscribe(sessionId: string, h: SubscribeHandlers): () => void;
-  /**
-   * Restarts the open subscriptions at once from their last sequence (no duplicates, no gap),
-   * skipping any backoff wait. Call it when a mobile app returns to the foreground. No-op when
-   * nothing is subscribed.
-   *
-   * A stream that is `live` and received bytes (an event or the server's heartbeat) within the
-   * last 20 s is kept: it is only restarted if no byte arrives before that window runs out (a
-   * socket that died silently while the app was briefly in the background). `{ force: true }`
-   * restarts every stream regardless.
-   */
-  reconnect(opts?: { force?: boolean }): void;
-  /**
-   * Connected mode (an Uncage hub): the signed-in user's computers. A local daemon has no
-   * `/machines` and rejects with status 404, which is how UIs tell the two modes apart.
-   */
-  machines(): Promise<MachineInfo[]>;
-  /** Connected mode: the install and setup commands for connecting a computer. */
-  installInfo(): Promise<InstallInfo>;
-  /** Connected mode: disconnects (revokes) one of the user's computers. */
+  /** The signed-in user's computers (revoked ones excluded). */
+  machines(): Promise<MachineView[]>;
   revokeMachine(machineId: string): Promise<void>;
-  /** Connected mode: a pending device code for the approve screen, or `null` if unknown / no longer pending. */
-  lookupDevice(code: string): Promise<DeviceLookup | null>;
-  /** Connected mode: approves (binds the computer to the signed-in user) or denies a device code. */
-  decideDevice(code: string, approve: boolean): Promise<DeviceDecision>;
+  listSessions(): Promise<SessionView[]>;
+  createSession(r: CreateSessionRequest): Promise<SessionView>;
+  /** Patches settings: a value sets, `null` clears. */
+  updateSettings(sessionId: string, settings: UpdateSettingsRequest['settings']): Promise<SessionView>;
+  startRun(sessionId: string, r: StartRunOptions): Promise<RunView>;
+  cancelRun(runId: string): Promise<RunView>;
+  decide(approvalId: string, decision: 'allow' | 'deny', machineId?: string): Promise<ApprovalView>;
+  /**
+   * Uploads a file into the session: a browser `File` (`Blob & { name }`) or a React Native
+   * `{ uri, name, type }` reference (read through the global `fetch(uri)`).
+   */
+  uploadFile(sessionId: string, file: (Blob & { name: string }) | RNFile, o?: UploadOptions): Promise<FileView>;
+  /** Download URL of a file (`inline` asks for `content-disposition: inline`). Needs the user's cookie or headers. */
+  fileUrl(fileId: string, o?: { inline?: boolean }): string;
+  /** The pair page's data for an agent's pairing request (site, manifest, signed-in account). */
+  pairInfo(p: PairApproveRequest): Promise<PairInfoResponse>;
+  /** Approves pairing; navigate to `redirect` (the agent's loopback callback). */
+  approvePair(p: PairApproveRequest): Promise<PairApproveResponse>;
+  /** A one-time connect ticket for a computer without a browser. */
+  issueTicket(): Promise<TicketIssueResponse>;
+  siteInfo(): Promise<SiteInfoResponse>;
+  /** Follows a session's event log from `o.after`, resuming by cursor across drops. */
+  subscribe(sessionId: string, h: SubscribeHandlers, o?: SubscribeOptions): Subscription;
 }
 
 export interface UncageClientOptions {
-  baseUrl?: string;
+  /** The hub's mount: `https://site.com/uncage` or `/uncage`. */
+  baseUrl: string;
+  /** Default: the global `fetch`. React Native: pass `expo/fetch` for streaming bodies. */
   fetch?: typeof fetch;
-  /** Extra headers for every request and event stream (e.g. a bearer token); may be async (token refresh). */
+  /** Extra headers for every request (e.g. a bearer app token); may be async (token refresh). */
   headers?: () => Record<string, string> | Promise<Record<string, string>>;
+  /** Passed to every fetch (default: the platform's, `same-origin` in browsers). */
+  credentials?: RequestInit['credentials'];
+  transport?: Transport;
 }
 
-const BACKOFF_MS = [500, 1000, 2000, 5000];
-/**
- * A live stream that received bytes within this window counts as healthy for `reconnect()`.
- * Above the default server heartbeat (15 s for `@uncage/server` and `@uncage/hub`).
- */
-const HEALTHY_WITHIN_MS = 20_000;
-const OFFLINE_AFTER_MS = 60_000;
-/**
- * Event type of the frame a server writes before ending an event stream on its own initiative
- * (rotation below a platform's response duration limit; `@uncage/server/wire`).
- */
-export const STREAM_RECONNECT_EVENT = 'reconnect';
-/** A rotated response shorter than this that delivered no event counts as a failure (no spin). */
-const MIN_IDLE_ROTATION_MS = 1000;
+/** Consecutive failures after which a subscription stops in `offline`. */
+export const MAX_CONSECUTIVE_FAILURES = 10;
+/** `wait=` seconds of a long-poll (the hub's maximum). */
+export const POLL_WAIT_SECONDS = 25;
+const BACKOFF_BASE_MS = 500;
+const BACKOFF_MAX_MS = 30_000;
+/** No response headers within this → the attempt fails (a fetch that buffers the whole stream). */
+const CONNECT_TIMEOUT_MS = 15_000;
+/** No byte on an open stream within this (the hub pings every 15 s) → dropped. */
+const STREAM_IDLE_MS = 45_000;
+/** A long-poll unanswered this long after its `wait` → dropped. */
+const POLL_GRACE_MS = 20_000;
+/** A stream that ends sooner than this with nothing new, or an empty poll answered sooner, is paced. */
+const MIN_ROUND_MS = 1_000;
+/** Attempts of an idempotent POST (startRun, uploadFile) on a network error or 502/503/504. */
+const IDEMPOTENT_ATTEMPTS = 3;
+const IDEMPOTENT_RETRY_MS = [500, 1500];
 
-const sleep = (ms: number, signal: AbortSignal) =>
+const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve) => {
-    if (signal.aborted) return resolve();
+    if (signal?.aborted) return resolve();
     const t = setTimeout(done, ms);
-    signal.addEventListener('abort', done, { once: true });
+    signal?.addEventListener('abort', done, { once: true });
     function done() {
       clearTimeout(t);
-      signal.removeEventListener('abort', done);
+      signal?.removeEventListener('abort', done);
       resolve();
     }
   });
+
+/** Backoff before attempt `n + 1` after `n` consecutive failures: 0.5 s doubling to 30 s, ±25% jitter. */
+const backoffMs = (n: number) => Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, n - 1)) * (0.75 + Math.random() * 0.5);
+
+/** A controller aborted with `parent` (no `AbortSignal.any` on some React Native versions). */
+function linked(parent: AbortSignal): { ctl: AbortController; unlink: () => void } {
+  const ctl = new AbortController();
+  const onAbort = () => ctl.abort();
+  if (parent.aborted) ctl.abort();
+  else parent.addEventListener('abort', onAbort, { once: true });
+  return { ctl, unlink: () => parent.removeEventListener('abort', onAbort) };
+}
 
 /**
  * `p` raced with `signal`: a fetch that ignores its signal must not hold anything up. A response
@@ -158,7 +174,7 @@ const sleep = (ms: number, signal: AbortSignal) =>
 const untilAborted = (p: Promise<Response>, signal: AbortSignal): Promise<Response> =>
   new Promise<Response>((resolve, reject) => {
     const onAbort = () => {
-      reject(new Error('aborted'));
+      reject(abortReason(signal));
       p.then(
         (r) => void r.body?.cancel().catch(() => undefined),
         () => undefined,
@@ -173,72 +189,61 @@ const untilAborted = (p: Promise<Response>, signal: AbortSignal): Promise<Respon
 const abortReason = (signal: AbortSignal): unknown =>
   (signal.reason as unknown) ?? Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
 
-const IMAGE_MIME_BY_EXT: Record<string, string> = {
+const MIME_BY_EXT: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   gif: 'image/gif',
   webp: 'image/webp',
+  heic: 'image/heic',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  json: 'application/json',
 };
 
-/** Canonical Content-Type for an upload: browsers often leave `type` empty or send `image/jpg`. */
+/** Content-Type of an upload: browsers often leave `type` empty or send `image/jpg`. */
 export function uploadContentType(file: { type: string; name: string }): string {
   const declared = (file.type.split(';')[0] ?? '').trim().toLowerCase();
   if (declared === 'image/jpg') return 'image/jpeg';
   if (declared) return declared;
   const dot = file.name.lastIndexOf('.');
   const ext = dot < 0 ? '' : file.name.slice(dot + 1).toLowerCase();
-  return Object.hasOwn(IMAGE_MIME_BY_EXT, ext) ? IMAGE_MIME_BY_EXT[ext]! : 'application/octet-stream';
+  return Object.hasOwn(MIME_BY_EXT, ext) ? MIME_BY_EXT[ext]! : 'application/octet-stream';
 }
 
+/** A 4xx other than 408 / 429 will not change on retry. */
+const terminalStatus = (status: number) => status >= 400 && status < 500 && status !== 408 && status !== 429;
+/** Statuses that end a subscription. */
+const fatalStatus = (status: number) => status === 401 || status === 403 || status === 404;
+
 async function toError(res: Response): Promise<UncageClientError> {
-  let body: ErrorBody | undefined;
+  let body: unknown;
   try {
-    const error = ((await res.json()) as { error?: unknown } | null)?.error;
-    if (isErrorBody(error)) body = error;
+    body = await res.json();
   } catch {
     // non-JSON error body
   }
-  return new UncageClientError(
-    body ?? {
-      code: 'internal_error',
-      message: `Request failed with HTTP ${res.status}.`,
-      retryable: res.status >= 500,
-      details: { reason: ERROR_REASONS.httpStatus, status: res.status },
-    },
-    res.status,
-  );
+  // The 1.0 hub answers a bare error body; accept a wrapped `{ error }` too.
+  const err = isErrorBody(body) ? body : isErrorBody((body as { error?: unknown } | undefined)?.error) ? (body as { error: { code: string; message: string; details?: unknown } }).error : undefined;
+  return new UncageClientError({
+    code: err?.code ?? CODES.http,
+    message: err?.message ?? `Request failed with HTTP ${res.status}`,
+    status: res.status,
+    terminal: terminalStatus(res.status),
+    ...(err?.details !== undefined ? { details: err.details } : {}),
+  });
 }
 
-/** A fetch that never got a response (aborts excepted) → `internal_error` tagged `network`. */
-const networkError = (err: unknown): UncageClientError =>
-  new UncageClientError(
-    {
-      code: 'internal_error',
-      message: err instanceof Error ? err.message : String(err),
-      retryable: true,
-      details: { reason: ERROR_REASONS.network },
-    },
-    0,
-  );
-
-/** `headers()` threw (e.g. a failed token refresh) → `unauthorized` tagged `headers`; an `UncageClientError` passes through. */
-const headersError = (err: unknown): UncageClientError =>
-  err instanceof UncageClientError
-    ? err
-    : new UncageClientError(
-        {
-          code: 'unauthorized',
-          message: err instanceof Error ? err.message : String(err),
-          retryable: true,
-          details: { reason: ERROR_REASONS.headers },
-        },
-        0,
-      );
+const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const networkError = (e: unknown) => new UncageClientError({ code: CODES.network, message: errorMessage(e), terminal: false });
+const headersError = (e: unknown) =>
+  e instanceof UncageClientError ? e : new UncageClientError({ code: CODES.headers, message: errorMessage(e), terminal: false });
+const invalidResponse = (what: string) => new UncageClientError({ code: CODES.invalidResponse, message: `Unexpected response body: ${what}`, terminal: false });
 
 const isRNFile = (f: unknown): f is RNFile =>
-  typeof f === 'object' && f !== null && typeof (f as { uri?: unknown }).uri === 'string' &&
-  !(typeof Blob !== 'undefined' && f instanceof Blob);
+  typeof f === 'object' && f !== null && typeof (f as { uri?: unknown }).uri === 'string' && !(typeof Blob !== 'undefined' && f instanceof Blob);
 
 /** RFC 4122 v4 id; falls back from `crypto.randomUUID` (absent on Hermes) to `getRandomValues` / `Math.random`. */
 function randomUUID(): string {
@@ -253,315 +258,398 @@ function randomUUID(): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-export function createUncageClient(o: UncageClientOptions = {}): UncageClient {
-  const baseUrl = (o.baseUrl ?? '/api/uncage').replace(/\/+$/, '');
-  const rawFetch: typeof fetch = o.fetch ?? ((...args) => globalThis.fetch(...args));
-  const doFetch = async (url: string, init: RequestInit): Promise<Response> => {
-    try {
-      return await rawFetch(url, init);
-    } catch (err) {
-      if (init.signal?.aborted) throw err;
-      throw networkError(err);
-    }
-  };
-  const extraHeaders = async (): Promise<Record<string, string>> => {
-    try {
-      return (await o.headers?.()) ?? {};
-    } catch (err) {
-      throw headersError(err);
-    }
-  };
-  /** Restart hooks of the open subscriptions (`reconnect()`). */
-  const live = new Set<(force: boolean) => void>();
-
-  async function request<T>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
-    const init: RequestInit = { method, headers: { accept: 'application/json', ...(await extraHeaders()), ...headers } };
-    if (body !== undefined) {
-      init.body = JSON.stringify(body);
-      (init.headers as Record<string, string>)['content-type'] = 'application/json';
-    }
-    const res = await doFetch(`${baseUrl}${path}`, init);
-    if (!res.ok) throw await toError(res);
-    return (await res.json()) as T;
-  }
-
-  const enc = encodeURIComponent;
-
-  async function uploadAttachment(
-    sessionId: string,
-    file: (Blob & { name: string }) | RNFile,
-    opts: { signal?: AbortSignal } = {},
-  ): Promise<Attachment> {
-    let body: Blob = file as Blob;
-    let type = isRNFile(file) ? file.type : (file as Blob).type;
-    if (isRNFile(file)) {
-      // The local file is read with the global fetch: in Expo SDK 58+ that is expo/fetch (or RN's
-      // fetch with EXPO_PUBLIC_USE_RN_FETCH=1). expo/fetch reads file:// but not content:// URIs,
-      // so copy content:// files to a file first (expo-image-picker already hands over file://).
-      const readInit: RequestInit = {};
-      if (opts.signal) readInit.signal = opts.signal;
-      let read: Response;
-      try {
-        read = await globalThis.fetch(file.uri, readInit);
-      } catch (err) {
-        if (opts.signal?.aborted) throw err;
-        throw networkError(err);
-      }
-      if (!read.ok && read.status !== 0) throw await toError(read);
-      body = await read.blob();
-      if (opts.signal?.aborted) throw abortReason(opts.signal);
-      type ||= body.type;
-    }
-    const init: RequestInit = {
-      method: 'POST',
-      headers: {
-        accept: 'application/json',
-        ...(await extraHeaders()),
-        'content-type': uploadContentType({ type, name: file.name }),
-        'x-filename': enc(file.name),
-      },
-      body,
-    };
-    if (opts.signal) init.signal = opts.signal;
-    const res = await doFetch(`${baseUrl}/sessions/${enc(sessionId)}/attachments`, init);
-    if (!res.ok) throw await toError(res);
-    return (await res.json()) as Attachment;
-  }
-
-  function subscribe(sessionId: string, h: SubscribeHandlers): () => void {
-    const controller = new AbortController();
-    const { signal } = controller;
-    let lastSequence = h.after;
-    let lastEventId: string | undefined;
-    /** `lastSequence` at which a gap last made us resume (a gap seen again there is accepted). */
-    let gapAt: number | undefined;
-    let state: ConnectionState | undefined;
-    let warned = false;
-    /** Aborts the current attempt (fetch, stream or backoff wait); replaced on every attempt. */
-    let attempt$: AbortController | undefined;
-    let kicked = false;
-    /** When the current stream last received bytes (events or heartbeat comments). */
-    let lastByteAt = 0;
-    let check: ReturnType<typeof setTimeout> | undefined;
-    const restart = () => {
-      kicked = true;
-      attempt$?.abort();
-    };
-    const healthy = () => state === 'live' && Date.now() - lastByteAt < HEALTHY_WITHIN_MS;
-    const kick = (force: boolean) => {
-      if (check !== undefined) clearTimeout(check);
-      check = undefined;
-      if (force || !healthy()) return restart();
-      // Looks healthy: keep it, but restart it if no byte arrives before the window runs out.
-      const stream = attempt$;
-      check = setTimeout(() => {
-        check = undefined;
-        if (attempt$ === stream && !signal.aborted && !healthy() && state === 'live') restart();
-      }, lastByteAt + HEALTHY_WITHIN_MS - Date.now());
-    };
-    const forget = () => {
-      live.delete(kick);
-      if (check !== undefined) clearTimeout(check);
-      check = undefined;
-    };
-    live.add(kick);
-    signal.addEventListener('abort', forget, { once: true });
-    /** A `headers()` failure was reported through `onError` since the stream was last live. */
-    let headersReported = false;
-    const setState = (s: ConnectionState) => {
-      if (s === state || signal.aborted) return;
-      state = s;
-      h.onState?.(s);
-    };
-
-    // A throwing consumer must neither tear down the stream nor be mistaken for a network failure.
-    const guard = (fn: () => void) => {
-      try {
-        fn();
-      } catch (err) {
-        console.error('[uncage] subscriber handler threw', err);
-        queueMicrotask(() => {
-          throw err;
-        });
-      }
-    };
-    const terminal = (err: UncageClientError) => {
-      forget();
-      signal.removeEventListener('abort', forget);
-      setState('offline');
-      guard(() => h.onError?.(err));
-    };
-
-    let stop: (() => void) | undefined;
-    const run = async () => {
-      try {
-        await loop();
-      } finally {
-        if (stop) signal.removeEventListener('abort', stop);
-      }
-    };
-    const loop = async () => {
-      setState('connecting');
-      let attempt = 0;
-      let failingSince: number | undefined;
-      while (!signal.aborted) {
-        if (stop) signal.removeEventListener('abort', stop);
-        const ctl = new AbortController();
-        attempt$ = ctl;
-        kicked = false;
-        stop = () => ctl.abort();
-        signal.addEventListener('abort', stop, { once: true });
-        const attemptSignal = ctl.signal;
-        try {
-          let extra: Record<string, string>;
-          try {
-            extra = await extraHeaders();
-          } catch (err) {
-            // Surfaced once per failure streak (a UI can ask the user to sign in again), then retried.
-            if (!headersReported && !signal.aborted) {
-              headersReported = true;
-              guard(() => h.onError?.(err as UncageClientError));
-            }
-            throw err;
-          }
-          const headers: Record<string, string> = { accept: 'text/event-stream', ...extra };
-          if (attemptSignal.aborted) throw new Error('restarted');
-          if (lastEventId) headers['last-event-id'] = lastEventId;
-          const res = await untilAborted(
-            doFetch(`${baseUrl}/sessions/${enc(sessionId)}/events?after=${lastSequence}`, { headers, signal: attemptSignal }),
-            attemptSignal,
-          );
-          if (!res.ok) {
-            const err = await toError(res);
-            // Definitive client errors will not fix themselves; the caller must resubscribe.
-            if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
-              terminal(err);
-              return;
-            }
-            throw err;
-          }
-          if (!res.body) throw new Error('empty response body');
-          lastByteAt = Date.now();
-          setState('live');
-          failingSince = undefined;
-          headersReported = false;
-          const opened = Date.now();
-          let delivered = false;
-          let rotated = false;
-          let gap = false;
-          const onChunk = () => {
-            lastByteAt = Date.now();
-          };
-          for await (const frame of readSSE(res.body, attemptSignal, onChunk)) {
-            if (attemptSignal.aborted) break;
-            if (frame.event === STREAM_RECONNECT_EVENT) {
-              // The server ends this response between two whole frames: resume after the last
-              // event at once (Last-Event-ID), without a state change.
-              rotated = true;
-              break;
-            }
-            attempt = 0;
-            if (frame.event === 'error') {
-              const body = safeJson(frame.data);
-              if (isErrorBody(body) && body.code === 'event_replay_unavailable') {
-                terminal(new UncageClientError(body, 200));
-                return;
-              }
-              continue;
-            }
-            const event = safeJson(frame.data);
-            if (!isUncageEvent(event)) {
-              if (!warned) {
-                warned = true;
-                console.warn('[uncage] dropped malformed SSE event frame');
-              }
-              continue;
-            }
-            if (event.sequence <= lastSequence) continue;
-            if (event.sequence > lastSequence + 1 && gapAt !== lastSequence) {
-              // Never skip: resume after the last event once; a gap the server still has is real.
-              gapAt = lastSequence;
-              gap = true;
-              break;
-            }
-            lastSequence = event.sequence;
-            if (frame.id) lastEventId = frame.id;
-            delivered = true;
-            guard(() => h.onEvent(event));
-          }
-          if (gap && !signal.aborted) {
-            // Short jitter so many browsers seeing the same gap do not resume in one burst.
-            attempt = 0;
-            await sleep(100 + Math.random() * 400, attemptSignal);
-            continue;
-          }
-          if (rotated && !signal.aborted) {
-            if (delivered || Date.now() - opened >= MIN_IDLE_ROTATION_MS) {
-              attempt = 0;
-              continue;
-            }
-            // Rotating faster than anything happens: wait like a failure, but stay live.
-            const base = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)]!;
-            attempt++;
-            await sleep(base * (0.75 + Math.random() * 0.5), attemptSignal);
-            continue;
-          }
-        } catch {
-          // fall through to backoff (aborts exit via the loop condition)
-        }
-        if (signal.aborted) return;
-        if (kicked) {
-          // reconnect(): resume after the last event at once, without counting a failure.
-          attempt = 0;
-          continue;
-        }
-        failingSince ??= Date.now();
-        setState(Date.now() - failingSince >= OFFLINE_AFTER_MS ? 'offline' : 'reconnecting');
-        const base = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)]!;
-        attempt++;
-        await sleep(base * (0.75 + Math.random() * 0.5), attemptSignal);
-        if (kicked) attempt = 0;
-      }
-    };
-    void run();
-    return () => controller.abort();
-  }
-
-  return {
-    health: () => request('GET', '/health'),
-    runtimes: () => request('GET', '/runtimes'),
-    createSession: (b) => request('POST', '/sessions', b),
-    listSessions: () => request('GET', '/sessions'),
-    snapshot: (id) => request('GET', `/sessions/${enc(id)}`),
-    startRun: (id, b) =>
-      request('POST', `/sessions/${enc(id)}/runs`, b, { 'idempotency-key': randomUUID() }),
-    updateSettings: (id, patch) => request('PATCH', `/sessions/${enc(id)}/settings`, patch),
-    uploadAttachment,
-    attachmentUrl: (id) => `${baseUrl}/attachments/${enc(id)}`,
-    listActiveRuns: () => request('GET', '/runs?active=1'),
-    cancelRun: (id) => request('POST', `/runs/${enc(id)}/cancel`, {}),
-    decide: (id, d, key) =>
-      request('POST', `/approvals/${enc(id)}/decision`, d, { 'idempotency-key': key ?? randomUUID() }),
-    subscribe,
-    reconnect: (opts) => {
-      const force = opts?.force === true;
-      for (const kick of [...live]) kick(force);
-    },
-    machines: () => request('GET', '/machines'),
-    installInfo: () => request('GET', '/machines/install'),
-    revokeMachine: async (id) => {
-      await request('DELETE', `/machines/${enc(id)}`);
-    },
-    lookupDevice: (code) => request('GET', `/device/lookup?code=${enc(code)}`),
-    decideDevice: async (code, approve) =>
-      (await request<{ result: DeviceDecision }>('POST', '/device/decision', { code, approve })).result,
-  };
-}
-
 function safeJson(s: string): unknown {
   try {
     return JSON.parse(s);
   } catch {
     return undefined;
   }
+}
+
+/** Reads `key` of a 2xx JSON body, checked with `ok`. */
+async function field<T>(res: Response, key: string, ok: (v: unknown) => boolean): Promise<T> {
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    throw invalidResponse('not JSON');
+  }
+  const v = typeof body === 'object' && body !== null ? (body as Record<string, unknown>)[key] : undefined;
+  if (!ok(v)) throw invalidResponse(`no \`${key}\``);
+  return v as T;
+}
+const isObj = (v: unknown) => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isArr = (v: unknown) => Array.isArray(v);
+
+/** What one subscription attempt came to. */
+type Outcome =
+  | { kind: 'again' }
+  | { kind: 'wait'; ms: number }
+  | { kind: 'switch' }
+  /** `transport: false`: the failure was not the transport's (`headers()` threw); it does not count toward the SSE fallback. */
+  | { kind: 'fail'; error: UncageClientError; transport?: false }
+  | { kind: 'fatal'; error: UncageClientError };
+
+export function createUncageClient(o: UncageClientOptions): UncageClient {
+  const baseUrl = o.baseUrl.replace(/\/+$/, '');
+  const api = `${baseUrl}/api`;
+  const rawFetch: typeof fetch = o.fetch ?? ((...args) => globalThis.fetch(...args));
+  const transport: Transport = o.transport ?? 'auto';
+  const enc = encodeURIComponent;
+
+  const extraHeaders = async (): Promise<Record<string, string>> => {
+    try {
+      return (await o.headers?.()) ?? {};
+    } catch (e) {
+      throw headersError(e);
+    }
+  };
+
+  /** fetch with `credentials`; a rejection (other than an abort) becomes `network_error`. */
+  const send = async (url: string, init: RequestInit): Promise<Response> => {
+    if (o.credentials !== undefined) init.credentials = o.credentials;
+    try {
+      return await rawFetch(url, init);
+    } catch (e) {
+      if (init.signal?.aborted) throw e;
+      throw networkError(e);
+    }
+  };
+
+  /** A JSON request; POSTs always carry a JSON body (the hub's CSRF guard needs the content type). */
+  async function request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
+    const headers: Record<string, string> = { accept: 'application/json', ...(await extraHeaders()) };
+    const init: RequestInit = { method, headers };
+    if (method === 'POST') {
+      headers['content-type'] = 'application/json';
+      init.body = JSON.stringify(body ?? {});
+    }
+    const res = await send(`${api}${path}`, init);
+    if (!res.ok) throw await toError(res);
+    return res;
+  }
+
+  /** Retries an idempotent POST (same key every time) on a network error or 502/503/504. */
+  async function idempotent<T>(attempt: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    for (let i = 1; ; i++) {
+      try {
+        return await attempt();
+      } catch (e) {
+        const retryable = e instanceof UncageClientError && (e.code === CODES.network || e.status === 502 || e.status === 503 || e.status === 504);
+        if (!retryable || i >= IDEMPOTENT_ATTEMPTS || signal?.aborted) throw e;
+        await sleep(IDEMPOTENT_RETRY_MS[i - 1]!, signal);
+        if (signal?.aborted) throw abortReason(signal);
+      }
+    }
+  }
+
+  async function uploadFile(sessionId: string, file: (Blob & { name: string }) | RNFile, opts: UploadOptions = {}): Promise<FileView> {
+    const { signal } = opts;
+    if (signal?.aborted) throw abortReason(signal);
+    let body: Blob;
+    let type: string;
+    if (isRNFile(file)) {
+      // Read with the global fetch: in Expo that is expo/fetch (file:// URIs; copy content:// files
+      // to the cache first) or React Native's fetch.
+      let read: Response;
+      try {
+        read = await globalThis.fetch(file.uri, signal ? { signal } : {});
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        throw networkError(e);
+      }
+      if (!read.ok && read.status !== 0) throw await toError(read);
+      body = await read.blob();
+      if (signal?.aborted) throw abortReason(signal);
+      type = file.type || body.type;
+    } else {
+      body = file;
+      type = file.type;
+    }
+    const key = opts.idempotencyKey ?? randomUUID();
+    return idempotent(async () => {
+      const headers: Record<string, string> = {
+        accept: 'application/json',
+        ...(await extraHeaders()),
+        'content-type': uploadContentType({ type, name: file.name }),
+        'x-uncage-upload': '1',
+        'x-uncage-filename': enc(file.name),
+        'idempotency-key': key,
+      };
+      const init: RequestInit = { method: 'POST', headers, body };
+      if (signal) init.signal = signal;
+      const res = await send(`${api}/sessions/${enc(sessionId)}/files`, init);
+      if (!res.ok) throw await toError(res);
+      return field<FileView>(res, 'file', isObj);
+    }, signal);
+  }
+
+  function subscribe(sessionId: string, h: SubscribeHandlers, opts: SubscribeOptions = {}): Subscription {
+    const url = `${api}/sessions/${enc(sessionId)}/events`;
+    let cursor = Math.max(0, Math.floor(opts.after ?? 0));
+    let closed = false;
+    let state: ConnectionState | undefined;
+    /** Aborts the running loop (its fetch, stream or wait). */
+    let current: AbortController | undefined;
+    let mode: 'sse' | 'poll' = transport === 'poll' ? 'poll' : 'sse';
+    let failures = 0;
+    let sseFailures = 0;
+    let streakReported = false;
+    let warned = false;
+
+    // A throwing consumer must neither stop the subscription nor be mistaken for a network failure.
+    const guard = (fn: () => void) => {
+      try {
+        fn();
+      } catch (e) {
+        console.error('[uncage] subscriber handler threw', e);
+        queueMicrotask(() => {
+          throw e;
+        });
+      }
+    };
+    const setState = (s: ConnectionState, sig: AbortSignal) => {
+      if (s === state || sig.aborted || closed) return;
+      state = s;
+      guard(() => h.onState?.(s));
+    };
+    const progress = () => {
+      failures = 0;
+      sseFailures = 0;
+      streakReported = false;
+    };
+    const deliver = (data: string): boolean => {
+      const e = safeJson(data);
+      if (!isHubEvent(e)) {
+        if (!warned) {
+          warned = true;
+          console.warn('[uncage] dropped a malformed event');
+        }
+        return false;
+      }
+      if (e.seq <= cursor) return false;
+      cursor = e.seq;
+      guard(() => h.onEvent(e));
+      return true;
+    };
+
+    /** One SSE attempt: open, stream until it ends, report how it went. */
+    async function sseOnce(sig: AbortSignal): Promise<Outcome> {
+      const headers: Record<string, string> = { accept: 'text/event-stream', 'last-event-id': String(cursor), ...(await extraHeaders()) };
+      const { ctl, unlink } = linked(sig);
+      let timedOut = false;
+      let watchdog = setTimeout(() => {
+        timedOut = true;
+        ctl.abort();
+      }, CONNECT_TIMEOUT_MS);
+      try {
+        const res = await untilAborted(send(`${url}?after=${cursor}`, { headers, signal: ctl.signal }), ctl.signal);
+        clearTimeout(watchdog);
+        if (!res.ok) {
+          const error = await toError(res);
+          return fatalStatus(res.status) ? { kind: 'fatal', error } : { kind: 'fail', error };
+        }
+        const body = res.body as ReadableStream<Uint8Array> | null | undefined;
+        if (!body || typeof body.getReader !== 'function') {
+          void (body as { cancel?: () => Promise<void> } | null | undefined)?.cancel?.().catch(() => undefined);
+          if (transport === 'auto') return { kind: 'switch' };
+          return { kind: 'fail', error: new UncageClientError({ code: CODES.streamUnsupported, message: 'This platform has no streaming response body', terminal: false }) };
+        }
+        setState('live', sig);
+        const opened = Date.now();
+        let fresh = false;
+        const arm = () => {
+          clearTimeout(watchdog);
+          watchdog = setTimeout(() => {
+            timedOut = true;
+            ctl.abort();
+          }, STREAM_IDLE_MS);
+        };
+        arm();
+        // Bytes (events or the hub's pings) keep the watchdog off; a stream counts as working once it
+        // delivered something new or stayed open a while (one that pings and closes at once does not).
+        const onChunk = () => {
+          arm();
+          if (Date.now() - opened >= MIN_ROUND_MS) progress();
+        };
+        for await (const frame of readSSE(body, ctl.signal, onChunk)) {
+          if (deliver(frame.data)) {
+            fresh = true;
+            progress();
+          }
+        }
+        if (sig.aborted) return { kind: 'again' };
+        if (timedOut) return { kind: 'fail', error: new UncageClientError({ code: CODES.timeout, message: 'The event stream went silent', terminal: false }) };
+        // The hub ended the window (streamMaxMs): resume at once, unless it ends faster than anything happens.
+        if (!fresh && Date.now() - opened < MIN_ROUND_MS) {
+          return { kind: 'fail', error: new UncageClientError({ code: CODES.network, message: 'The event stream ended at once', terminal: false }) };
+        }
+        return { kind: 'again' };
+      } catch (e) {
+        if (sig.aborted) return { kind: 'again' };
+        if (timedOut) return { kind: 'fail', error: new UncageClientError({ code: CODES.timeout, message: 'The event stream did not answer', terminal: false }) };
+        return { kind: 'fail', error: e instanceof UncageClientError ? e : networkError(e) };
+      } finally {
+        clearTimeout(watchdog);
+        unlink();
+      }
+    }
+
+    /** One long-poll: `?after=<cursor>&wait=25`. */
+    async function pollOnce(sig: AbortSignal): Promise<Outcome> {
+      const headers: Record<string, string> = { accept: 'application/json', ...(await extraHeaders()) };
+      const { ctl, unlink } = linked(sig);
+      let timedOut = false;
+      const watchdog = setTimeout(() => {
+        timedOut = true;
+        ctl.abort();
+      }, POLL_WAIT_SECONDS * 1000 + POLL_GRACE_MS);
+      const started = Date.now();
+      try {
+        const res = await untilAborted(send(`${url}?after=${cursor}&wait=${POLL_WAIT_SECONDS}`, { headers, signal: ctl.signal }), ctl.signal);
+        if (!res.ok) {
+          const error = await toError(res);
+          return fatalStatus(res.status) ? { kind: 'fatal', error } : { kind: 'fail', error };
+        }
+        const events = await field<unknown[]>(res, 'events', isArr);
+        if (sig.aborted) return { kind: 'again' };
+        setState('polling', sig);
+        progress();
+        let fresh = false;
+        for (const e of events) if (deliver(JSON.stringify(e))) fresh = true;
+        // A hub that ignores `wait` answers an empty poll at once: pace it.
+        const elapsed = Date.now() - started;
+        if (!fresh && elapsed < MIN_ROUND_MS) return { kind: 'wait', ms: MIN_ROUND_MS - elapsed };
+        return { kind: 'again' };
+      } catch (e) {
+        if (sig.aborted) return { kind: 'again' };
+        if (timedOut) return { kind: 'fail', error: new UncageClientError({ code: CODES.timeout, message: 'The long-poll did not answer', terminal: false }) };
+        return { kind: 'fail', error: e instanceof UncageClientError ? e : networkError(e) };
+      } finally {
+        clearTimeout(watchdog);
+        unlink();
+      }
+    }
+
+    async function loop(sig: AbortSignal): Promise<void> {
+      setState('connecting', sig);
+      while (!sig.aborted) {
+        let out: Outcome;
+        try {
+          out = mode === 'poll' ? await pollOnce(sig) : await sseOnce(sig);
+        } catch (e) {
+          // `headers()` threw before the request.
+          out = { kind: 'fail', error: e instanceof UncageClientError ? e : headersError(e), transport: false };
+        }
+        if (sig.aborted) return;
+        switch (out.kind) {
+          case 'again':
+            continue;
+          case 'wait':
+            await sleep(out.ms, sig);
+            continue;
+          case 'switch':
+            mode = 'poll';
+            continue;
+          case 'fatal': {
+            setState('failed', sig);
+            const error = new UncageClientError({ code: out.error.code, message: out.error.message, ...(out.error.status !== undefined ? { status: out.error.status } : {}), terminal: true, ...(out.error.details !== undefined ? { details: out.error.details } : {}) });
+            guard(() => h.onError?.(error));
+            current = undefined;
+            return;
+          }
+          case 'fail': {
+            failures++;
+            if (mode === 'sse' && out.transport !== false) sseFailures++;
+            if (failures >= MAX_CONSECUTIVE_FAILURES) {
+              setState('offline', sig);
+              const error = new UncageClientError({
+                code: CODES.offline,
+                message: `Gave up after ${failures} consecutive failures (last: ${out.error.message})`,
+                terminal: true,
+                details: { cause: out.error.code, ...(out.error.status !== undefined ? { status: out.error.status } : {}) },
+              });
+              guard(() => h.onError?.(error));
+              current = undefined;
+              return;
+            }
+            if (transport === 'auto' && mode === 'sse' && sseFailures >= 2) mode = 'poll';
+            setState('reconnecting', sig);
+            if (!streakReported) {
+              streakReported = true;
+              const error = out.error;
+              guard(() => h.onError?.(error));
+            }
+            await sleep(backoffMs(failures), sig);
+          }
+        }
+      }
+    }
+
+    const start = () => {
+      current?.abort();
+      const ctl = new AbortController();
+      current = ctl;
+      void loop(ctl.signal);
+    };
+    const stop = () => {
+      current?.abort();
+      current = undefined;
+    };
+
+    start();
+    return {
+      close() {
+        closed = true;
+        stop();
+      },
+      pause() {
+        if (closed || state === 'paused') return;
+        stop();
+        state = 'paused';
+        guard(() => h.onState?.('paused'));
+      },
+      resume() {
+        if (closed || state !== 'paused') return;
+        start();
+      },
+      reconnect() {
+        if (closed) return;
+        progress();
+        mode = transport === 'poll' ? 'poll' : 'sse';
+        start();
+      },
+      get cursor() {
+        return cursor;
+      },
+    };
+  }
+
+  return {
+    machines: async () => field(await request('GET', '/machines'), 'machines', isArr),
+    revokeMachine: async (id) => {
+      const res = await request('POST', `/machines/${enc(id)}/revoke`);
+      await res.body?.cancel().catch(() => undefined);
+    },
+    listSessions: async () => field(await request('GET', '/sessions'), 'sessions', isArr),
+    createSession: async (r) => field(await request('POST', '/sessions', r), 'session', isObj),
+    updateSettings: async (id, settings) => field(await request('POST', `/sessions/${enc(id)}/settings`, { settings }), 'session', isObj),
+    startRun: (id, r) => {
+      const body = { ...r, idempotencyKey: r.idempotencyKey ?? randomUUID() };
+      return idempotent(async () => field(await request('POST', `/sessions/${enc(id)}/runs`, body), 'run', isObj));
+    },
+    cancelRun: async (id) => field(await request('POST', `/runs/${enc(id)}/cancel`), 'run', isObj),
+    decide: async (id, decision, machineId) =>
+      field(await request('POST', `/approvals/${enc(id)}/decision`, machineId !== undefined ? { decision, machineId } : { decision }), 'approval', isObj),
+    uploadFile,
+    fileUrl: (id, opts) => `${api}/files/${enc(id)}${opts?.inline ? '?inline=1' : ''}`,
+    pairInfo: async (p) => {
+      const q = new URLSearchParams({ challenge: p.challenge, callback: p.callback, state: p.state });
+      return (await request('GET', `/pair?${q.toString()}`)).json() as Promise<PairInfoResponse>;
+    },
+    approvePair: async (p) => ({ redirect: await field<string>(await request('POST', '/pair/approve', { challenge: p.challenge, callback: p.callback, state: p.state }), 'redirect', (v) => typeof v === 'string') }),
+    issueTicket: async () => (await request('POST', '/pair/tickets')).json() as Promise<TicketIssueResponse>,
+    siteInfo: async () => (await request('GET', '/site')).json() as Promise<SiteInfoResponse>,
+    subscribe,
+  };
 }

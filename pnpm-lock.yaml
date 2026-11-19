@@ -64,6 +64,25 @@ importers:
         specifier: workspace:^
         version: link:../hub
 
+  packages/client:
+    dependencies:
+      '@uncage/protocol':
+        specifier: workspace:^
+        version: link:../protocol
+    devDependencies:
+      '@uncage/hub':
+        specifier: workspace:^
+        version: link:../hub
+      '@uncage/testkit':
+        specifier: workspace:^
+        version: link:../testkit
+      esbuild:
+        specifier: ^0.28.2
+        version: 0.28.2
+      vitest:
+        specifier: ^5.1.0
+        version: 5.1.0(@opentelemetry/api@1.10.0)(@types/node@26.6.6)(jsdom@31.0.0)(vite@8.3.6(@types/node@26.6.6)(esbuild@0.28.2)(terser@5.51.2)(yaml@2.9.1))
+
   packages/hub:
     dependencies:
       '@uncage/protocol':

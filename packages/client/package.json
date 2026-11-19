@@ -1,7 +1,7 @@
 {
   "name": "@uncage/client",
-  "version": "0.4.0",
-  "description": "Browser transport for Uncage: REST calls and resumable SSE",
+  "version": "1.0.0-next.0",
+  "description": "Uncage 1.0 browser / React Native client: hub REST calls and a resumable session event stream (fetch-stream SSE with long-poll fallback)",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -21,7 +21,7 @@
     }
   },
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && node ../hub/scripts/check-web-entry.mjs dist/index.js",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "lint": "eslint ."
@@ -30,6 +30,8 @@
     "@uncage/protocol": "workspace:^"
   },
   "devDependencies": {
+    "@uncage/hub": "workspace:^",
+    "@uncage/testkit": "workspace:^",
     "esbuild": "^0.28.2",
     "vitest": "^5.1.0"
   },
