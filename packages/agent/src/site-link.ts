@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CapabilityManifestSchema, PROTOCOL, manifestHash, type AgentHelloRequest, type GrantStatus } from '@uncage/protocol';
+import { CapabilityManifestSchema, PROTOCOL, manifestHash, type AgentHelloRequest, type GrantStatus, type Report } from '@uncage/protocol';
 import { z } from 'zod';
 import { AuditLog, type AuditInput } from './audit.js';
 import { processCommand, type CommandDeps } from './commands.js';
@@ -54,6 +54,13 @@ export type SiteLinkOptions = {
   backoff?: { minMs: number; maxMs: number };
   /** How long the flush loop waits after the first new report, to batch. Default 20 ms. */
   flushDelayMs?: number;
+  /**
+   * Uploads of a spilled field that fail transiently (network, timeout, 5xx, 408/429) are retried with
+   * `backoff`. After `maxAttempts` failures that happened while the hub otherwise answered (a pull
+   * answered or a batch was acked since the previous failure), the field falls back inline (truncated,
+   * the run `run.incomplete`). While the hub is down entirely nothing is counted. Default 10.
+   */
+  spillRetry?: { maxAttempts: number };
   /**
    * Where a manifest the hub serves but the user has not accepted is kept (pending). Without it the
    * link never fetches the hub's manifest (`grantUpdate` only makes the guard re-read).
@@ -163,6 +170,18 @@ type Session = { pull: AbortController; flush: AbortController; pulling?: Promis
  * hash, stores it as pending in `grants`, calls `onGrantPending`, `guard.refresh` and reports the new
  * status (`POST /agent/grant`).
  */
+/** Retry state of a spool entry whose upload failed transiently. */
+type SpillRetry = {
+  failures: number;
+  /** Failures that count toward `spillRetry.maxAttempts` (the hub answered in between). */
+  counted: number;
+  /** `progress` at the previous failure. */
+  progressSeen: number;
+  nextAt: number;
+  /** Chunks the hub accepted (a retry sends only the rest). */
+  sent: Set<number>;
+};
+
 export class SiteLink {
   private readonly o: SiteLinkOptions;
   private readonly key: string;
@@ -180,6 +199,10 @@ export class SiteLink {
   private files!: HubFiles;
   /** Set while a spill is being written: later reports queue behind it, so the outbox keeps their order. */
   private spillTail: Promise<void> | undefined;
+  /** Spool entries whose upload failed transiently, by file id (in memory: a restart retries afresh). */
+  private readonly spillRetries = new Map<string, SpillRetry>();
+  /** Bumped whenever the hub answers a pull or acks a batch (the hub is up). */
+  private progress = 0;
   private audit!: AuditLog;
   private host!: RuntimeHost;
   private transport!: AgentTransport;
@@ -620,6 +643,7 @@ export class SiteLink {
         throw e;
       }
       this.attempt = 0;
+      this.progress++;
       await this.rereadChangedGrant();
       for (const cmd of commands) {
         if (signal.aborted) return;
@@ -639,12 +663,20 @@ export class SiteLink {
       if (signal.aborted) return;
       await sleep(this.flushDelayMs, signal);
       if (signal.aborted) return;
-      // Spilled fields first: a report goes out only once the files it names are on the hub.
-      await this.uploadSpills(signal);
+      // A report goes out only once the files it names are on the hub (`stopAt`); the reports before
+      // the first such one go first, then the pending uploads run.
+      const stopAt = (r: Report) => this.spool.blocks(r);
+      let batch = await this.outbox.next({ stopAt });
       if (signal.aborted) return;
+      if (batch.length === 0 && this.spool.entries().length > 0) {
+        const retryAt = await this.uploadSpills(signal);
+        if (signal.aborted) return;
+        batch = await this.outbox.next({ stopAt });
+        if (signal.aborted) return;
+        // Blocked by an upload that is backing off: wait for its retry (or a new report).
+        if (batch.length === 0 && retryAt !== undefined) await this.waitUntil(retryAt, signal);
+      }
       // [] while reports are queued means "not durable yet" (or waiting for an upload): retry after the flush delay.
-      const batch = await this.outbox.next({ stopAt: (r) => this.spool.blocks(r) });
-      if (signal.aborted) return;
       if (batch.length === 0) continue;
       let cursor: number;
       try {
@@ -667,37 +699,95 @@ export class SiteLink {
       }
       await this.outbox.ack(cursor);
       this.attempt = 0;
+      this.progress++;
     }
   }
 
   /**
-   * Uploads every spooled field (create → chunks → complete; repeats are no-ops on the hub), then
+   * Uploads every due spooled field (create → chunks → complete; repeats are no-ops on the hub), then
    * forgets it. A hub that refuses the file (`rejected`: 404 from an older hub, 413 over its
    * `maxFileBytes`) gets the field back inline in its report, which then goes the pre-files way
-   * (`Outbox.unspill`: whole, or truncated with the run `run.incomplete`). Any other failure rejects
-   * (the link reconnects and retries; the spool survives a restart).
+   * (`Outbox.unspill`: whole, or truncated with the run `run.incomplete`). A transient failure keeps
+   * the entry and backs it off (`backoff`, per entry; the other entries, the pulls and the reports
+   * before it go on); after `spillRetry.maxAttempts` counted failures it falls back like `rejected`.
+   * Only `unauthorized` and `incompatible` reject (the link's own handling). Resolves with the
+   * earliest time a backed-off entry is due, if any.
    */
-  private async uploadSpills(signal: AbortSignal): Promise<void> {
+  private async uploadSpills(signal: AbortSignal): Promise<number | undefined> {
     const { logger } = this.o;
+    const maxAttempts = this.o.spillRetry?.maxAttempts ?? 10;
+    let retryAt: number | undefined;
     for (const e of this.spool.entries()) {
-      if (signal.aborted) return;
+      if (signal.aborted) return undefined;
+      let r = this.spillRetries.get(e.fileId);
+      if (r && r.nextAt > Date.now()) {
+        retryAt = Math.min(retryAt ?? Infinity, r.nextAt);
+        continue;
+      }
       try {
-        await this.spool.upload(this.files, e, signal);
+        await this.spool.upload(this.files, e, signal, r?.sent);
       } catch (err) {
-        if (signal.aborted) return;
-        if (!(err instanceof TransportError && err.kind === 'rejected')) throw err;
-        logger.warn('the hub refused a spilled report field; sending it inline (truncated when too large)', {
-          site: this.key,
-          fileId: e.fileId,
-          bytes: e.bytes,
-          status: err.status,
-          error: shortError(err),
-        });
+        if (signal.aborted) return undefined;
+        if (err instanceof TransportError && (err.kind === 'unauthorized' || err.kind === 'incompatible')) throw err;
+        const rejected = err instanceof TransportError && err.kind === 'rejected';
+        if (!rejected) {
+          r ??= { failures: 0, counted: 0, progressSeen: this.progress, nextAt: 0, sent: new Set() };
+          this.spillRetries.set(e.fileId, r);
+          r.failures++;
+          // Counted only when the hub answered something since the previous failure: a hub that is
+          // down entirely makes the reports wait (as they always did), never truncates them.
+          if (r.progressSeen !== this.progress || r.failures === 1) r.counted++;
+          r.progressSeen = this.progress;
+          this.lastError = shortError(err);
+          if (r.counted < maxAttempts) {
+            const cap = Math.min(this.backoff.maxMs, this.backoff.minMs * 2 ** Math.min(r.failures - 1, 30));
+            r.nextAt = Date.now() + Math.random() * cap;
+            retryAt = Math.min(retryAt ?? Infinity, r.nextAt);
+            logger.warn('could not upload a spilled report field; retrying', {
+              site: this.key,
+              fileId: e.fileId,
+              attempt: r.counted,
+              delayMs: Math.round(r.nextAt - Date.now()),
+              error: this.lastError,
+            });
+            continue;
+          }
+        }
+        logger.warn(
+          rejected
+            ? 'the hub refused a spilled report field; sending it inline (truncated when too large)'
+            : 'could not upload a spilled report field after retries; sending it inline (truncated when too large)',
+          {
+            site: this.key,
+            fileId: e.fileId,
+            bytes: e.bytes,
+            ...(err instanceof TransportError && { status: err.status }),
+            error: shortError(err),
+          },
+        );
         const value = await this.spool.value(e).catch(() => null);
         await this.outbox.unspill(e.fileId, e.field, value, e.bytes);
       }
+      this.spillRetries.delete(e.fileId);
       await this.spool.remove(e);
     }
+    return retryAt;
+  }
+
+  /** Resolves at `at`, on a new report (`notify`), or when `signal` aborts. */
+  private waitUntil(at: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.wakers.delete(done);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.max(0, at - Date.now()));
+      this.wakers.add(done);
+      signal.addEventListener('abort', done, { once: true });
+    });
   }
 
   // ---- outbox wiring ---------------------------------------------------------------------------

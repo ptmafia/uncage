@@ -36,6 +36,10 @@ type TestHub = {
   reportsBody?: (b: Record<string, unknown>) => Record<string, unknown>;
   /** Answers every `/agent/files` request with this status (an older hub: 404). */
   filesStatus?: number;
+  /** Makes every `/agent/files` request fail like a network error. */
+  filesNetwork?: boolean;
+  /** With `filesStatus` / `filesNetwork`: fail only this many file requests, then pass them through. */
+  filesFailLeft?: number;
   /** Makes chunk uploads fail like a network error. */
   failChunks: boolean;
   /** HTTP status of every reports POST the hub answered. */
@@ -86,7 +90,11 @@ async function startHub(o: { maxFileBytes?: number } = {}): Promise<TestHub> {
       const path = new URL(req.url).pathname;
       th.calls.push(`${req.method} ${path}`);
       if (th.failPosts && path.endsWith('/agent/reports')) throw new TypeError('fetch failed');
-      if (th.filesStatus && path.includes('/agent/files')) return new Response('not found', { status: th.filesStatus });
+      if ((th.filesStatus || th.filesNetwork) && path.includes('/agent/files') && (th.filesFailLeft ?? 1) > 0) {
+        if (th.filesFailLeft !== undefined) th.filesFailLeft--;
+        if (th.filesNetwork) throw new TypeError('fetch failed');
+        return new Response('no', { status: th.filesStatus! });
+      }
       if (th.failChunks && path.includes('/chunks/')) throw new TypeError('fetch failed');
       if (th.postStatus && path.endsWith('/agent/reports')) {
         return Response.json({ code: 'internal', message: 'boom' }, { status: th.postStatus });
@@ -163,7 +171,7 @@ function link(
   th: TestHub,
   home: string,
   registry: RuntimeRegistry,
-  o: { guard?: GrantGuard; backoff?: { minMs: number; maxMs: number } } = {},
+  o: { guard?: GrantGuard; backoff?: { minMs: number; maxMs: number }; spillRetry?: { maxAttempts: number } } = {},
 ): SiteLink {
   const l = new SiteLink({
     site: { hubUrl: HUB_URL, token: TOKEN, transport: 'http' },
@@ -176,6 +184,7 @@ function link(
       : { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
     fetch: th.fetch,
     backoff: o.backoff ?? { minMs: 10, maxMs: 50 },
+    ...(o.spillRetry && { spillRetry: o.spillRetry }),
     flushDelayMs: 5,
   });
   closers.push(() => l.stop());
@@ -488,12 +497,13 @@ describe('SiteLink: final review fixes', () => {
   it('a 3 MiB tool output is spilled, uploaded in 3 chunks and the event keeps a preview', async () => {
     const th = await startHub();
     const size = 3 * 1024 * 1024;
-    // Every report batch that names a file is sent only once that file is ready on the hub.
+    // Every report batch that names a file is sent only after that file's `complete` (checked when
+    // the batch arrives, against the requests made so far).
     const notReady: string[] = [];
     th.reportsBody = (b) => {
       for (const r of (b.reports as Array<{ payload?: { spilled?: SpilledField[] } }>) ?? []) {
         for (const sp of r.payload?.spilled ?? []) {
-          void th.store.tx((t) => t.getFile(sp.file.fileId)).then((f) => f?.state !== 'ready' && notReady.push(sp.file.fileId));
+          if (!th.calls.includes(`POST /uncage/agent/files/${sp.file.fileId}/complete`)) notReady.push(sp.file.fileId);
         }
       }
       return b;
@@ -527,7 +537,7 @@ describe('SiteLink: final review fixes', () => {
     const spool = join(siteDir(home, siteKey(HUB_URL)), 'spool');
     const rt = bigOutput(() => 400 * 1024);
     const registry = await registryOf(rt);
-    const l1 = link(th, home, registry);
+    const l1 = link(th, home, registry, { spillRetry: { maxAttempts: 1000 } });
     await l1.start();
     const sessionId = await readySession(th);
     const runId = await startRun(th, sessionId);
@@ -570,6 +580,82 @@ describe('SiteLink: final review fixes', () => {
     expect(inline?.payload).toEqual({ toolId: 't1', output: 'o'.repeat(size) });
     await expect.poll(() => l.status().outbox.count, poll).toBe(0);
     expect(await readdir(join(siteDir(home, siteKey(HUB_URL)), 'spool'))).toEqual([]);
+  });
+
+  it('a 5xx from the file routes is retried; earlier reports and commands still flow', async () => {
+    const th = await startHub();
+    th.filesStatus = 503;
+    const size = 400 * 1024;
+    let aborted = false;
+    const rt = scripted(async function* (_input, ctx) {
+      yield { type: 'tool.started', toolId: 't1', name: 'Bash', kind: 'shell' };
+      yield { type: 'tool.completed', toolId: 't1', output: 'o'.repeat(size) };
+      await new Promise<void>((resolve) => ctx.signal.addEventListener('abort', () => resolve(), { once: true }));
+      aborted = true;
+    });
+    const l = link(th, await newHome(), await registryOf(rt), { spillRetry: { maxAttempts: 1000 } });
+    await l.start();
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    // The report before the blocked one is delivered while the upload keeps failing.
+    await expect.poll(async () => (await th.events(sessionId)).some((e) => e.type === 'tool.started'), poll).toBe(true);
+    await expect.poll(() => th.calls.filter((c) => c === 'POST /uncage/agent/files').length, poll).toBeGreaterThanOrEqual(3);
+    expect((await th.events(sessionId)).some((e) => e.type === 'tool.completed')).toBe(false);
+    // Commands still arrive: the cancel reaches the runtime.
+    await th.api('POST', `/runs/${runId}/cancel`, {});
+    await expect.poll(() => aborted, poll).toBe(true);
+    expect(l.status().state).toBe('online');
+    // The hub's file routes recover: the file is uploaded, then the blocked reports go out.
+    th.filesStatus = undefined;
+    await expect.poll(runState(th, runId), poll).toBe('cancelled');
+    const fileId = spilledOf((await th.events(sessionId)).find((e) => e.type === 'tool.completed'))![0]!.file.fileId;
+    expect(await download(th, fileId)).toBe('o'.repeat(size));
+    // Never torn down: one hello for the whole test.
+    expect(th.calls.filter((c) => c.endsWith('/agent/hello'))).toHaveLength(1);
+  });
+
+  it('a network error on the file routes is retried without reconnecting', async () => {
+    const th = await startHub();
+    th.filesNetwork = true;
+    th.filesFailLeft = 3;
+    const size = 2 * 1024 * 1024 + 5;
+    const l = link(th, await newHome(), await registryOf(bigOutput(() => size)));
+    await l.start();
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+    expect(th.filesFailLeft).toBe(0);
+    const fileId = spilledOf((await th.events(sessionId)).find((e) => e.type === 'tool.completed'))![0]!.file.fileId;
+    expect(await download(th, fileId)).toBe('o'.repeat(size));
+    expect(th.calls.filter((c) => c.endsWith('/agent/hello'))).toHaveLength(1);
+  });
+
+  it('a file route that keeps failing falls back to truncation; later reports still flow', async () => {
+    const th = await startHub();
+    th.filesStatus = 502;
+    let size = 5 * 1024 * 1024;
+    const home = await newHome();
+    const l = link(th, home, await registryOf(bigOutput(() => size)), { spillRetry: { maxAttempts: 3 } });
+    await l.start();
+    const sessionId = await readySession(th);
+    const r1 = await startRun(th, sessionId, 'k1');
+    await expect.poll(runState(th, r1), poll).toBe('incomplete');
+    const events = await th.events(sessionId);
+    expect(events.find((e) => e.type === 'tool.completed')?.payload).toEqual({
+      toolId: 't1',
+      output: '',
+      truncated: true,
+      originalBytes: expect.any(Number),
+    });
+    expect(events.find((e) => e.type === 'run.incomplete')?.payload).toMatchObject({ reason: 'outbox_overflow', outcome: 'run.completed' });
+    expect(th.calls.filter((c) => c === 'POST /uncage/agent/files').length).toBeGreaterThanOrEqual(3);
+    // A later run with a small output goes through as usual, on the same link.
+    size = 1000;
+    const r2 = await startRun(th, sessionId, 'k2');
+    await expect.poll(runState(th, r2), poll).toBe('completed');
+    await expect.poll(() => l.status().outbox.count, poll).toBe(0);
+    expect(await readdir(join(siteDir(home, siteKey(HUB_URL)), 'spool'))).toEqual([]);
+    expect(th.calls.filter((c) => c.endsWith('/agent/hello'))).toHaveLength(1);
   });
 
   it('a spilled field over the hub maxFileBytes falls back to truncation', async () => {

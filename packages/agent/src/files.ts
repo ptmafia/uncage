@@ -59,8 +59,9 @@ const NAME_BYTES = 240;
 /** A file name safe to show and write: its basename, unsafe characters stripped, at most 240 bytes. */
 export function safeAttachmentName(name: string): string {
   const base = (name.split(/[\\/]/).pop() ?? '').replace(UNSAFE_CHARS, '').replace(RESERVED_CHARS, '_').trim();
-  const cut = utf8Prefix(base, NAME_BYTES);
-  return cut === '' || /^\.+$/.test(cut) ? 'attachment' : cut;
+  // Trailing dots and spaces go too: Win32 silently drops them (`a.` would become `a`).
+  const cut = utf8Prefix(base, NAME_BYTES).replace(/[. ]+$/, '');
+  return cut === '' ? 'attachment' : cut;
 }
 
 /** The on-disk name of the `index`-th attachment: `<index>-<sanitized name>`. */
@@ -210,21 +211,24 @@ export class Spool {
     await ensureDir(dir);
     const names = await readdir(dir);
     const metas = new Set(names.filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -5)));
-    for (const n of names.sort()) {
+    const found: Array<{ e: SpoolEntry; at: number }> = [];
+    for (const n of names) {
       if (n.endsWith('.json')) {
         const id = n.slice(0, -5);
-        const e = await s.readEntry(id);
-        if (e) s.pending.set(id, e);
+        const got = await s.readEntry(id);
+        if (got) found.push(got);
         else await s.drop(id);
       } else if (!metas.has(n)) {
         // Written, but the agent stopped before the entry was recorded (its report never enqueued).
         await rm(join(dir, n), { force: true, recursive: true });
       }
     }
+    // Oldest first (the order their reports were queued in), by the data file's write time.
+    for (const { e } of found.sort((a, b) => a.at - b.at)) s.pending.set(e.fileId, e);
     return s;
   }
 
-  private async readEntry(id: string): Promise<SpoolEntry | null> {
+  private async readEntry(id: string): Promise<{ e: SpoolEntry; at: number } | null> {
     if (!FILE_ID.test(id)) return null;
     try {
       const v = JSON.parse(await readFile(join(this.dir, `${id}.json`), 'utf8')) as unknown;
@@ -232,8 +236,9 @@ export class Spool {
       const { sessionId, runId, name, mediaType, bytes, sha256, field } = v;
       if (typeof sessionId !== 'string' || typeof name !== 'string' || typeof mediaType !== 'string') return null;
       if (typeof bytes !== 'number' || typeof sha256 !== 'string' || typeof field !== 'string') return null;
-      if ((await stat(join(this.dir, id))).size !== bytes) return null;
-      return { fileId: id, sessionId, ...(typeof runId === 'string' && { runId }), name, mediaType, bytes, sha256, field };
+      const st = await stat(join(this.dir, id));
+      if (st.size !== bytes) return null;
+      return { e: { fileId: id, sessionId, ...(typeof runId === 'string' && { runId }), name, mediaType, bytes, sha256, field }, at: st.mtimeMs };
     } catch (e) {
       this.log.warn('spool: unreadable entry dropped', { fileId: id, error: errMessage(e) });
       return null;
@@ -259,12 +264,14 @@ export class Spool {
 
   /**
    * Writes each oversized field of `r` to the spool and returns `r` with previews and `spilled[]`.
-   * Rejects (nothing recorded for the failed field) when the spool cannot be written.
+   * Rejects when the spool cannot be written; then nothing stays recorded for `r` (fields already
+   * written are removed again, since the caller sends `r` as it is and no report would name them).
    */
   async spill(r: OutgoingReport): Promise<OutgoingReport> {
     if (!this.needsSpill(r) || r.kind !== 'event' || !isRecord(r.payload) || !r.sessionId) return r;
     const payload: Record<string, unknown> = { ...r.payload };
     const spilled: SpilledField[] = Array.isArray(payload.spilled) ? [...(payload.spilled as SpilledField[])] : [];
+    const written: SpoolEntry[] = [];
     for (const [field, v] of Object.entries(r.payload)) {
       if (typeof v !== 'string' || !overSpill(v)) continue;
       const data = Buffer.from(v, 'utf8');
@@ -278,8 +285,14 @@ export class Spool {
         sha256: createHash('sha256').update(data).digest('hex'),
         field,
       };
-      await this.write(e, data);
+      try {
+        await this.write(e, data);
+      } catch (err) {
+        for (const w of written) await this.remove(w).catch(() => {});
+        throw err;
+      }
       this.pending.set(e.fileId, e);
+      written.push(e);
       payload[field] = utf8Prefix(v, SPILL_PREVIEW_BYTES);
       spilled.push({ field, file: { fileId: e.fileId, name: e.name, mediaType: e.mediaType, bytes: e.bytes } });
     }
@@ -313,9 +326,16 @@ export class Spool {
 
   /**
    * Uploads an entry: create (idempotent on its id), every chunk (a replay is a no-op), complete. Safe
-   * to repeat after a restart or a failure part-way. Rejects with the hub's `TransportError`.
+   * to repeat after a restart or a failure part-way. `sent` (the caller's, kept across retries in this
+   * process) records the chunks the hub accepted, so a retry sends only the rest. Rejects with the
+   * hub's `TransportError`.
    */
-  async upload(files: Pick<HubFiles, 'create' | 'putChunk' | 'complete'>, e: SpoolEntry, signal?: AbortSignal): Promise<void> {
+  async upload(
+    files: Pick<HubFiles, 'create' | 'putChunk' | 'complete'>,
+    e: SpoolEntry,
+    signal?: AbortSignal,
+    sent: Set<number> = new Set(),
+  ): Promise<void> {
     const data = await readFile(join(this.dir, e.fileId));
     const chunks = chunkCount(e.bytes);
     await files.create(
@@ -332,7 +352,9 @@ export class Spool {
       signal,
     );
     for (let i = 0; i < chunks; i++) {
+      if (sent.has(i)) continue;
       await files.putChunk(e.fileId, i, data.subarray(i * FILE_CHUNK_BYTES, (i + 1) * FILE_CHUNK_BYTES), signal);
+      sent.add(i);
     }
     await files.complete(e.fileId, signal);
   }

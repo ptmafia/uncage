@@ -153,8 +153,12 @@ Before a report is queued, each top-level string field of an event payload over 
 routes (`POST /agent/files`, `PUT /agent/files/:id/chunks/:index` in 1 MiB chunks,
 `POST /agent/files/:id/complete`, which checks size and SHA-256), always over HTTP, also with the
 WebSocket transport. A report naming a file goes out only once that file is ready on the hub, and
-reports keep their order behind it. An upload that fails on the network or with a 5xx is retried
-after reconnecting; the spool survives a restart, and a repeated upload is a no-op on the hub. The
+reports keep their order behind it; the reports queued before it are sent meanwhile. An upload that
+fails on the network or with a 5xx (or 408/429) is retried with the link's backoff, sending only the
+chunks the hub has not accepted, without dropping the connection: commands keep arriving. After 10
+such failures while the hub otherwise answers (`spillRetry.maxAttempts`; a hub that is down entirely
+counts nothing), the field falls back inline as below (truncated when too large, the run
+`run.incomplete`). The spool survives a restart, and a repeated upload is a no-op on the hub. The
 whole value is then downloadable from the hub (`GET /api/files/:id`). Droppable incremental events
 (`message.delta`, `tool.updated`) and events without a session are never spilled.
 

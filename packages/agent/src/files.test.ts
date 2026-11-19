@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { FILE_CHUNK_BYTES, SPILL_FIELD_BYTES, SPILL_PREVIEW_BYTES, type AttachmentRef, type Report } from '@uncage/protocol';
@@ -77,6 +77,9 @@ describe('attachments', () => {
     expect(existsSync(join(root, 'escape.txt'))).toBe(false);
     expect(attachmentFileName(3, '../../x')).toBe('3-x');
     expect(attachmentFileName(1, '..')).toBe('1-attachment');
+    // Win32 drops trailing dots and spaces; they are stripped so the name on disk is the one reported.
+    expect(attachmentFileName(2, 'notes.txt. .')).toBe('2-notes.txt');
+    expect(attachmentFileName(4, ' . ')).toBe('4-attachment');
   });
 
   it('attachment with wrong sha256 fails the download and leaves no file', async () => {
@@ -176,5 +179,55 @@ describe('spill', () => {
     expect(again.entries()).toEqual([]);
     expect(again.blocks({ ...out, seq: 1 } as Report)).toBe(false);
     expect(await readdir(dir)).toEqual([]);
+  });
+
+  it('a retry sends only the chunks the hub has not accepted', async () => {
+    const spool = await Spool.open(join(await tmp(), 'spool'));
+    await spool.spill(event({ toolId: 't1', output: 'x'.repeat(FILE_CHUNK_BYTES * 2 + 1) }));
+    const [entry] = spool.entries();
+    const calls: string[] = [];
+    let failOnce = true;
+    const files = {
+      create: async () => void calls.push('create'),
+      putChunk: async (_id: string, i: number) => {
+        if (i === 1 && failOnce) {
+          failOnce = false;
+          throw new TransportError('unavailable', 'HTTP 503', { status: 503 });
+        }
+        calls.push(`chunk ${i}`);
+      },
+      complete: async () => void calls.push('complete'),
+    };
+    const sent = new Set<number>();
+    await expect(spool.upload(files, entry!, undefined, sent)).rejects.toThrow('503');
+    await spool.upload(files, entry!, undefined, sent);
+    expect(calls).toEqual(['create', 'chunk 0', 'create', 'chunk 1', 'chunk 2', 'complete']);
+  });
+
+  it('a spill that fails part-way leaves nothing behind', async () => {
+    const dir = join(await tmp(), 'spool');
+    const spool = await Spool.open(dir);
+    const big = 'y'.repeat(SPILL_FIELD_BYTES + 1);
+    const s = spool as unknown as { write: (...a: unknown[]) => Promise<void> };
+    const write = s.write.bind(spool);
+    let n = 0;
+    s.write = async (...a) => {
+      if (++n === 2) throw new Error('disk full');
+      return write(...a);
+    };
+    await expect(spool.spill(event({ toolId: 't1', output: big, error: big }))).rejects.toThrow('disk full');
+    expect(spool.entries()).toEqual([]);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it('reopened entries come back oldest first', async () => {
+    const dir = join(await tmp(), 'spool');
+    const spool = await Spool.open(dir);
+    const big = 'z'.repeat(SPILL_FIELD_BYTES + 1);
+    for (let i = 0; i < 4; i++) await spool.spill(event({ toolId: `t${i}`, output: big }));
+    const ids = spool.entries().map((e) => e.fileId);
+    // Write times in queue order, whatever the (random) ids sort as.
+    for (const [i, id] of ids.entries()) await utimes(join(dir, id), 1_000 + i, 1_000 + i);
+    expect((await Spool.open(dir)).entries().map((e) => e.fileId)).toEqual(ids);
   });
 });
