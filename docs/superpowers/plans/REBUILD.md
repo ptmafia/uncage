@@ -1,6 +1,6 @@
 # Rebuild: which phase brings each package back
 
-On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit`, (from phase 2) `agent` and (from phase 3) `runtime-claude`, `runtime-codex`, `runtime-acp` and (from phase 5) `client` and `react`. Everything else stays on disk untouched but is outside `pnpm-workspace.yaml` until its phase. Old 0.4 code stays on `main` and in history; later phases port from there.
+On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit`, (from phase 2) `agent` and (from phase 3) `runtime-claude`, `runtime-codex`, `runtime-acp` and (from phase 5) `client`, `react` and `react-ui`. Everything else stays on disk untouched but is outside `pnpm-workspace.yaml` until its phase. Old 0.4 code stays on `main` and in history; later phases port from there.
 
 | Package / app | Phase |
 | --- | --- |
@@ -13,7 +13,7 @@ On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit`, (from 
 | `packages/runtime-acp` | 3 (back on design/1.0, as above; the ACP registry, discovery and consent return with the CLI in phase 6) |
 | `packages/client` | 5 (back on design/1.0, rebuilt on the 1.0 browser API; devDepends on `@uncage/hub` and `@uncage/testkit` for its real-hub tests) |
 | `packages/react` | 5 (Task 7; back on design/1.0, rebuilt on `@uncage/client` 1.0 with `/web` and `/native` adapter subpaths; devDepends on `@uncage/hub` and `@uncage/testkit` for its real-hub tests) |
-| `packages/react-ui` | 5 (Task 8; as `react`) |
+| `packages/react-ui` | 5 (Task 8; back on design/1.0, ported onto `@uncage/react` 1.0 with the Kumi CSS kept; devDepends on `@uncage/hub` and `@uncage/testkit` for its real-hub tests and `demo`; `ConnectMachine` stays until the pairing UI, Task 9) |
 | `examples/connected-expo` | 5 |
 | `examples/connected-extension` | 5 |
 | `packages/cli` | 6 |

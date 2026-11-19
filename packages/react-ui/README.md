@@ -1,143 +1,127 @@
 # @uncage/react-ui
 
-The default Uncage chat UI for React 19: `<AgentChat>` gives you a session sidebar, runtime picker, streaming markdown, tool steps, Allow/Deny approval cards, Stop, reload-safe history, and a Claude Code–style composer (model, effort and permission-mode menus, image/file attachments by button, drag and drop or paste, browser voice input, a "N running" chip).
+The default Uncage chat UI for React 19, in the Kumi look (warm paper canvas, ink primary buttons,
+unboxed tool steps, an amber approval card): `<AgentChat>` gives you a session sidebar, the
+conversation with streaming Markdown, tool steps, Allow / Deny approval cards, Stop, and a
+Claude Code–style composer whose controls all go to the hub: model, effort, permission tier,
+attachments (button, drag and drop, paste), browser voice input and a "N running" chip.
 
-## Quick start (Next.js)
+> 1.0 is in development (`1.0.0-next`), built on [`@uncage/react`](https://www.npmjs.com/package/@uncage/react)
+> 1.0 and [`@uncage/client`](https://www.npmjs.com/package/@uncage/client). The 0.4 local-daemon
+> setup (`@uncage/server`, `uncage serve`) and device-code approval (`<ApproveDevice>`) are gone;
+> see [Changes from 0.4](#changes-from-04).
 
 ```sh
-npm i @uncage/server @uncage/react-ui @uncage/cli
-npx uncage serve --workspace /path/to/project   # keep running; needs Claude Code installed and logged in
-```
-
-```ts
-// app/api/uncage/[...path]/route.ts
-import { createUncageHandler } from '@uncage/server/proxy';
-export const runtime = 'nodejs';
-export const dynamic = 'force-dynamic';
-export const { GET, POST, PATCH } = createUncageHandler();
+npm i @uncage/react-ui @uncage/react @uncage/client
 ```
 
 ```tsx
-// app/page.tsx
 'use client';
-import { AgentChat, UncageProvider } from '@uncage/react-ui';
+import { createUncageClient } from '@uncage/client';
+import { AgentChat } from '@uncage/react-ui';
 import '@uncage/react-ui/styles.css';
+
+const client = createUncageClient({ baseUrl: '/uncage' }); // where your site mounts @uncage/hub
 
 export default function Page() {
   return (
     <div style={{ height: '100vh' }}>
-      <UncageProvider><AgentChat locale="zh-CN" /></UncageProvider>
+      <AgentChat client={client} starterPrompts={['Summarize this repo']} />
     </div>
   );
 }
 ```
 
-Then `npm run dev` and open http://localhost:3000. `npx uncage doctor` checks your setup and prints a fix for every problem.
+With `client`, the chat makes its own store with the web adapters (`webAdapters()` from
+`@uncage/react/web`: a hidden tab pauses streams, the last session and drafts are kept in
+`localStorage`, images get previews). Without it, render `<AgentChat>` inside your own
+`<UncageProvider>` (it then uses that store).
 
-## Customizing
+## Props
 
-- `locale`: `'en'` (default) or `'zh-CN'`. `theme`: `'auto'` (default), `'light'`, `'dark'`.
-- `persistSession`: `'url'` (default) keeps the open session in `?session=<id>` so a reload reopens it; `'localStorage'` keeps the URL clean; `false` leaves it to your router.
-- Restyle with the `--uncage-*` CSS variables; every class uses the `uc-` prefix.
-- Replace parts via the `components` prop, or build your own UI with the hooks in [`@uncage/react`](https://www.npmjs.com/package/@uncage/react).
-- `bypassPermissions` (no approvals) is only offered when the daemon is started with `UNCAGE_ALLOW_BYPASS=1`; choosing it asks for confirmation.
-- Attachments: images png/jpg/gif/webp (≤5 MB for Claude), text/code files and PDF (≤10 MB), 10 per message.
+| Prop | Default | |
+| --- | --- | --- |
+| `client` | — | An `@uncage/client`; or omit it inside `<UncageProvider>`. |
+| `adapters` | `webAdapters()` | Platform adapters for the chat's own store. |
+| `sessionId` | the remembered one | Open this session (follows changes of the prop). |
+| `onSessionChange(id)` | — | The open session changed (`undefined`: a new session is being started). Use it to route. |
+| `machineId` | first online computer | The computer new sessions start on (the header's picker changes it). |
+| `defaultRuntime` | first available | Runtime preselected for new sessions. |
+| `locale` | `'en'` | `'en'` or `'zh-CN'` (strings new in 1.0 are English in `zh-CN` for now). |
+| `theme` | `'auto'` | `'light'`, `'dark'` or `'auto'` (follows the OS). |
+| `sidebar`, `showTools` | `true` | Show the session list; show tool steps. |
+| `starterPrompts` | `[]` | Buttons on the empty state; one starts a session with that prompt. |
+| `components` | — | Replace `UserMessage`, `AssistantMessage`, `ToolSteps`, `ApprovalCard`, `Composer`, `EmptyState`. |
 
-## Connected Mode (users connect their own computer)
+Restyle with the `--uncage-*` CSS variables; every class uses the `uc-` prefix.
 
-When `UncageProvider`'s `baseUrl` is an [`@uncage/hub`](https://www.npmjs.com/package/@uncage/hub) (it serves `/machines`), `<AgentChat>` switches on its own:
+## What each control does
 
-- the header shows the computer the conversation runs on (online dot, name) with a picker and "Connect another computer…";
-- with no computer yet, the empty state is `<ConnectMachine>`: the install command, `uncage setup <url>`, copy buttons, an "Already use Uncage on this computer? Connect in one click" link (the hub's `uncage://connect` URL; hidden on mobile; see [One-click connect](https://uncage-dev.vercel.app/docs/guides/one-click-connect/)) and a live "Waiting for your computer…" → "Connected: <name>" (it polls every 3 s while shown);
-- while the computer is offline the composer is disabled: "Your computer is offline. Waiting for it to reconnect…" with the hint `uncage agent`.
+- **New session.** With no session open, the empty state lists the computer's runtimes. The first
+  send creates the session on that computer and runtime; the prompt and picked files move to it at
+  once (the files start uploading), and once the computer confirms the session the chosen model,
+  effort and tier are applied and the prompt is sent. While the computer confirms, the composer
+  says "Starting the session on <computer>…".
+- **Model / Effort.** Lists what the runtime reports (`capabilities.models`, `capabilities.efforts`);
+  hidden when it reports none. "Default" clears the setting. A change is `updateSettings` on the hub
+  and applies from the next run ("Applies to the next run" while one is going on).
+- **Permissions.** `Read only` (`read`), `Edit files` (`write`, the default) and `Full access`
+  (`grant`), up to the site's `maxPermission`. A tier the runtime has no exact native mode for is
+  marked **not exact**. `Full access` asks for confirmation and shows a banner while chosen. The
+  tier goes with the next run.
+- **Attach.** "+", drag and drop or paste. Files upload to the session at once (a chip with a
+  spinner, then the size; a red chip and a caption when the hub refused one, e.g. over its 25 MB
+  limit). At most 20 per message. An image-only runtime gets `accept="image/*"` and refuses other
+  files with a caption; files over the runtime's `maxBytes` are refused before upload. A runtime
+  that takes no attachments keeps "+" disabled with the reason ("Claude Code doesn't accept
+  attachments."). The sent message shows its files as download links.
+- **Send / Stop.** Enter sends, Shift+Enter is a newline, IME composition is respected. Stop cancels
+  the run on the hub. A refused send keeps the text and says why under the box.
+- **Approvals.** The amber card shows the command (or path, host, URL) and the description; Allow
+  once / Deny go to the hub, and the card becomes one line ("Allowed", "Denied — …", "Approval
+  expired") when the decision lands. Enter on the focused card allows.
+- **Tool steps.** "N steps · 12s" with a thin thread of steps, open while the run goes on. A step
+  whose output the agent spilled to a file (over 256 KB) links to it: **Full output (3.0 MB)**
+  (`client.fileUrl`, a download).
+- **Connection.** "Reconnecting…" while the stream retries; "Offline — updates are paused." (after
+  repeated failures) or "Updates stopped — …" (refused) with **Retry**.
 
-Against a local daemon (`uncage serve`, no `/machines`) nothing changes.
+**No silent downgrade.** An unavailable runtime is shown disabled with its `reason` and `hint`, and
+a session on it disables the composer with them. A computer whose OS sandbox is `weak` or `none`
+shows **Weaker isolation on this computer**; a computer that does not report its runtimes (an older
+agent) shows **Runtime status unknown** (and the agent decides). An offline computer disables the
+composer with "Your computer is offline. Waiting for it to reconnect…".
 
-`<ConnectMachine onConnected onClose />` (a dialog; `variant="inline"` to embed) and `<MachineStatus />` can be used on their own inside `UncageProvider`.
+## Building blocks
 
-`uncage setup` sends the user to your website's approval page (`/device?code=…` by default). Render it with `<ApproveDevice>`; it is presentational, the decision is made server-side with the signed-in user.
+`AgentChat`, `SessionSidebar`, `ConversationHeader`, `MessageList`, `UserMessage`,
+`AssistantMessage`, `ToolSteps`, `ApprovalCard`, `RunStatusBar`, `ConnectionBanner`, `Composer`,
+`EmptyState`, `RuntimeSelector`, `RuntimeIcon`, `MachineStatus`, `Markdown`, `UncageUIProvider`.
+Outside `<AgentChat>` they act on the store's selected session (`useSessions().select`). Model
+output is rendered as GFM Markdown with raw HTML inert, unsafe URLs dropped and remote images shown
+as links.
 
-**Security.** Approving gives a computer access to the user's account, so this page is a clickjacking and CSRF target:
+`ConnectMachine` and `CopyCommand` remain from 0.4 and are replaced by the 1.0 pairing UI.
 
-- serve it only on your website's own origin, behind the user's normal signed-in session;
-- refuse framing: `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`;
-- record the decision with a CSRF-protected POST (Next.js Server Actions are POST-only and check `Origin` against the host; a hand-written route handler needs its own Origin check or CSRF token plus `SameSite` cookies). Never approve from a GET or from the link alone.
+## Demo
 
-A Next.js example:
+`pnpm --filter @uncage/react-ui build && pnpm --filter @uncage/react-ui demo` serves `<AgentChat>`
+against a real in-process hub (PGlite) and a scripted agent from `@uncage/testkit` on one origin.
 
-```ts
-// next.config.ts — the approval page may never be framed
-import type { NextConfig } from 'next';
-const config: NextConfig = {
-  async headers() {
-    return [
-      {
-        source: '/device',
-        headers: [
-          { key: 'Content-Security-Policy', value: "frame-ancestors 'none'" },
-          { key: 'X-Frame-Options', value: 'DENY' },
-        ],
-      },
-    ];
-  },
-};
-export default config;
-// (or in middleware.ts: for '/device', set the same two headers on NextResponse.next())
-```
+## Changes from 0.4
 
-```tsx
-// app/device/page.tsx (server component)
-import { hub, currentUser } from '@/lib/uncage'; // your createHub(...) instance and auth
-import { ApprovePage } from './approve-page';
-
-export default async function Page({ searchParams }: { searchParams: Promise<{ code?: string }> }) {
-  const { code = '' } = await searchParams;
-  const user = await currentUser();
-  const lookup = await hub.lookupDevice(code, user); // { name?, os?, repairsMachine } | null
-  return <ApprovePage code={code} lookup={lookup} />;
-}
-
-// app/device/actions.ts — a Server Action: POST with Next.js's built-in Origin (CSRF) check
-'use server';
-import { hub, currentUser } from '@/lib/uncage';
-export async function decide(code: string, approve: boolean) {
-  const user = await currentUser(); // must be the signed-in user of this website; reject otherwise
-  try {
-    return { result: await (approve ? hub.approveDevice(code, user) : hub.denyDevice(code, user)) }; // 'ok' | 'not_found' | 'expired'
-  } catch (e) {
-    const err = e as { code?: string; message?: string };
-    return { error: { code: err.code ?? 'internal_error', message: err.message ?? 'Failed' } }; // e.g. rate_limited
-  }
-}
-
-// app/device/approve-page.tsx
-'use client';
-import { useState } from 'react';
-import { ApproveDevice, type ApproveDeviceProps, type ApproveDeviceState } from '@uncage/react-ui';
-import '@uncage/react-ui/styles.css';
-import { decide } from './actions';
-
-export function ApprovePage({ code, lookup }: Pick<ApproveDeviceProps, 'code' | 'lookup'>) {
-  const [state, setState] = useState<ApproveDeviceState>('idle');
-  const [error, setError] = useState<ApproveDeviceProps['error']>();
-  const act = async (approve: boolean) => {
-    setState(approve ? 'approving' : 'denying');
-    setError(undefined);
-    const r = await decide(code, approve);
-    if (r.error) {
-      setState('idle'); // buttons stay enabled for a retry
-      setError(r.error as ApproveDeviceProps['error']);
-    } else {
-      setState(r.result === 'ok' ? (approve ? 'approved' : 'denied') : r.result!);
-    }
-  };
-  return <ApproveDevice code={code} lookup={lookup} state={state} error={error} locale="zh-CN"
-    onApprove={() => void act(true)} onDeny={() => void act(false)} />;
-}
-```
-
-Errors such as `machine_offline`, `machine_not_found` and `rate_limited` are shown in the UI language. Wording: the background process on the user's computer (`uncage agent`) is always "the agent" in English and "守护进程" in Chinese; the machine is "computer" / "电脑".
+- Built on `@uncage/react` 1.0: `<AgentChat client>` (or inside `<UncageProvider>`), sessions run on
+  a computer and runtime; the last session is remembered through the storage adapter
+  (`persistSession` is gone).
+- Permission modes (`default` / `acceptEdits` / `plan` / `bypassPermissions`) became the three tiers
+  `read` / `write` / `grant`; `UNCAGE_ALLOW_BYPASS` is gone.
+- Removed: `<ApproveDevice>` (computers pair instead of approving a device code),
+  `<AgentOutdatedNotice>`, the local-daemon mode. Component props take 1.0 items
+  (`UserMessageItem`, `AssistantMessageItem`, `ToolItem`, `ApprovalItem` from `@uncage/react`).
+- New: "Full output" links for spilled tool output, "not exact" tiers, "Weaker isolation on this
+  computer", "Runtime status unknown", Retry on a stopped stream.
 
 ---
 
-Part of **Uncage** — bring Claude Code (and Codex) into your own app with approvals, streaming and a ready-made UI. Start with [`@uncage/react-ui`](https://www.npmjs.com/package/@uncage/react-ui) for the 5-minute setup. MIT licensed.
+Part of **Uncage** — bring Claude Code (and Codex) into your own app with approvals, streaming and
+a ready-made UI. MIT licensed.

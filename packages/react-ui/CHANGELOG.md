@@ -1,5 +1,15 @@
 # @uncage/react-ui
 
+## 1.0.0-next.0 (unreleased)
+
+### Major Changes
+
+- Ported onto `@uncage/react` 1.0 with the 0.4 components, CSS and Kumi look kept. `<AgentChat client? adapters? sessionId? onSessionChange? machineId? defaultRuntime? …>`: its own store with the web adapters when given a `client`, else the enclosing `<UncageProvider>`'s.
+- Composer controls go to the hub: model and effort (`capabilities.models` / `efforts`, "Default" clears, `updateSettings`), permission tier `read` / `write` / `grant` capped by the site's `maxPermission` (inexact mappings marked "not exact", `grant` confirmed), attachments uploaded at once (picker, drop, paste; screened by the runtime's `attachments` capability; disabled with the reason when it takes none), Send / Stop. A new session takes the prompt, files, model, effort and tier chosen before it existed.
+- Tool steps link spilled output ("Full output (N MB)", `client.fileUrl`); approval cards Allow / Deny through the hub and resolve to one line; sent files are download links.
+- No silent downgrade: unavailable runtimes disabled with `reason` / `hint`, "Weaker isolation on this computer" for a `weak` / `none` OS sandbox, "Runtime status unknown" for a computer that does not report runtimes, offline computer disables the composer; the connection banner offers Retry when the stream is offline or failed.
+- Removed (0.4 only): `ApproveDevice`, `AgentOutdatedNotice`, `persistSession`, the local-daemon mode and permission modes.
+
 ## 0.4.0
 
 ### Minor Changes
