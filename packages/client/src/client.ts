@@ -278,6 +278,17 @@ async function field<T>(res: Response, key: string, ok: (v: unknown) => boolean)
   if (!ok(v)) throw invalidResponse(`no \`${key}\``);
   return v as T;
 }
+/** A 2xx JSON object body; anything else is `invalid_response`. */
+async function json<T>(res: Response): Promise<T> {
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    throw invalidResponse('not JSON');
+  }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) throw invalidResponse('not an object');
+  return body as T;
+}
 const isObj = (v: unknown) => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isArr = (v: unknown) => Array.isArray(v);
 
@@ -418,7 +429,9 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
       sseFailures = 0;
       streakReported = false;
     };
-    const deliver = (data: string): boolean => {
+    const deliver = (data: string, sig: AbortSignal): boolean => {
+      // close()/pause() (possibly from inside a handler) stop delivery at once: the cursor then covers delivered events only.
+      if (sig.aborted || closed) return false;
       const e = safeJson(data);
       if (!isHubEvent(e)) {
         if (!warned) {
@@ -473,7 +486,8 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
           if (Date.now() - opened >= MIN_ROUND_MS) progress();
         };
         for await (const frame of readSSE(body, ctl.signal, onChunk)) {
-          if (deliver(frame.data)) {
+          if (sig.aborted || closed) break;
+          if (deliver(frame.data, sig)) {
             fresh = true;
             progress();
           }
@@ -516,7 +530,10 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
         setState('polling', sig);
         progress();
         let fresh = false;
-        for (const e of events) if (deliver(JSON.stringify(e))) fresh = true;
+        for (const e of events) {
+          if (sig.aborted || closed) return { kind: 'again' };
+          if (deliver(JSON.stringify(e), sig)) fresh = true;
+        }
         // A hub that ignores `wait` answers an empty poll at once: pace it.
         const elapsed = Date.now() - started;
         if (!fresh && elapsed < MIN_ROUND_MS) return { kind: 'wait', ms: MIN_ROUND_MS - elapsed };
@@ -604,13 +621,17 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
         stop();
       },
       pause() {
-        if (closed || state === 'paused') return;
+        // A terminal state stays terminal until reconnect().
+        if (closed || state === 'paused' || state === 'failed' || state === 'offline') return;
         stop();
         state = 'paused';
         guard(() => h.onState?.('paused'));
       },
       resume() {
         if (closed || state !== 'paused') return;
+        // A pause is not evidence about the platform: try SSE again unless the caller chose polling.
+        if (transport !== 'poll') mode = 'sse';
+        sseFailures = 0;
         start();
       },
       reconnect() {
@@ -645,11 +666,11 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
     fileUrl: (id, opts) => `${api}/files/${enc(id)}${opts?.inline ? '?inline=1' : ''}`,
     pairInfo: async (p) => {
       const q = new URLSearchParams({ challenge: p.challenge, callback: p.callback, state: p.state });
-      return (await request('GET', `/pair?${q.toString()}`)).json() as Promise<PairInfoResponse>;
+      return json<PairInfoResponse>(await request('GET', `/pair?${q.toString()}`));
     },
     approvePair: async (p) => ({ redirect: await field<string>(await request('POST', '/pair/approve', { challenge: p.challenge, callback: p.callback, state: p.state }), 'redirect', (v) => typeof v === 'string') }),
-    issueTicket: async () => (await request('POST', '/pair/tickets')).json() as Promise<TicketIssueResponse>,
-    siteInfo: async () => (await request('GET', '/site')).json() as Promise<SiteInfoResponse>,
+    issueTicket: async () => json<TicketIssueResponse>(await request('POST', '/pair/tickets')),
+    siteInfo: async () => json<SiteInfoResponse>(await request('GET', '/site')),
     subscribe,
   };
 }

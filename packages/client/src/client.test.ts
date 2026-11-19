@@ -514,6 +514,83 @@ describe('subscribe (fake hub)', () => {
     expect(g.calls).toHaveLength(n);
   });
 
+  describe('close()/pause() inside onEvent stop delivery at once', () => {
+    const three = () => [ev(1), ev(2), ev(3)];
+    const sseChunk = () => sseResponse(three().map(frame).join(''));
+    const pollBatch = () => json({ events: three() });
+    const paths = [
+      ['SSE', 'sse', sseChunk],
+      ['long-poll', 'poll', pollBatch],
+    ] as const;
+
+    for (const [name, transport, first] of paths) {
+      it(`close() at seq 1 delivers nothing more (${name})`, async () => {
+        const g = fakeFetch((_c, i) => (i === 0 ? first() : transport === 'poll' ? new Promise<Response>(() => undefined) : sseResponse(pushStream().stream)));
+        const seen: number[] = [];
+        const states: ConnectionState[] = [];
+        const sub: ReturnType<ReturnType<typeof createUncageClient>['subscribe']> = createUncageClient({ baseUrl: BASE, fetch: g.fetch, transport }).subscribe('ses_1', {
+          onEvent: (e) => {
+            seen.push(e.seq);
+            sub.close();
+          },
+          onState: (s) => void states.push(s),
+        });
+        await vi.waitFor(() => expect(seen).toEqual([1]));
+        await new Promise((r) => setTimeout(r, 50));
+        expect(seen).toEqual([1]);
+        expect(sub.cursor).toBe(1);
+        expect(states).not.toContain('paused');
+        const n = g.calls.length;
+        await new Promise((r) => setTimeout(r, 30));
+        expect(g.calls).toHaveLength(n);
+      });
+
+      it(`pause() at seq 2 keeps the cursor at 2 and resume() continues at 3 (${name})`, async () => {
+        const g = fakeFetch((_c, i) => (i === 0 ? first() : transport === 'poll' ? json({ events: three() }) : sseResponse(sseChunk().body!)));
+        const seen: number[] = [];
+        const states: ConnectionState[] = [];
+        const sub: ReturnType<ReturnType<typeof createUncageClient>['subscribe']> = createUncageClient({ baseUrl: BASE, fetch: g.fetch, transport }).subscribe('ses_1', {
+          onEvent: (e) => {
+            seen.push(e.seq);
+            if (e.seq === 2) sub.pause();
+          },
+          onState: (s) => void states.push(s),
+        });
+        await vi.waitFor(() => expect(states.at(-1)).toBe('paused'));
+        await new Promise((r) => setTimeout(r, 50));
+        expect(seen).toEqual([1, 2]);
+        expect(sub.cursor).toBe(2);
+        const n = g.calls.length;
+        expect(n).toBe(1);
+        sub.resume();
+        await vi.waitFor(() => expect(seen).toEqual([1, 2, 3]));
+        expect(sub.cursor).toBe(3);
+        expect(g.calls[1]!.url.searchParams.get('after')).toBe('2');
+        sub.close();
+      });
+    }
+  });
+
+  it('pause() does not revive a terminal failed subscription', async () => {
+    const g = fakeFetch(() => json({ code: 'not_found', message: 'no' }, 404));
+    const r = collect();
+    const sub = createUncageClient({ baseUrl: BASE, fetch: g.fetch }).subscribe('ses_1', r.h);
+    await vi.waitFor(() => expect(r.states.at(-1)).toBe('failed'));
+    sub.pause();
+    sub.resume();
+    await new Promise((res) => setTimeout(res, 30));
+    expect(r.states.at(-1)).toBe('failed');
+    expect(g.calls).toHaveLength(1);
+  });
+
+  it('pairInfo, issueTicket and siteInfo map a non-JSON 2xx to invalid_response', async () => {
+    const c = createUncageClient({ baseUrl: BASE, fetch: fakeFetch(() => new Response('<html>', { status: 200 })).fetch });
+    const bad = { code: 'invalid_response' };
+    await expect(c.pairInfo({ challenge: 'c', callback: 'http://x', state: 's' })).rejects.toMatchObject(bad);
+    await expect(c.issueTicket()).rejects.toMatchObject(bad);
+    await expect(c.siteInfo()).rejects.toMatchObject(bad);
+  });
+
   it('a throwing headers() counts as a failure and is retried', async () => {
     vi.useFakeTimers();
     let fail = true;
