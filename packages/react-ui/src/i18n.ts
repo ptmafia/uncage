@@ -169,11 +169,10 @@ const en = {
   retry: 'Retry',
   // Computers
   connectTitle: 'Connect your computer',
-  connectSubtitle: 'Run one command on the computer you want to connect. It shows up here as soon as the agent is online.',
-  connectOneCommand: 'Run this command on your computer',
-  connectOneCommandNote:
-    'It checks the computer and asks before installing anything it needs (Node.js 22, the Uncage CLI). Then it opens a browser to sign in and keeps the agent running in the background.',
-  connectAlreadyInstalled: 'Already have the CLI?',
+  connectSubtitle: 'Run one command on the computer you want to use. This site opens in its browser to confirm, and the computer asks you before anything runs.',
+  connectOneCommand: 'Run this on your computer',
+  connectOneCommandNote: 'Needs the Uncage CLI on that computer. You confirm in the browser it opens, signed in as you.',
+  connectInstallFirst: 'No Uncage CLI there yet? Install it first:',
   connectOneClick: 'Already use Uncage on this computer? Connect in one click',
   connectOneClickHint: 'Your browser will ask to open Uncage.',
   osTabs: 'Operating system',
@@ -184,12 +183,66 @@ const en = {
   copied: 'Copied',
   copyFailed: 'Copy failed — select the text',
   copyCommand: (cmd: string) => `Copy command: ${cmd}`,
-  loadingCommands: 'Loading commands…',
+  loadingCommands: 'Loading the command…',
   waitingForComputer: 'Waiting for your computer…',
   computerConnected: (name: string) => `Connected: ${name}`,
-  noBrowserTitle: "That computer can't open a browser?",
-  noBrowserBody:
-    'Run this instead. It prints a link and a code: open the link on any device where you are signed in to this site, then confirm the code.',
+  noBrowserTitle: 'That computer has no browser (SSH server, CI, WSL)?',
+  // Headless (ticket)
+  headlessTitle: 'Connect a headless computer',
+  headlessBody: "For an SSH server, a CI runner, WSL or a remote dev machine that can't open a browser. You get a one-time command to run there.",
+  headlessRun: 'Run this on the headless computer:',
+  headlessExpiresIn: (left: string) => `Expires in ${left}`,
+  headlessSingleUse: 'Works once.',
+  headlessWaiting: 'Waiting for the computer…',
+  headlessExpired: 'This command expired without being used. Nothing was connected.',
+  headlessNew: 'Create a new command',
+  headlessFailed: (msg: string) => `Couldn't create a command: ${msg}`,
+  newMachineTitle: 'New computer connected',
+  newMachineLine: (parts: string) => `${parts} connected just now.`,
+  notYou: 'Not you?',
+  disconnect: 'Disconnect',
+  disconnecting: 'Disconnecting…',
+  disconnected: (name: string) => `${name} was disconnected. Its access to this site has ended.`,
+  disconnectFailed: (msg: string) => `Couldn't disconnect: ${msg}`,
+  // Pair page
+  pairTitle: 'Connect this computer',
+  pairIntro: 'The computer that opened this page asks to connect to',
+  pairSignedInAs: (who: string) => `Signed in as ${who}`,
+  pairSwitch: 'Switch account',
+  pairSignIn: 'Sign in',
+  pairLoading: 'Checking the request…',
+  pairAllowTitle: 'What this site can ask the computer to do',
+  pairFiles: 'Files',
+  pairFilesWorkspace: 'Its own workspace folder',
+  pairNetwork: 'Network',
+  pairNetworkNone: 'No network access',
+  pairShell: 'Shell',
+  pairShellNone: 'No shell commands',
+  pairShellWorkspace: 'Inside its workspace folder',
+  pairTools: 'Site tools',
+  pairSkills: 'Skills',
+  pairNone: 'None',
+  pairMaxPermission: 'At most',
+  pairConfirmNote: 'The computer shows this list again and asks you to confirm before anything runs.',
+  pairConnect: 'Connect this computer',
+  pairApproved: 'Approved. Finishing on your computer…',
+  pairCancelled: 'Nothing was connected. You can close this tab; stop the command on the computer with Ctrl+C.',
+  // Machine list
+  machinesTitle: 'Your computers',
+  noMachines: 'No computers connected yet.',
+  machineGone: 'That computer is no longer connected to your account.',
+  viaLoopback: 'Connected from its browser',
+  viaTicket: 'Connected with a ticket',
+  via: (v: string) => `Connected via ${v}`,
+  machineAdded: (date: string) => `Added ${date}`,
+  grantAccepted: 'Access confirmed',
+  grantPending: 'Waiting for confirmation',
+  grantPendingHint: (origin: string) => `This site asks for more access. Run \`uncage sites accept ${origin}\` on this computer to confirm it.`,
+  grantNone: 'Not confirmed yet',
+  grantNoneHint: "The computer hasn't confirmed this site's access yet.",
+  runtimesLabel: 'Runtimes',
+  disconnectConfirm: (name: string) => `Disconnect ${name}?`,
+  disconnectConfirmBody: 'It loses access to this site at once. To use it again, connect it again.',
   done: 'Done',
   machineLabel: 'Computer',
   machinePicker: 'Choose a computer',
@@ -312,11 +365,10 @@ const zhCN: Strings = {
   dismiss: '关闭',
   retry: '重试',
   connectTitle: '连接你的电脑',
-  connectSubtitle: '在要连接的电脑上运行一条命令。守护进程一上线，这里就会自动识别。',
+  connectSubtitle: '在要使用的电脑上运行一条命令。它会在浏览器里打开本网站让你确认，电脑在执行任何操作前也会先征求你的同意。',
   connectOneCommand: '在你的电脑上运行这条命令',
-  connectOneCommandNote:
-    '它会先检查这台电脑，安装所需的东西（Node.js 22、Uncage CLI）之前都会先征求你的同意；然后打开浏览器登录，并在后台保持守护进程运行。',
-  connectAlreadyInstalled: '已经装好 CLI？',
+  connectOneCommandNote: '需要那台电脑上已装有 Uncage CLI。在它打开的浏览器里以你的账号确认即可。',
+  connectInstallFirst: '那台电脑还没有 Uncage CLI？先安装：',
   connectOneClick: '这台电脑已在使用 Uncage？一键连接',
   connectOneClickHint: '浏览器会询问是否打开 Uncage。',
   osTabs: '操作系统',
@@ -328,8 +380,7 @@ const zhCN: Strings = {
   loadingCommands: '正在获取命令…',
   waitingForComputer: '等待你的电脑上线…',
   computerConnected: (name: string) => `已连接：${name}`,
-  noBrowserTitle: '那台电脑打不开浏览器？',
-  noBrowserBody: '改用下面这条命令。它会打印一个链接和一个验证码：在任意已登录本网站的设备上打开链接，确认验证码即可。',
+  noBrowserTitle: '那台电脑没有浏览器（SSH 服务器、CI、WSL）？',
   done: '完成',
   machineLabel: '电脑',
   machinePicker: '选择电脑',
@@ -364,4 +415,13 @@ export function errorText(t: Strings, err: { code: string; message: string; stat
   // `unauthorized` is "signed out" only as a 401; a 403 (e.g. a cross-origin refusal) says what it is.
   if (err.code === 'unauthorized' && err.status !== undefined && err.status !== 401) return { message: err.message };
   return { message: t.errors[err.code] ?? err.message };
+}
+
+/** The user-facing text of anything thrown: an `UncageClientError` by its code, else its message. */
+export function errorMessage(t: Strings, e: unknown): string {
+  const err = e as { code?: unknown; message?: unknown; status?: unknown } | null;
+  if (err && typeof err.code === 'string') {
+    return errorText(t, { code: err.code, message: typeof err.message === 'string' ? err.message : '', ...(typeof err.status === 'number' ? { status: err.status } : {}) }).message;
+  }
+  return err && typeof err.message === 'string' ? err.message : String(e);
 }

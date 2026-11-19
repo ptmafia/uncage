@@ -1,7 +1,8 @@
 import { weakerIsolation } from '@uncage/protocol';
 import { ShieldAlert } from 'lucide-react';
-import type { JSX } from 'react';
+import { useState, type JSX } from 'react';
 import { useChatController, useRuntimeInfo, useSessionInfo, useTarget, useUi } from '../context.js';
+import { ConnectMachine } from './ConnectMachine.js';
 import { MachineStatus } from './MachineStatus.js';
 import { RuntimeIcon } from './RuntimeIcon.js';
 import { iconOf } from './RuntimeSelector.js';
@@ -13,7 +14,8 @@ import { iconOf } from './RuntimeSelector.js';
  */
 export function ConversationHeader(): JSX.Element | null {
   const { t } = useUi();
-  const { sessionId, setMachineId, startNewSession } = useChatController();
+  const { sessionId, setMachineId, startNewSession, install } = useChatController();
+  const [connecting, setConnecting] = useState(false);
   const session = useSessionInfo(sessionId);
   const { machineId, runtimeId } = useTarget();
   const { machine, runtime, reported, name } = useRuntimeInfo(machineId, runtimeId);
@@ -53,8 +55,20 @@ export function ConversationHeader(): JSX.Element | null {
             // Another computer for an open session: start a new one there.
             if (showSession && m.id !== machineId) startNewSession();
           }}
+          onConnect={() => setConnecting(true)}
         />
       </div>
+      {connecting && (
+        <ConnectMachine
+          variant="dialog"
+          {...(install ? { install } : {})}
+          onClose={() => setConnecting(false)}
+          onConnected={(m) => {
+            setMachineId(m.id);
+            if (showSession) startNewSession();
+          }}
+        />
+      )}
     </header>
   );
 }

@@ -1,7 +1,5 @@
 import {
   activeRun,
-  UncageProvider,
-  UncageStoreContext,
   useMachines,
   useSession,
   useSessions,
@@ -13,19 +11,20 @@ import {
   type UncageClientError,
   type UncageStore,
 } from '@uncage/react';
-import { webAdapters } from '@uncage/react/web';
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { ChatControllerContext, cx, UncageUIProvider, useUi, type ChatComponents, type ChatController, type DraftFile, type NewSessionDraft, type SessionStart } from '../context.js';
 import type { Locale } from '../i18n.js';
 import { BypassBanner } from './BypassBanner.js';
 import { Composer as DefaultComposer } from './Composer.js';
 import { ConnectionBanner } from './ConnectionBanner.js';
+import type { InstallCommands } from './ConnectMachine.js';
 import { ConversationHeader } from './ConversationHeader.js';
 import { EmptyState as DefaultEmptyState } from './EmptyState.js';
 import { MessageList } from './MessageList.js';
 import { RunStatusBar } from './RunStatusBar.js';
 import { pickRuntime } from './RuntimeSelector.js';
 import { SessionSidebar } from './SessionSidebar.js';
+import { WithStore } from './with-store.js';
 
 export interface AgentChatProps {
   /**
@@ -58,6 +57,11 @@ export interface AgentChatProps {
   starterPrompts?: string[];
   /** Show tool steps between messages (default `true`). */
   showTools?: boolean;
+  /**
+   * The site's installer commands, shown in "Connect your computer" for a computer without the
+   * Uncage CLI (the connect command `uncage connect <site>` is always shown).
+   */
+  install?: InstallCommands;
   /** Replace any of the default building blocks. */
   components?: Partial<ChatComponents>;
   className?: string;
@@ -417,9 +421,10 @@ interface LayoutProps {
   defaultRuntime?: string;
   sessionStartTimeoutMs: number;
   starterPrompts: string[];
+  install?: InstallCommands;
 }
 
-function ChatLayout({ sidebar, theme, className, sessionId: wanted, onSessionChange, machineId: preferredMachine, defaultRuntime, sessionStartTimeoutMs, starterPrompts }: LayoutProps): JSX.Element {
+function ChatLayout({ sidebar, theme, className, sessionId: wanted, onSessionChange, machineId: preferredMachine, defaultRuntime, sessionStartTimeoutMs, starterPrompts, install }: LayoutProps): JSX.Element {
   const { locale, components } = useUi();
   const store = useUncageStore();
   const { machines } = useMachines({ poll: MACHINES_POLL_MS });
@@ -469,8 +474,9 @@ function ChatLayout({ sidebar, theme, className, sessionId: wanted, onSessionCha
       newDraft,
       ...(sessionStart ? { sessionStart } : {}),
       background,
+      ...(install ? { install } : {}),
     }),
-    [open, machine, runtimeId, starterPrompts, store, newDraft, sessionStart, background],
+    [open, machine, runtimeId, starterPrompts, store, newDraft, sessionStart, background, install],
   );
 
   const { items, runs } = useSession(open);
@@ -508,21 +514,6 @@ function ChatLayout({ sidebar, theme, className, sessionId: wanted, onSessionCha
 
 const NO_PROMPTS: string[] = [];
 
-/** `client` given: the chat's own store; else the surrounding `<UncageProvider>`'s. */
-function WithStore({ client, adapters, children }: { client?: UncageClient; adapters?: StoreAdapters; children: JSX.Element }): JSX.Element {
-  const outer = useContext(UncageStoreContext);
-  const [own] = useState(() => (client ? { client, adapters: adapters ?? webAdapters() } : undefined));
-  if (own) {
-    return (
-      <UncageProvider client={own.client} adapters={own.adapters}>
-        {children}
-      </UncageProvider>
-    );
-  }
-  if (!outer) throw new Error('<AgentChat> needs a `client` prop or an enclosing <UncageProvider>.');
-  return children;
-}
-
 /**
  * The default Uncage chat: session sidebar, conversation column (max 720px) and a pinned
  * Claude Code–style composer, styled after Kumi. Import `@uncage/react-ui/styles.css` once.
@@ -542,10 +533,11 @@ export function AgentChat({
   starterPrompts,
   showTools = true,
   components,
+  install,
   className,
 }: AgentChatProps): JSX.Element {
   return (
-    <WithStore {...(client ? { client } : {})} {...(adapters ? { adapters } : {})}>
+    <WithStore name="AgentChat" {...(client ? { client } : {})} {...(adapters ? { adapters } : {})}>
       <UncageUIProvider locale={locale} showTools={showTools} {...(components ? { components } : {})}>
         <ChatLayout
           sidebar={sidebar}
@@ -556,6 +548,7 @@ export function AgentChat({
           {...(onSessionChange ? { onSessionChange } : {})}
           {...(machineId !== undefined ? { machineId } : {})}
           {...(defaultRuntime !== undefined ? { defaultRuntime } : {})}
+          {...(install ? { install } : {})}
           {...(className !== undefined ? { className } : {})}
         />
       </UncageUIProvider>

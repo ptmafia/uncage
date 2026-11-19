@@ -113,6 +113,8 @@ export interface ChatController {
   sessionStart?: SessionStart;
   /** Sessions followed in the background while their run goes on (the "N running" chip). */
   background: string[];
+  /** The site's installer commands for "Connect your computer" (`<AgentChat install>`). */
+  install?: { install: string; windows?: string; connectUrl?: string };
 }
 
 export const ChatControllerContext = createContext<ChatController | null>(null);

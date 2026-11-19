@@ -1,22 +1,25 @@
-import { useMachines, type MachineView } from '@uncage/react';
+import { useMachines, useStoreSelector, useUncageStore, type MachineView } from '@uncage/react';
 import { CheckCircle2, ChevronRight, Laptop } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type JSX, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { cx, useUi } from '../context.js';
+import { ConnectHeadless } from './ConnectHeadless.js';
 import { CopyCommand } from './CopyCommand.js';
 
 /** How often the dialog checks whether the computer came online. */
 export const CONNECT_POLL_MS = 3000;
 
-/** The site's setup commands (`install`: macOS / Linux installer, `windows`, `setup`: `uncage setup <url>`). */
+/**
+ * The site's installer for a computer without the Uncage CLI (`install`: macOS / Linux, `windows`),
+ * and an optional one-click `uncage://connect?…` link for a computer that has it.
+ */
 export interface InstallCommands {
   install: string;
   windows?: string;
-  setup: string;
   connectUrl?: string;
 }
 
 export interface ConnectMachineProps {
-  /** The commands to show; until given, "Loading commands…". (Pairing by ticket replaces this in Task 9.) */
+  /** The site's installer commands (optional: the connect command needs the CLI already installed). */
   install?: InstallCommands;
   /**
    * `'dialog'` (default): a modal with Cancel (Esc and a backdrop click also close it).
@@ -53,17 +56,22 @@ function detectMobile(nav: { userAgent?: string; platform?: string; userAgentDat
 }
 
 /**
- * "Connect your computer": the one command to run on the computer (the site's checking installer:
- * `install.sh` on macOS / Linux, `install.ps1` on Windows, in OS tabs that start on the detected OS),
- * with a copy button, a secondary `uncage setup <url>` for a computer that already has the CLI, and
- * a live status row that switches from
- * "Waiting for your computer…" to "Connected: <name>" once a computer comes online. Polls the
- * hub every 3 s while shown and the page is visible. Mount it only while it should be visible
- * (unmounting stops the polling). Connected mode only (needs an Uncage hub).
+ * "Connect your computer" (spec §6.5): the command to run on the computer, `uncage connect <site>`
+ * (the site's origin from `GET /site`), which opens this site's pair page in that computer's
+ * browser; optionally the site's installer (OS tabs, starting on the detected OS) and a one-click
+ * `uncage://connect` link. A live row switches from "Waiting for your computer…" to "Connected:
+ * <name>" once a computer comes online (polls every 3 s while shown). "That computer has no
+ * browser?" opens `<ConnectHeadless>` (one-time ticket). Needs an `<UncageProvider>` (or
+ * `<AgentChat>`).
  */
 export function ConnectMachine({ variant = 'dialog', install, onClose, onConnected, className }: ConnectMachineProps): JSX.Element {
   const { t, locale } = useUi();
   const { machines, loaded } = useMachines({ poll: CONNECT_POLL_MS });
+  const store = useUncageStore();
+  const origin = useStoreSelector((s) => s.site?.origin);
+  useEffect(() => {
+    if (store.getState().site === undefined) void store.actions.loadSite();
+  }, [store]);
   const id = useId();
   const [tab, setTab] = useState<'unix' | 'windows'>('unix');
   // After mount, not in the initializer: the server render (and hydration) must match, and Node has a
@@ -177,36 +185,7 @@ export function ConnectMachine({ variant = 'dialog', install, onClose, onConnect
         <div className="uc-connect-step">
           <div className="uc-connect-step-body">
             <h3 className="uc-connect-step-title">{t.connectOneCommand}</h3>
-            <div className="uc-tabs" role="tablist" aria-label={t.osTabs}>
-              {(['unix', 'windows'] as const).map((k) => (
-                <button
-                  key={k}
-                  id={`${id}-tab-${k}`}
-                  type="button"
-                  role="tab"
-                  className="uc-tab"
-                  aria-selected={tab === k}
-                  aria-controls={`${id}-panel`}
-                  tabIndex={tab === k ? 0 : -1}
-                  onClick={() => setTab(k)}
-                  onKeyDown={onTabKey}
-                >
-                  {k === 'unix' ? t.osUnix : t.osWindows}
-                </button>
-              ))}
-            </div>
-            <div id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-tab-${tab}`} className="uc-tabpanel">
-              {!install ? (
-                <p className="uc-connect-muted">{t.loadingCommands}</p>
-              ) : tab === 'unix' ? (
-                <CopyCommand command={install.install} />
-              ) : install.windows ? (
-                <CopyCommand command={install.windows} />
-              ) : (
-                // A custom client without a Windows installer: the site's choice, not a promise.
-                <p className="uc-connect-muted">{t.windowsNotOffered}</p>
-              )}
-            </div>
+            {origin ? <CopyCommand command={`uncage connect ${origin}`} /> : <p className="uc-connect-muted">{t.loadingCommands}</p>}
             <p className="uc-connect-note">{t.connectOneCommandNote}</p>
             {install?.connectUrl && /^uncage:\/\/connect\?/i.test(install.connectUrl) && !mobile && (
               <p className="uc-connect-oneclick">
@@ -218,8 +197,35 @@ export function ConnectMachine({ variant = 'dialog', install, onClose, onConnect
             )}
             {install && (
               <div className="uc-connect-alt">
-                <p className="uc-connect-note">{t.connectAlreadyInstalled}</p>
-                <CopyCommand command={install.setup} />
+                <p className="uc-connect-note">{t.connectInstallFirst}</p>
+                <div className="uc-tabs" role="tablist" aria-label={t.osTabs}>
+                  {(['unix', 'windows'] as const).map((k) => (
+                    <button
+                      key={k}
+                      id={`${id}-tab-${k}`}
+                      type="button"
+                      role="tab"
+                      className="uc-tab"
+                      aria-selected={tab === k}
+                      aria-controls={`${id}-panel`}
+                      tabIndex={tab === k ? 0 : -1}
+                      onClick={() => setTab(k)}
+                      onKeyDown={onTabKey}
+                    >
+                      {k === 'unix' ? t.osUnix : t.osWindows}
+                    </button>
+                  ))}
+                </div>
+                <div id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-tab-${tab}`} className="uc-tabpanel">
+                  {tab === 'unix' ? (
+                    <CopyCommand command={install.install} />
+                  ) : install.windows ? (
+                    <CopyCommand command={install.windows} />
+                  ) : (
+                    // A site without a Windows installer: its choice, not a promise.
+                    <p className="uc-connect-muted">{t.windowsNotOffered}</p>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -237,8 +243,7 @@ export function ConnectMachine({ variant = 'dialog', install, onClose, onConnect
           <span>{t.noBrowserTitle}</span>
         </summary>
         <div className="uc-connect-more-body">
-          <p>{t.noBrowserBody}</p>
-          {install && <CopyCommand command={`${install.setup} --no-browser`} />}
+          <ConnectHeadless />
         </div>
       </details>
 

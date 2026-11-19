@@ -13,7 +13,7 @@ export interface MachineStatusProps {
   selectedId?: string;
   /** Called after a computer is picked from the menu. */
   onSelect?(machine: MachineView): void;
-  /** Adds "Connect another computer…" to the menu (pairing UI: Task 9). */
+  /** Adds "Connect another computer…" to the menu (`<AgentChat>` opens `<ConnectMachine>`). */
   onConnect?(): void;
 }
 
