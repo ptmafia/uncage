@@ -68,6 +68,9 @@ export type FakeAgentOptions = {
   retryMs?: number;
   /** The runtimes `hello` reports (default: one legacy entry the hub cannot read, so none are listed). */
   runtimes?: unknown[];
+  /** The computer name and OS `hello` reports (default `fake-agent` / `fake`). */
+  name?: string;
+  os?: string;
 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -116,8 +119,8 @@ export class FakeAgent {
     const hello: AgentHelloRequest = {
       protocol: PROTOCOL,
       agentVersion: '0.0.0-fake',
-      name: 'fake-agent',
-      os: 'fake',
+      name: this.opts.name ?? 'fake-agent',
+      os: this.opts.os ?? 'fake',
       runtimes: this.opts.runtimes ?? [{ id: 'fake', name: 'Fake runtime' }],
     };
     const res = await this.request('POST', '/agent/hello', hello);

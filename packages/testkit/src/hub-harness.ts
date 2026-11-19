@@ -18,6 +18,10 @@ export type HubHarnessOptions = {
   publicUrl?: string;
   /** The site's capability manifest (default: the hub's, `maxPermission: 'read'`). */
   capabilities?: HubOptions['capabilities'];
+  /** Display labels by user id (`getUser` returns `{ id, label }`; the pair page shows the label). */
+  userLabels?: Record<string, string>;
+  /** The hub's `clientIp` (default: none, so machine IPs are unknown). */
+  clientIp?: HubOptions['clientIp'];
   longPollMs?: number;
   streamMaxMs?: number;
   pollIntervalMs?: number;
@@ -71,7 +75,9 @@ export async function startHubHarness(opts: HubHarnessOptions = {}): Promise<Hub
 
   const getUser: HubOptions['getUser'] = async (req) => {
     const id = req.headers.get(HARNESS_USER_HEADER);
-    return id ? { id } : null;
+    if (!id) return null;
+    const label = opts.userLabels?.[id];
+    return label !== undefined ? { id, label } : { id };
   };
   const hubs = Array.from({ length: nodes }, (_, i) =>
     createHub({
@@ -83,6 +89,7 @@ export async function startHubHarness(opts: HubHarnessOptions = {}): Promise<Hub
       nodeId: `node_${i}`,
       ...(opts.tools ? { tools: opts.tools } : {}),
       ...(opts.capabilities ? { capabilities: opts.capabilities } : {}),
+      ...(opts.clientIp ? { clientIp: opts.clientIp } : {}),
       ...(opts.longPollMs !== undefined ? { longPollMs: opts.longPollMs } : {}),
       ...(opts.streamMaxMs !== undefined ? { streamMaxMs: opts.streamMaxMs } : {}),
       ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
