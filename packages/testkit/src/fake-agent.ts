@@ -1,5 +1,7 @@
 import {
+  chunkCount,
   CommandArgsSchemas,
+  FILE_CHUNK_BYTES,
   PROTOCOL,
   type AgentCommandsResponse,
   type AgentHelloRequest,
@@ -7,6 +9,7 @@ import {
   type AgentReportsRequest,
   type AgentReportsResponse,
   type ErrorBody,
+  type FileRef,
   type Report,
   type Command,
 } from '@uncage/protocol';
@@ -61,6 +64,8 @@ export type FakeAgentOptions = {
   script: FakeScript;
   /** Pause after a failed request before retrying (default 50 ms). */
   retryMs?: number;
+  /** The runtimes `hello` reports (default: one legacy entry the hub cannot read, so none are listed). */
+  runtimes?: unknown[];
 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -111,7 +116,7 @@ export class FakeAgent {
       agentVersion: '0.0.0-fake',
       name: 'fake-agent',
       os: 'fake',
-      runtimes: [{ id: 'fake', name: 'Fake runtime' }],
+      runtimes: this.opts.runtimes ?? [{ id: 'fake', name: 'Fake runtime' }],
     };
     const res = await this.request('POST', '/agent/hello', hello);
     if (res.status !== 200) throw new Error(`FakeAgent hello failed: ${res.status} ${await res.text()}`);
@@ -126,6 +131,43 @@ export class FakeAgent {
     this.stopped = true;
     this.abort.abort();
     await this.loop;
+  }
+
+  /**
+   * Uploads a file of a session (and run) through the agent file routes (create, 1 MiB chunks,
+   * complete), as the agent does for a spilled field; resolves with its `FileRef`.
+   */
+  async uploadFile(f: { fileId: string; sessionId: string; runId?: string; name: string; mediaType: string; data: Uint8Array }): Promise<FileRef> {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', f.data as Uint8Array<ArrayBuffer>));
+    const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+    const chunks = chunkCount(f.data.byteLength);
+    const expect = async (res: Response, what: string) => {
+      if (!res.ok) throw new Error(`FakeAgent ${what}: ${res.status} ${await res.text()}`);
+      await res.body?.cancel();
+    };
+    await expect(
+      await this.request('POST', '/agent/files', {
+        fileId: f.fileId,
+        sessionId: f.sessionId,
+        ...(f.runId !== undefined ? { runId: f.runId } : {}),
+        name: f.name,
+        mediaType: f.mediaType,
+        bytes: f.data.byteLength,
+        sha256,
+        chunks,
+      }),
+      'file create',
+    );
+    for (let i = 0; i < chunks; i++) {
+      const res = await this.fetchFn(`${this.baseUrl}/agent/files/${f.fileId}/chunks/${i}`, {
+        method: 'PUT',
+        headers: { authorization: `Bearer ${this.opts.token}`, 'content-type': 'application/octet-stream' },
+        body: f.data.slice(i * FILE_CHUNK_BYTES, (i + 1) * FILE_CHUNK_BYTES),
+      });
+      await expect(res, `chunk ${i}`);
+    }
+    await expect(await this.request('POST', `/agent/files/${f.fileId}/complete`, {}), 'file complete');
+    return { fileId: f.fileId, name: f.name, mediaType: f.mediaType, bytes: f.data.byteLength };
   }
 
   /** The next reports POST is sent and applied, but its response is ignored (as if lost). */

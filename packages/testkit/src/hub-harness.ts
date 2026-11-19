@@ -14,6 +14,10 @@ export type HubHarnessOptions = {
   /** Owner of the machine (default `u1`). */
   user?: string;
   tools?: SiteTool[];
+  /** The site's public URL (default `https://site.test`): browsers posting from another origin are refused. */
+  publicUrl?: string;
+  /** The site's capability manifest (default: the hub's, `maxPermission: 'read'`). */
+  capabilities?: HubOptions['capabilities'];
   longPollMs?: number;
   streamMaxMs?: number;
   pollIntervalMs?: number;
@@ -71,13 +75,14 @@ export async function startHubHarness(opts: HubHarnessOptions = {}): Promise<Hub
   };
   const hubs = Array.from({ length: nodes }, (_, i) =>
     createHub({
-      publicUrl: PUBLIC_URL,
+      publicUrl: opts.publicUrl ?? PUBLIC_URL,
       basePath: BASE_PATH,
       store,
       bus: opts.bus === 'poll' ? 'poll' : memoryBus(),
       getUser,
       nodeId: `node_${i}`,
       ...(opts.tools ? { tools: opts.tools } : {}),
+      ...(opts.capabilities ? { capabilities: opts.capabilities } : {}),
       ...(opts.longPollMs !== undefined ? { longPollMs: opts.longPollMs } : {}),
       ...(opts.streamMaxMs !== undefined ? { streamMaxMs: opts.streamMaxMs } : {}),
       ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
@@ -102,7 +107,7 @@ export async function startHubHarness(opts: HubHarnessOptions = {}): Promise<Hub
   return {
     hubs,
     store,
-    baseUrl: `${PUBLIC_URL}${BASE_PATH}`,
+    baseUrl: `${opts.publicUrl ?? PUBLIC_URL}${BASE_PATH}`,
     fetchAs,
     machineId,
     machineToken,
