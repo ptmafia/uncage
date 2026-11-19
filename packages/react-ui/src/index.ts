@@ -24,5 +24,5 @@ export type { SessionSidebarProps } from './components/SessionSidebar.js';
 export { ToolSteps } from './components/ToolSteps.js';
 export { UserMessage } from './components/UserMessage.js';
 export { UncageUIProvider } from './context.js';
-export type { ChatComponents, UncageUIProviderProps } from './context.js';
+export type { ChatComponents, SessionStart, UncageUIProviderProps } from './context.js';
 export type { Locale } from './i18n.js';

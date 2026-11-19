@@ -31,7 +31,6 @@
     "demo": "esbuild demo/page.tsx --bundle --format=esm --jsx=automatic --outfile=demo/.out/page.js --log-level=warning && node demo/server.ts"
   },
   "dependencies": {
-    "@uncage/client": "workspace:^",
     "@uncage/protocol": "workspace:^",
     "lucide-react": "^1.70.0",
     "react-markdown": "^10.1.0",
@@ -52,7 +51,8 @@
     "react-dom": "^19.3.1",
     "vitest": "^5.1.0",
     "@uncage/hub": "workspace:^",
-    "@uncage/testkit": "workspace:^"
+    "@uncage/testkit": "workspace:^",
+    "@uncage/client": "workspace:^"
   },
   "license": "MIT",
   "repository": {

@@ -95,6 +95,8 @@ export function Composer(): JSX.Element {
 
   const status = target.session?.status;
   const starting = m.mode === 'session' && status === 'pending';
+  // The conversation already says what happens to a first send that has not gone out.
+  const startShown = controller.sessionStart !== undefined && controller.sessionStart.sessionId === target.sessionId;
   const sessionFailed = m.mode === 'session' && status === 'failed';
   const machineOffline = machine !== undefined && !machine.online;
   // Reported runtimes that do not list this one: it is gone from the computer.
@@ -102,9 +104,9 @@ export function Composer(): JSX.Element {
   const unavailable = runtime !== undefined && !runtime.available;
   const hint = noMachine
     ? t.noComputer
-    : sessionFailed
+    : sessionFailed && !startShown
       ? t.sessionFailed
-      : starting
+      : starting && !startShown
         ? t.sessionStarting(machine?.name ?? t.machineLabel)
         : !machineOffline && unavailable
           ? [runtime.reason ?? t.runtimeUnavailable(name), runtime.hint].filter(Boolean).join(' ')

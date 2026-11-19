@@ -28,7 +28,7 @@ const client = createUncageClient({ baseUrl: '/uncage' });
 | + (attach), drop, paste | Uploads at once to the session (25 MB per file on the hub by default, 20 per message). Disabled with the reason when the runtime takes no attachments; an image-only runtime accepts images only. |
 | Send / Stop | Starts a run with the text, files and tier; Stop cancels it. |
 
-With no session open, the first send creates one on the chosen computer and runtime, then sends with everything chosen before.
+With no session open, the first send creates one on the chosen computer and runtime, then sends with everything chosen before. Until the computer confirms the session, the conversation says "Waiting for <computer> to start the session…". If it refuses, or has not confirmed within a minute (`sessionStartTimeoutMs`), the conversation says your message was not sent and offers **Retry**, which sends the same prompt, files, model, effort and tier (on a new session if the computer refused the first one). The chosen model and effort are saved on the session as soon as the computer confirms it.
 
 ## The conversation
 

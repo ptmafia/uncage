@@ -34,12 +34,14 @@ export type DecideArgs = { approvalId: string; decision: 'allow' | 'deny' };
 export type ToolResultArgs = { toolCallId: string; ok: boolean; result?: unknown; error?: ErrorBody };
 
 /**
- * What the fake agent does for each command. `createSession` is always answered with an ok
- * `commandResult`. `decide` and `toolResult` are routed to the run that emitted the approval or the
+ * What the fake agent does for each command. `createSession` is answered with an ok
+ * `commandResult` unless `onCreateSession` says otherwise. `decide` and `toolResult` are routed to the run that emitted the approval or the
  * tool call; without a handler (or for an unknown id) they produce nothing.
  */
 export type FakeScript = {
   onStartRun(cmd: StartRunCommand): FakeStep[];
+  /** Default: an ok `commandResult` (the session becomes `ready`). */
+  onCreateSession?(cmd: { commandId: string; sessionId: string }): FakeStep[];
   onDecide?(args: DecideArgs, ctx: FakeRunContext): FakeStep[];
   onToolResult?(args: ToolResultArgs, ctx: FakeRunContext): FakeStep[];
   /** Default: `run.cancelled`. */
@@ -209,8 +211,11 @@ export class FakeAgent {
   private handle(cmd: Command): { steps: FakeStep[]; ctx?: FakeRunContext } {
     const args = cmd.args;
     switch (cmd.op) {
-      case 'createSession':
-        return { steps: [{ kind: 'commandResult', commandId: cmd.id, ok: true }] };
+      case 'createSession': {
+        const sessionId = typeof (args as { sessionId?: unknown })?.sessionId === 'string' ? (args as { sessionId: string }).sessionId : '';
+        const custom = this.opts.script.onCreateSession?.({ commandId: cmd.id, sessionId });
+        return { steps: custom ?? [{ kind: 'commandResult', commandId: cmd.id, ok: true }] };
+      }
       case 'startRun': {
         const a = CommandArgsSchemas.startRun.parse(args) as Omit<StartRunCommand, 'commandId'>;
         const ctx = { sessionId: a.sessionId, runId: a.runId };

@@ -2248,3 +2248,27 @@ a.uc-file-chip:focus-visible {
   margin-left: auto;
   flex-shrink: 0;
 }
+
+/* A new session's first send that has not gone out: waiting line, or why it was not sent + Retry. */
+.uc-start {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  color: var(--uncage-ink-2);
+}
+.uc-start:not([data-state="waiting"]) {
+  padding: 10px 12px;
+  border: 1px solid var(--uncage-err-border);
+  border-radius: var(--uncage-radius-md);
+  background: var(--uncage-err-surface);
+  color: var(--uncage-err-fg);
+}
+.uc-start-text {
+  flex: 1;
+  min-width: 0;
+}
+.uc-start-retry {
+  flex-shrink: 0;
+}

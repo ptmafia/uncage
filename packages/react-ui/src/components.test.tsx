@@ -279,6 +279,32 @@ describe('Building blocks', () => {
     await waitFor(() => expect(textbox().value).toBe(''));
   });
 
+  it('new session: a model the hub refuses stops the first send, says why and offers Retry', async () => {
+    const f = fakeClient({ sessions: [] });
+    f.client.updateSettings.mockRejectedValueOnce(new UncageClientError({ code: 'invalid_request', message: 'Model opus is not offered', status: 400, terminal: true }));
+    renderChat(f);
+    await screen.findByRole('heading', { name: 'Start a session with Claude Code' });
+    await waitFor(() => expect(textbox().disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: 'Model: Default' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Opus' }));
+    fireEvent.change(textbox(), { target: { value: 'hello' } });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Send' })));
+    await waitFor(() => expect(f.sub('ses_new')).toBeDefined());
+    act(() => f.sub('ses_new')!.push(ev(1, 'session.updated', { session: { id: 'ses_new', status: 'ready' } }, undefined, 'ses_new')));
+    const log = await screen.findByRole('log', { name: 'Conversation' });
+    const alert = await within(log).findByRole('alert');
+    expect(alert.textContent).toContain("The chosen model or effort couldn't be applied, so your message wasn't sent (Model opus is not offered).");
+    expect(f.client.startRun).not.toHaveBeenCalled();
+    // Tried once (not again on every store change), then only on Retry.
+    expect(f.client.updateSettings).toHaveBeenCalledTimes(1);
+    // Retry applies the model again, then sends the same prompt.
+    await act(async () => fireEvent.click(within(alert).getByRole('button', { name: 'Retry' })));
+    await waitFor(() => expect(f.client.startRun).toHaveBeenCalledWith('ses_new', expect.objectContaining({ prompt: 'hello' })));
+    expect(f.client.updateSettings).toHaveBeenCalledTimes(2);
+    expect(f.client.updateSettings).toHaveBeenLastCalledWith('ses_new', { model: 'opus' });
+    await waitFor(() => expect(within(log).queryByRole('alert')).toBeNull());
+  });
+
   it('a sessionId of another computer still opens; the sidebar lists sessions by title', async () => {
     const f = fakeClient({ sessions: [sessionView(), sessionView({ id: 'ses_2', title: undefined, createdAt: AT })] });
     renderChat(f, { sessionId: 'ses_1' });

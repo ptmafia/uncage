@@ -10,11 +10,12 @@ import {
   type StoreAdapters,
   type StoreState,
   type UncageClient,
+  type UncageClientError,
   type UncageStore,
 } from '@uncage/react';
 import { webAdapters } from '@uncage/react/web';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 'react';
-import { ChatControllerContext, cx, UncageUIProvider, useUi, type ChatComponents, type ChatController, type DraftFile, type NewSessionDraft } from '../context.js';
+import { ChatControllerContext, cx, UncageUIProvider, useUi, type ChatComponents, type ChatController, type DraftFile, type NewSessionDraft, type SessionStart } from '../context.js';
 import type { Locale } from '../i18n.js';
 import { BypassBanner } from './BypassBanner.js';
 import { Composer as DefaultComposer } from './Composer.js';
@@ -42,6 +43,11 @@ export interface AgentChatProps {
   machineId?: string;
   /** Runtime preselected for new sessions (default: the computer's first available one). */
   defaultRuntime?: string;
+  /**
+   * How long a new session's first send waits for its computer to confirm the session (default
+   * 60 000 ms). After that the conversation says the message was not sent and offers Retry.
+   */
+  sessionStartTimeoutMs?: number;
   /** UI language (default `'en'`). */
   locale?: Locale;
   /** Sets `data-theme` on the root (default `'auto'`: follows the OS). */
@@ -59,8 +65,8 @@ export interface AgentChatProps {
 
 /** How often the chat refreshes computer status (online, runtimes). */
 const MACHINES_POLL_MS = 5000;
-/** How long the first send waits for the computer to confirm a new session. */
-const SESSION_READY_MS = 60_000;
+/** How long the first send waits for the computer to confirm a new session (default). */
+const SESSION_START_TIMEOUT_MS = 60_000;
 
 /** Keeps a scroll container pinned to the bottom while the user has not scrolled up. */
 function useStickToBottom(deps: unknown[]) {
@@ -80,38 +86,198 @@ function useStickToBottom(deps: unknown[]) {
 
 const statusOf = (s: StoreState, id: string) => s.live[id]?.session?.status ?? s.sessions.find((x) => x.id === id)?.status;
 
-/** Resolves true once the session is `ready` (its computer confirmed it), false if it failed or took too long. */
-function waitReady(store: UncageStore, id: string): Promise<boolean> {
+/** Resolves once the session is `ready` (its computer confirmed it) or `failed`, or `timeout` after `ms`. */
+function waitReady(store: UncageStore, id: string, ms: number): Promise<'ready' | 'failed' | 'timeout'> {
   return new Promise((resolve) => {
     let done = false;
-    const finish = (ok: boolean) => {
+    const finish = (outcome: 'ready' | 'failed' | 'timeout') => {
       if (done) return;
       done = true;
       unsubscribe();
       clearTimeout(timer);
-      resolve(ok);
+      resolve(outcome);
     };
     const check = () => {
       const st = statusOf(store.getState(), id);
-      if (st === 'ready') finish(true);
-      else if (st === 'failed') finish(false);
+      if (st === 'ready') finish('ready');
+      else if (st === 'failed') finish('failed');
     };
     const unsubscribe = store.subscribe(check);
-    const timer = setTimeout(() => finish(false), SESSION_READY_MS);
+    const timer = setTimeout(() => finish('timeout'), ms);
     check();
   });
 }
 
 let draftIds = 0;
 
+/** Everything the first send of a new session carries, kept until it went out (for Retry). */
+interface StartSpec {
+  prompt: string;
+  files: File[];
+  model?: string;
+  effort?: string;
+  permission?: RunPermission;
+  machineId: string;
+  runtimeId: string;
+}
+
+interface StartRecord {
+  spec: StartSpec;
+  state: SessionStart['state'];
+  error?: UncageClientError;
+}
+
+/**
+ * First sends of new sessions: create the session, move the prompt, files and permission into its
+ * composer, wait (up to `timeoutMs`) for the computer to confirm, apply model / effort, send.
+ * Model / effort are applied as soon as the session is `ready`, whether or not the send is still
+ * waiting. What did not go out stays as a record the conversation shows, with Retry.
+ */
+function useSessionStarts(timeoutMs: number) {
+  const store = useUncageStore();
+  const [records, setRecords] = useState<Record<string, StartRecord>>({});
+  const recordsRef = useRef(records);
+  recordsRef.current = records;
+  /** Settings applied (or being applied) per session; a failed attempt is forgotten so it can be retried. */
+  const applied = useRef(new Map<string, Promise<boolean>>());
+  const busy = useRef(new Set<string>());
+  /** Sessions whose settings were applied once on confirmation (a failure is retried only by Retry). */
+  const autoApplied = useRef(new Set<string>());
+
+  const update = useCallback((id: string, rec: StartRecord | undefined) => {
+    const next = { ...recordsRef.current };
+    if (rec) next[id] = rec;
+    else delete next[id];
+    recordsRef.current = next;
+    setRecords(next);
+  }, []);
+
+  const applySettings = useCallback(
+    (id: string, spec: StartSpec): Promise<boolean> => {
+      const patch = { ...(spec.model !== undefined ? { model: spec.model } : {}), ...(spec.effort !== undefined ? { effort: spec.effort } : {}) };
+      if (Object.keys(patch).length === 0) return Promise.resolve(true);
+      let p = applied.current.get(id);
+      if (!p) {
+        p = store.actions.updateSettings(id, patch).then((ok) => {
+          if (!ok) applied.current.delete(id);
+          return ok;
+        });
+        applied.current.set(id, p);
+      }
+      return p;
+    },
+    [store],
+  );
+
+  // Model / effort go on as soon as the computer confirms, even after the send gave up waiting; a
+  // run that started anyway (sent from the composer) ends the record.
+  useEffect(
+    () =>
+      store.subscribe(() => {
+        const s = store.getState();
+        for (const [id, rec] of Object.entries(recordsRef.current)) {
+          if ((s.live[id]?.runOrder.length ?? 0) > 0 && !busy.current.has(id)) {
+            update(id, undefined);
+            continue;
+          }
+          if (statusOf(s, id) === 'ready' && !autoApplied.current.has(id)) {
+            autoApplied.current.add(id);
+            void applySettings(id, rec.spec);
+          }
+        }
+      }),
+    [store, update, applySettings],
+  );
+
+  /** Waits for the session, applies the settings and sends; leaves a record when it could not. */
+  const proceed = useCallback(
+    async (id: string, spec: StartSpec): Promise<boolean> => {
+      if (busy.current.has(id)) return false;
+      busy.current.add(id);
+      try {
+        update(id, { spec, state: 'waiting' });
+        const outcome = await waitReady(store, id, timeoutMs);
+        if (outcome !== 'ready') {
+          update(id, { spec, state: outcome });
+          return false;
+        }
+        if (!(await applySettings(id, spec))) {
+          const error = store.getState().lastError;
+          update(id, { spec, state: 'settings', ...(error ? { error } : {}) });
+          return false;
+        }
+        // A retry sends the same prompt (the box is disabled until the session is ready, so it can
+        // only have changed if the user emptied it).
+        const composer = store.getState().composers[id];
+        if (!composer?.draft.trim()) store.actions.setDraft(id, spec.prompt);
+        const sent = await store.actions.send(id);
+        // A refused send shows under the composer (composer.error), with the prompt kept in the box.
+        update(id, undefined);
+        return sent;
+      } finally {
+        busy.current.delete(id);
+      }
+    },
+    [store, timeoutMs, update, applySettings],
+  );
+
+  const launch = useCallback(
+    async (spec: StartSpec, onCreated?: () => void): Promise<boolean> => {
+      let id: string;
+      try {
+        id = (await store.actions.createSession({ machineId: spec.machineId, runtime: spec.runtimeId })).id;
+      } catch {
+        return false; // In the store's lastError (the banner shows it); the draft is kept.
+      }
+      update(id, { spec, state: 'waiting' });
+      onCreated?.();
+      store.actions.setDraft(id, spec.prompt);
+      if (spec.permission) store.actions.setPermission(id, spec.permission);
+      if (spec.files.length > 0) await store.actions.addFiles(id, spec.files);
+      return proceed(id, spec);
+    },
+    [store, update, proceed],
+  );
+
+  const retry = useCallback(
+    (id: string) => {
+      const rec = recordsRef.current[id];
+      if (!rec || busy.current.has(id)) return;
+      if (statusOf(store.getState(), id) === 'failed') {
+        // That session cannot start any more: a new one gets the same prompt, files and settings.
+        update(id, undefined);
+        store.actions.setDraft(id, '');
+        for (const a of store.getState().composers[id]?.attachments ?? []) store.actions.removeAttachment(id, a.localId);
+        void launch(rec.spec);
+        return;
+      }
+      void proceed(id, rec.spec);
+    },
+    [store, update, launch, proceed],
+  );
+
+  const sessionStart = useCallback(
+    (id: string | undefined): SessionStart | undefined => {
+      const rec = id ? records[id] : undefined;
+      if (!id || !rec) return undefined;
+      return { sessionId: id, state: rec.state, ...(rec.error ? { error: rec.error } : {}), retry: () => retry(id) };
+    },
+    [records, retry],
+  );
+
+  return { launch, sessionStart };
+}
+
 /**
  * The composer of a session that does not exist yet. Text, files and settings stay here until the
- * first send; then the session is created on `machineId` / `runtimeId`, the text and files move to
- * its composer at once (the files start uploading), and once the computer confirms the session the
- * model / effort / permission are applied and the prompt is sent.
+ * first send; then `launch` creates the session on `machineId` / `runtimeId`, and the text and
+ * files move to its composer at once (the files start uploading).
  */
-function useNewSessionDraft(machineId: string | undefined, runtimeId: string | undefined): NewSessionDraft {
-  const store = useUncageStore();
+function useNewSessionDraft(
+  machineId: string | undefined,
+  runtimeId: string | undefined,
+  launch: (spec: StartSpec, onCreated?: () => void) => Promise<boolean>,
+): NewSessionDraft {
   const [text, setText] = useState('');
   const [files, setFiles] = useState<DraftFile[]>([]);
   const [model, setModel] = useState<string>();
@@ -162,36 +328,31 @@ function useNewSessionDraft(machineId: string | undefined, runtimeId: string | u
         busy.current = true;
         setCommitting(true);
         try {
-          let id: string;
-          try {
-            id = (await store.actions.createSession({ machineId, runtime: runtimeId })).id;
-          } catch {
-            return false; // In the store's lastError (the banner shows it); the draft is kept.
-          }
-          // The prompt and files move to the new session's composer at once.
           const picked = files;
-          store.actions.setDraft(id, prompt);
-          if (permission) store.actions.setPermission(id, permission);
-          setText('');
-          setFiles([]);
-          if (picked.length > 0) {
-            void store.actions.addFiles(
-              id,
-              picked.map((f) => f.file),
-            );
-            picked.forEach((f) => f.previewUri && URL.revokeObjectURL(f.previewUri));
-          }
-          if (!(await waitReady(store, id))) return false;
-          if (model !== undefined) await store.actions.updateSettings(id, { model });
-          if (effort !== undefined) await store.actions.updateSettings(id, { effort });
-          return await store.actions.send(id);
+          return await launch(
+            {
+              prompt,
+              files: picked.map((f) => f.file),
+              ...(model !== undefined ? { model } : {}),
+              ...(effort !== undefined ? { effort } : {}),
+              ...(permission !== undefined ? { permission } : {}),
+              machineId,
+              runtimeId,
+            },
+            // The session exists: its composer takes the prompt and files, the draft empties.
+            () => {
+              setText('');
+              setFiles([]);
+              picked.forEach((f) => f.previewUri && URL.revokeObjectURL(f.previewUri));
+            },
+          );
         } finally {
           busy.current = false;
           setCommitting(false);
         }
       },
     }),
-    [store, text, files, model, effort, permission, committing, machineId, runtimeId],
+    [text, files, model, effort, permission, committing, machineId, runtimeId, launch],
   );
 }
 
@@ -254,10 +415,11 @@ interface LayoutProps {
   onSessionChange?(id: string | undefined): void;
   machineId?: string;
   defaultRuntime?: string;
+  sessionStartTimeoutMs: number;
   starterPrompts: string[];
 }
 
-function ChatLayout({ sidebar, theme, className, sessionId: wanted, onSessionChange, machineId: preferredMachine, defaultRuntime, starterPrompts }: LayoutProps): JSX.Element {
+function ChatLayout({ sidebar, theme, className, sessionId: wanted, onSessionChange, machineId: preferredMachine, defaultRuntime, sessionStartTimeoutMs, starterPrompts }: LayoutProps): JSX.Element {
   const { locale, components } = useUi();
   const store = useUncageStore();
   const { machines } = useMachines({ poll: MACHINES_POLL_MS });
@@ -285,7 +447,10 @@ function ChatLayout({ sidebar, theme, className, sessionId: wanted, onSessionCha
   const machine =
     machines.find((m) => m.id === (chosenMachine ?? preferredMachine)) ?? machines.find((m) => m.online) ?? machines[0];
   const runtimeId = pickRuntime(machine?.runtimes, chosenRuntime ?? defaultRuntime);
-  const newDraft = useNewSessionDraft(machine?.id, runtimeId);
+  const starts = useSessionStarts(sessionStartTimeoutMs);
+  const newDraft = useNewSessionDraft(machine?.id, runtimeId, starts.launch);
+  const startOf = starts.sessionStart;
+  const sessionStart = useMemo(() => startOf(open), [startOf, open]);
   const background = useBackgroundRuns(open);
 
   const controller = useMemo<ChatController>(
@@ -302,9 +467,10 @@ function ChatLayout({ sidebar, theme, className, sessionId: wanted, onSessionCha
       startNewSession: () => store.actions.selectSession(undefined),
       openSession: (id) => store.actions.selectSession(id),
       newDraft,
+      ...(sessionStart ? { sessionStart } : {}),
       background,
     }),
-    [open, machine, runtimeId, starterPrompts, store, newDraft, background],
+    [open, machine, runtimeId, starterPrompts, store, newDraft, sessionStart, background],
   );
 
   const { items, runs } = useSession(open);
@@ -369,6 +535,7 @@ export function AgentChat({
   onSessionChange,
   machineId,
   defaultRuntime,
+  sessionStartTimeoutMs = SESSION_START_TIMEOUT_MS,
   locale = 'en',
   theme = 'auto',
   sidebar = true,
@@ -384,6 +551,7 @@ export function AgentChat({
           sidebar={sidebar}
           theme={theme}
           starterPrompts={starterPrompts ?? NO_PROMPTS}
+          sessionStartTimeoutMs={sessionStartTimeoutMs}
           {...(sessionId !== undefined ? { sessionId } : {})}
           {...(onSessionChange ? { onSessionChange } : {})}
           {...(machineId !== undefined ? { machineId } : {})}

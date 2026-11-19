@@ -16,8 +16,14 @@ const TIMEOUT = { timeout: 8_000 };
 
 /** What the next run of the script does (tests change it before sending). */
 let spilled: FileRef | undefined;
+/** How many of the next `createSession` commands the agent refuses. */
+let refuseSessions = 0;
 
 const script: FakeScript = {
+  onCreateSession: (cmd) =>
+    refuseSessions > 0 && refuseSessions--
+      ? [{ kind: 'commandResult', commandId: cmd.commandId, ok: false, error: { code: 'runtime_unavailable', message: 'Fake Agent is signed out' } }]
+      : [{ kind: 'commandResult', commandId: cmd.commandId, ok: true }],
   onStartRun: (cmd) => {
     const m = `msg_${cmd.runId}`;
     if (cmd.prompt === 'spill') {
@@ -69,6 +75,7 @@ afterEach(async () => {
   await harness?.close();
   agent = harness = undefined;
   spilled = undefined;
+  refuseSessions = 0;
 });
 
 const RUNTIME = {
@@ -86,10 +93,16 @@ const RUNTIME = {
   }),
 };
 
+/** Starts the computer's agent (again: a new process on the same machine token). */
+async function startAgent(h: HubHarness, runtimes: unknown[] = [RUNTIME]): Promise<FakeAgent> {
+  const a = (agent = new FakeAgent({ baseUrl: h.baseUrl, token: h.machineToken, fetch: h.fetchAs(USER), script, retryMs: 20, runtimes }));
+  await a.start();
+  return a;
+}
+
 async function setup(o: { runtimes?: unknown[] } = {}): Promise<{ h: HubHarness; client: UncageClient; a: FakeAgent }> {
   const h = (harness = await startHubHarness({ user: USER, pollIntervalMs: 20, longPollMs: 2_000, capabilities: { ...DEFAULT_MANIFEST, maxPermission: 'grant' } }));
-  const a = (agent = new FakeAgent({ baseUrl: h.baseUrl, token: h.machineToken, fetch: h.fetchAs(USER), script, retryMs: 20, runtimes: o.runtimes ?? [RUNTIME] }));
-  await a.start();
+  const a = await startAgent(h, o.runtimes);
   const client = createUncageClient({ baseUrl: h.baseUrl, fetch: h.fetchAs(USER) });
   return { h, client, a };
 }
@@ -252,5 +265,106 @@ describe('<AgentChat> against a real hub and agent', () => {
     expect(args.settings).toEqual({ model: 'fake-fast', effort: 'low' });
     expect(args.attachments.map((x) => x.name)).toEqual(['spec.md']);
     await screen.findByRole('button', { name: 'Model: Fast' }, TIMEOUT);
+  });
+
+  /** Picks Fast / Low / Read only and attaches spec.md in the new-session composer, then sends "quick". */
+  async function sendFirst() {
+    await screen.findByRole('heading', { name: 'Start a session with Fake Agent' }, TIMEOUT);
+    await waitFor(() => expect(textbox().disabled).toBe(false), TIMEOUT);
+    fireEvent.click(screen.getByRole('button', { name: 'Model: Default' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Fast' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Effort: Default' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Low' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Permissions: Edit files' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'Read only' }));
+    const input = screen.getByLabelText('Attach files', { selector: 'input' }) as HTMLInputElement;
+    await act(async () => fireEvent.change(input, { target: { files: [new File(['abc'], 'spec.md', { type: 'text/markdown' })] } }));
+    fireEvent.change(textbox(), { target: { value: 'quick' } });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Send' })));
+  }
+
+  const firstRunArgs = (a: FakeAgent) =>
+    a.commands.find((c) => c.op === 'startRun')!.args as { sessionId: string; prompt: string; permission: string; settings: Record<string, unknown>; attachments: Array<{ name: string }> };
+
+  it('a new session its computer never confirms: waiting, then not sent with Retry; Retry once the agent is back sends with the chosen settings', { timeout: 30_000 }, async () => {
+    const { client, h, a } = await setup();
+    render(<AgentChat client={client} sessionStartTimeoutMs={1_500} />);
+    await screen.findByRole('heading', { name: 'Start a session with Fake Agent' }, TIMEOUT);
+    // The agent goes away; the hub still counts the computer online for a while.
+    await a.stop();
+    await sendFirst();
+
+    const log = await screen.findByRole('log', { name: 'Conversation' }, TIMEOUT);
+    expect(within(log).getByRole('status').textContent).toBe('Waiting for fake-agent to start the session…');
+    // The composer keeps the prompt (and the file) while it waits; nothing is sent.
+    expect(textbox().value).toBe('quick');
+
+    const alert = await within(log).findByRole('alert', undefined, TIMEOUT);
+    expect(alert.textContent).toContain("fake-agent hasn't started the session yet, so your message wasn't sent.");
+    expect(within(alert).getByRole('button', { name: 'Retry' })).toBeTruthy();
+    const [pending] = await client.listSessions();
+    expect(pending!.status).toBe('pending');
+    expect(pending!.settings ?? {}).toEqual({});
+
+    // The agent comes back and confirms the session: the chosen model / effort are applied at once.
+    const back = await startAgent(h);
+    await waitFor(async () => expect((await client.listSessions())[0]!.settings).toEqual({ model: 'fake-fast', effort: 'low' }), TIMEOUT);
+    await waitFor(() => expect(within(log).getByRole('alert').textContent).toContain('fake-agent has started the session now.'), TIMEOUT);
+    await screen.findByRole('button', { name: 'Model: Fast' }, TIMEOUT);
+    expect(back.commands.some((c) => c.op === 'startRun')).toBe(false);
+
+    await act(async () => fireEvent.click(within(log).getByRole('button', { name: 'Retry' })));
+    await waitFor(() => expect(back.commands.filter((c) => c.op === 'startRun')).toHaveLength(1), TIMEOUT);
+    expect(firstRunArgs(back)).toMatchObject({ sessionId: pending!.id, prompt: 'quick', permission: 'read', settings: { model: 'fake-fast', effort: 'low' } });
+    expect(firstRunArgs(back).attachments.map((x) => x.name)).toEqual(['spec.md']);
+    await waitFor(() => expect(within(log).queryByRole('alert')).toBeNull(), TIMEOUT);
+    await waitFor(() => expect(textbox().value).toBe(''), TIMEOUT);
+  });
+
+  it('a new session its computer refuses: not sent with Retry; Retry starts a new session with the same message and settings', { timeout: 30_000 }, async () => {
+    const { client, a } = await setup();
+    refuseSessions = 1;
+    render(<AgentChat client={client} />);
+    await sendFirst();
+    const log = await screen.findByRole('log', { name: 'Conversation' }, TIMEOUT);
+    const alert = await within(log).findByRole('alert', undefined, TIMEOUT);
+    expect(alert.textContent).toContain("fake-agent couldn't start the session, so your message wasn't sent.");
+    expect(a.commands.some((c) => c.op === 'startRun')).toBe(false);
+
+    await act(async () => fireEvent.click(within(alert).getByRole('button', { name: 'Retry' })));
+    await waitFor(() => expect(a.commands.filter((c) => c.op === 'startRun')).toHaveLength(1), TIMEOUT);
+    const sessions = await client.listSessions();
+    expect(sessions.map((x) => x.status).sort()).toEqual(['failed', 'ready']);
+    const fresh = sessions.find((x) => x.status === 'ready')!;
+    expect(firstRunArgs(a)).toMatchObject({ sessionId: fresh.id, prompt: 'quick', permission: 'read', settings: { model: 'fake-fast', effort: 'low' } });
+    expect(firstRunArgs(a).attachments.map((x) => x.name)).toEqual(['spec.md']);
+    const newLog = screen.getByRole('log', { name: 'Conversation' });
+    await within(newLog).findByText('quick', undefined, TIMEOUT);
+    expect(within(newLog).queryByRole('alert')).toBeNull();
+  });
+
+  it('drop and paste attach files that upload and go with the next run', { timeout: 30_000 }, async () => {
+    const { client, a, h } = await setup();
+    await startSession(client, 'quick');
+    await waitFor(() => expect(document.querySelector('.uc-runstatus')?.textContent).toMatch(/^Done/), TIMEOUT);
+
+    const box = document.querySelector('.uc-composer') as HTMLElement;
+    const dropped = new File(['dropped bytes'], 'drop.txt', { type: 'text/plain' });
+    await act(async () => fireEvent.drop(box, { dataTransfer: { types: ['Files'], files: [dropped] } }));
+    const shot = new File([new Uint8Array([137, 80, 78, 71])], 'shot.png', { type: 'image/png' });
+    await act(async () => fireEvent.paste(textbox(), { clipboardData: { files: [shot], types: ['Files'], getData: () => '' } }));
+
+    const list = screen.getByRole('list', { name: 'Attachments' });
+    for (const name of ['drop.txt', 'shot.png']) {
+      const chip = within(list).getByText(name).closest('li')!;
+      await waitFor(() => expect(chip.getAttribute('data-status')).toBe('ready'), TIMEOUT);
+    }
+    fireEvent.change(textbox(), { target: { value: 'quick' } });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Send' })));
+    await waitFor(() => expect(a.commands.filter((c) => c.op === 'startRun')).toHaveLength(2), TIMEOUT);
+    const args = a.commands.filter((c) => c.op === 'startRun')[1]!.args as { attachments: Array<{ name: string; fileId: string }> };
+    expect(args.attachments.map((x) => x.name)).toEqual(['drop.txt', 'shot.png']);
+    const res = await h.fetchAs(USER)(client.fileUrl(args.attachments[0]!.fileId));
+    expect(await res.text()).toBe('dropped bytes');
   });
 });

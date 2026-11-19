@@ -47,6 +47,7 @@ With `client`, the chat makes its own store with the web adapters (`webAdapters(
 | `onSessionChange(id)` | — | The open session changed (`undefined`: a new session is being started). Use it to route. |
 | `machineId` | first online computer | The computer new sessions start on (the header's picker changes it). |
 | `defaultRuntime` | first available | Runtime preselected for new sessions. |
+| `sessionStartTimeoutMs` | `60000` | How long a new session's first send waits for its computer to confirm the session before saying it was not sent (with Retry). |
 | `locale` | `'en'` | `'en'` or `'zh-CN'` (strings new in 1.0 are English in `zh-CN` for now). |
 | `theme` | `'auto'` | `'light'`, `'dark'` or `'auto'` (follows the OS). |
 | `sidebar`, `showTools` | `true` | Show the session list; show tool steps. |
@@ -60,8 +61,12 @@ Restyle with the `--uncage-*` CSS variables; every class uses the `uc-` prefix.
 - **New session.** With no session open, the empty state lists the computer's runtimes. The first
   send creates the session on that computer and runtime; the prompt and picked files move to it at
   once (the files start uploading), and once the computer confirms the session the chosen model,
-  effort and tier are applied and the prompt is sent. While the computer confirms, the composer
-  says "Starting the session on <computer>…".
+  effort and tier are applied and the prompt is sent. While the computer confirms, the conversation
+  says "Waiting for <computer> to start the session…". If the computer refuses the session, or has
+  not confirmed it within `sessionStartTimeoutMs`, the conversation says the message was not sent
+  and offers **Retry**: it sends the same prompt, files, model, effort and tier (waiting again, or
+  on a new session when the computer refused). The model and effort are saved on the session as
+  soon as the computer confirms it, even when the send gave up waiting.
 - **Model / Effort.** Lists what the runtime reports (`capabilities.models`, `capabilities.efforts`);
   hidden when it reports none. "Default" clears the setting. A change is `updateSettings` on the hub
   and applies from the next run ("Applies to the next run" while one is going on).

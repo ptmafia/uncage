@@ -81,6 +81,11 @@ const en = {
   runActive: 'A run is in progress',
   sessionStarting: (computer: string) => `Starting the session on ${computer}…`,
   sessionFailed: "This session couldn't start on its computer.",
+  startWaiting: (computer: string) => `Waiting for ${computer} to start the session…`,
+  startTimeout: (computer: string) => `${computer} hasn't started the session yet, so your message wasn't sent. Retry to send it once the computer is back.`,
+  startLate: (computer: string) => `${computer} has started the session now. Your message wasn't sent yet.`,
+  startFailed: (computer: string) => `${computer} couldn't start the session, so your message wasn't sent. Retry starts a new session with the same message.`,
+  startSettings: (reason: string) => `The chosen model or effort couldn't be applied, so your message wasn't sent${reason ? ` (${reason})` : ''}.`,
   // Composer settings
   labelled: (title: string, value: string) => `${title}: ${value}`,
   modelTitle: 'Model',

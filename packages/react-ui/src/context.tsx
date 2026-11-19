@@ -8,6 +8,7 @@ import {
   type RuntimeView,
   type SessionView,
   type ToolItem,
+  type UncageClientError,
   type UserMessageItem,
 } from '@uncage/react';
 import { createContext, useContext, useEffect, useMemo, useState, type ComponentType, type JSX, type ReactNode } from 'react';
@@ -58,7 +59,8 @@ export interface DraftFile {
  * The prompt, files and settings for a session that does not exist yet (`<AgentChat>` with no
  * session open). `commit` creates the session on the chosen computer and runtime, uploads the
  * files, waits for the computer to confirm the session, applies model / effort / permission, then
- * sends. The text and files move to the new session's composer at once, so nothing is lost.
+ * sends. The text and files move to the new session's composer at once, so nothing is lost; while
+ * the computer has not confirmed, the conversation shows a `SessionStart`.
  */
 export interface NewSessionDraft {
   text: string;
@@ -77,6 +79,22 @@ export interface NewSessionDraft {
   commit(text?: string): Promise<boolean>;
 }
 
+/**
+ * The first send of a session created by `<AgentChat>`, until it went out:
+ * - `waiting`: the computer has not confirmed the session yet;
+ * - `timeout`: it did not confirm in time (the session may still start: `retry` waits again);
+ * - `failed`: the computer refused the session (`retry` starts a new one with the same prompt,
+ *   files and settings);
+ * - `settings`: the chosen model / effort could not be applied (`error`), so nothing was sent.
+ */
+export interface SessionStart {
+  sessionId: string;
+  state: 'waiting' | 'timeout' | 'failed' | 'settings';
+  error?: UncageClientError;
+  /** Sends the same prompt, files, model, effort and permission again. */
+  retry(): void;
+}
+
 /** What the conversation acts on. Inside `<AgentChat>` it is the chat's controller; standalone, the store's selected session. */
 export interface ChatController {
   /** The open session; undefined: a new session will be started. */
@@ -91,6 +109,8 @@ export interface ChatController {
   openSession(id: string): void;
   /** Present in `<AgentChat>`: the composer of a session not created yet. */
   newDraft?: NewSessionDraft;
+  /** The open session's first send, while it has not gone out (`<AgentChat>` only). */
+  sessionStart?: SessionStart;
   /** Sessions followed in the background while their run goes on (the "N running" chip). */
   background: string[];
 }
