@@ -1,170 +1,160 @@
-import type { ConnectionState, InstallInfo, UncageClientError } from '@uncage/client';
 import type {
-  ActiveRunInfo,
-  ApprovalCategory,
-  ApprovalRequest,
-  Attachment,
-  MachineInfo,
-  Run,
-  RuntimeInfo,
-  Session,
-  SessionSettings,
-} from '@uncage/protocol';
+  AttachmentRef,
+  ConnectionState,
+  ErrorBody,
+  FileRef,
+  FileView,
+  MachineView,
+  RunPermission,
+  RunStateValue,
+  SessionView,
+  SiteInfoResponse,
+  SpilledField,
+  UncageClientError,
+} from '@uncage/client';
 
-export interface MessageView {
+/** A run as the session's events describe it. */
+export interface RunItem {
   id: string;
-  runId: string;
-  role: 'user' | 'assistant';
-  text: string;
-  streaming: boolean;
-  startedAt: string;
+  state: RunStateValue;
+  /** From `run.queued` (absent when the log was read from a later cursor). */
+  prompt?: string;
+  permission?: string;
+  attachments?: AttachmentRef[];
+  /** `run.failed` error. */
+  error?: ErrorBody;
+  /** `run.incomplete` reason (`outbox_overflow`, `machine_revoked`, …; open string). */
+  incompleteReason?: string;
+  queuedAt?: string;
+  startedAt?: string;
   endedAt?: string;
-}
-
-export interface ToolView {
-  id: string;
-  runId: string;
-  name: string;
-  title: string;
-  category: ApprovalCategory;
-  status: 'running' | 'completed' | 'failed' | 'declined';
-  output?: string;
-  /** Error text from `tool.failed`. */
-  error?: string;
-  startedAt: string;
   durationMs?: number;
 }
 
-export type TimelineItem =
-  | { kind: 'message'; id: string }
-  | { kind: 'tools'; runId: string; toolIds: string[] }
-  | { kind: 'approval'; id: string };
-
-/** Reassembly state for one streaming message: next expected chunk and out-of-order chunks. */
-export interface ChunkCursor {
-  next: number;
-  buffered: Record<number, string>;
+interface ItemBase {
+  /** The run the item belongs to (absent for an event stored without one). */
+  runId?: string;
+  /** `seq` of the event that created the item: items are listed in this order. */
+  seq: number;
+  at: string;
+  /** Fields of the item whose full value was spilled to a file (the field keeps a preview). */
+  spilled?: SpilledField[];
+  /** The first spilled field's file: download it with `client.fileUrl(file.fileId)`. */
+  file?: FileRef;
 }
 
+/** The prompt of a run (from `run.queued`, or a runtime's `message.started` with role `user`). */
+export interface UserMessageItem extends ItemBase {
+  kind: 'user';
+  id: string;
+  text: string;
+  permission?: string;
+  attachments?: AttachmentRef[];
+}
+
+export interface AssistantMessageItem extends ItemBase {
+  kind: 'assistant';
+  /** `messageId`. */
+  id: string;
+  /** Deltas in `chunkIndex` order; replaced by `message.completed.text`. */
+  text: string;
+  streaming: boolean;
+}
+
+export interface ToolItem extends ItemBase {
+  kind: 'tool';
+  /** `toolId`. */
+  id: string;
+  name: string;
+  title?: string;
+  input?: unknown;
+  status: 'running' | 'completed' | 'failed' | 'declined';
+  output?: string;
+  error?: string;
+  durationMs?: number;
+}
+
+export interface ApprovalItem extends ItemBase {
+  kind: 'approval';
+  id: string;
+  title: string;
+  detail?: unknown;
+  /**
+   * `pending` until decided; then the decision (`allow` / `deny`, or a newer hub's value), or
+   * `expired` when its run ended undecided.
+   */
+  state: 'pending' | 'allow' | 'deny' | 'expired' | (string & {});
+  decidedBy?: string;
+}
+
+export type SessionItem = UserMessageItem | AssistantMessageItem | ToolItem | ApprovalItem;
+
+/** One followed session: what its event log has said so far. */
 export interface SessionState {
-  session: Session;
-  lastSequence: number;
+  id: string;
+  /** Session fields from `session.created` / `session.updated` (merged over the listed view). */
+  session?: Partial<SessionView> & { id: string };
+  /** `seq` of the last applied event. */
+  cursor: number;
   connection: ConnectionState;
-  replayIncomplete: boolean;
-  runs: Record<string, Run>;
-  messages: Record<string, MessageView>;
-  tools: Record<string, ToolView>;
-  approvals: Record<string, ApprovalRequest>;
-  timeline: TimelineItem[];
-  /** Internal: `message.delta` reassembly cursors, keyed by messageId. */
-  chunks: Record<string, ChunkCursor>;
-  /**
-   * The run that was active when the session's settings last changed (they apply from the next
-   * run). Settings are "pending for the next run" while this run is still active.
-   */
-  pendingSettingsRunId?: string;
-  /** Internal: the settings `pendingSettingsRunId` started with; reverting to them clears pending. */
-  pendingSettingsBase?: SessionSettings;
-  /**
-   * The most recent `system.warning` (e.g. `setting_reset`: a stored setting the runtime no longer
-   * offers was dropped when `runId` started). `runId` is the run it was raised for, else the latest
-   * run when it arrived (absent if there was none), so UIs can hide it once a newer run starts.
-   */
+  /** The subscription's last error (cleared when it is live again). */
+  error?: UncageClientError;
+  runs: Record<string, RunItem>;
+  /** Run ids in the order they were queued. */
+  runOrder: string[];
+  /** User messages, assistant messages, tool steps and approvals in `seq` order. */
+  items: SessionItem[];
+  /** Internal: `${kind}:${id}` → index in `items`. */
+  index: Record<string, number>;
+  /** Internal: received `message.delta` chunks per message, by `chunkIndex`. */
+  chunks: Record<string, Record<number, string>>;
+  /** The most recent `system.warning`. */
   lastWarning?: { code: string; message: string; runId?: string };
 }
 
-/** A file picked in the composer: validated client-side, then uploaded to the session. */
-export interface DraftAttachment {
+/** A file picked in the composer, uploaded to the session at once. */
+export interface ComposerAttachment {
   localId: string;
   name: string;
-  /** Bytes; `0` when unknown (a React Native file reference without `size`). */
-  size: number;
-  kind: 'image' | 'file' | null;
-  /**
-   * Image preview: an object URL (`blob:`, revoked on remove/clear/send/dispose) for a browser file,
-   * the file's own `uri` for a React Native file reference.
-   */
-  previewUrl?: string;
-  /** `uploading` also covers files queued until a draft's session exists. */
+  /** From the file adapter's `preview` (an object URL on the web, the file's `uri` in React Native). */
+  previewUri?: string;
   status: 'uploading' | 'ready' | 'error';
-  attachment?: Attachment;
+  /** The uploaded file (`status: 'ready'`). */
+  file?: FileView;
   error?: UncageClientError;
 }
 
-export interface AttachmentRejection {
-  name: string;
-  reason: 'type' | 'size' | 'count';
-}
-
-export interface AttachmentsState {
-  /** The session the items upload to; undefined while they are queued for a draft. */
-  sessionId?: string;
-  items: DraftAttachment[];
-  /** Files refused by the most recent `addAttachments` call. */
-  rejected: AttachmentRejection[];
-}
-
-/**
- * A new conversation that has no session yet. `open` is set by `openDraft` and cleared by
- * `selectSession`/`commitDraft`/`closeDraft`; with no active session the store is a draft too.
- */
-export interface DraftState {
-  open: boolean;
-  runtimeId?: string;
-  settings: SessionSettings;
-  /**
-   * A session `commitDraft` already created but could not finish (applying the draft settings
-   * failed); a retry reuses it instead of creating another.
-   */
-  sessionId?: string;
-}
-
-/**
- * Connected mode: the user's computers on an Uncage hub. The mode is detected from the server:
- * a hub serves `GET /machines`; a local daemon answers 404 (`'local'`). Until a probe succeeds
- * (or after a probe failed for another reason) it is `'unknown'`, which UIs treat like local.
- */
-export interface MachinesState {
-  mode: 'unknown' | 'local' | 'connected';
-  list: MachineInfo[];
-  loading: boolean;
-  /** The computer new sessions run on (kept while listed; else the first online one). */
-  selectedId?: string;
-  /** Install/setup commands (`loadInstallInfo`). */
-  install?: InstallInfo;
-  /** The last failed `loadMachines`/`loadInstallInfo` (cleared by the next success). */
+export interface ComposerState {
+  draft: string;
+  attachments: ComposerAttachment[];
+  /** The tier the next run asks for; unset means the hub's default (`write`, capped by the site). */
+  permission?: RunPermission;
+  sending: boolean;
   error?: UncageClientError;
 }
 
 export interface StoreState {
-  runtimes: RuntimeInfo[];
-  runtimesLoading: boolean;
-  sessions: Session[];
+  machines: MachineView[];
+  machinesLoaded: boolean;
+  machinesLoading: boolean;
+  sessions: SessionView[];
+  sessionsLoaded: boolean;
   sessionsLoading: boolean;
-  activeSessionId?: string;
-  active?: SessionState;
-  pendingDecisions: Record<string, 'allow' | 'deny'>;
+  /** `GET /site`: origin and manifest (`maxPermission` caps the composer's tiers). */
+  site?: SiteInfoResponse;
+  /** The session the app shows (persisted through the storage adapter). */
+  currentSessionId?: string;
+  /** From the visibility adapter; while false every stream is paused. */
+  visible: boolean;
+  /** Followed sessions by id. */
+  live: Record<string, SessionState>;
+  composers: Record<string, ComposerState>;
+  /** Approval decisions in flight, by approval id. */
+  deciding: Record<string, 'allow' | 'deny'>;
+  /** The last failed action (dismiss with `actions.dismissError()`). */
   lastError?: UncageClientError;
-  draft: DraftState;
-  attachments: AttachmentsState;
-  /** Active runs across all sessions on the server (polled while watched). */
-  activeRuns: ActiveRunInfo[];
-  machines: MachinesState;
 }
 
-/** Settings of a freshly created session (core's default). */
-export const DEFAULT_SETTINGS: SessionSettings = { permissionMode: 'default' };
+export const ACTIVE_RUN_STATES: ReadonlySet<string> = new Set(['queued', 'running']);
 
-/** True when the composer targets a draft (no session yet) rather than the active session. */
-export const isDraft = (s: StoreState): boolean => s.draft.open || s.activeSessionId === undefined;
-
-export const ACTIVE_RUN_STATES: ReadonlySet<Run['state']> = new Set(['queued', 'running', 'waiting_approval']);
-
-export const userMessageId = (runId: string) => `user_${runId}`;
-
-/** The most recently created run of the session, if any. */
-export function latestRun(runs: Record<string, Run>): Run | undefined {
-  let latest: Run | undefined;
-  for (const r of Object.values(runs)) if (!latest || r.createdAt >= latest.createdAt) latest = r;
-  return latest;
-}
+export const EMPTY_COMPOSER: ComposerState = Object.freeze({ draft: '', attachments: [], sending: false }) as ComposerState;

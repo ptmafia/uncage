@@ -1,7 +1,7 @@
 {
   "name": "@uncage/react",
-  "version": "0.4.0",
-  "description": "Headless React bindings for Uncage: normalized store, event reducer and hooks",
+  "version": "1.0.0-next.0",
+  "description": "Headless React bindings for Uncage 1.0: a store over @uncage/client, event reducer, hooks, and web / React Native platform adapters",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -18,6 +18,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./web": {
+      "types": "./dist/web/index.d.ts",
+      "import": "./dist/web/index.js"
+    },
+    "./native": {
+      "types": "./dist/native/index.d.ts",
+      "import": "./dist/native/index.js"
     }
   },
   "scripts": {
@@ -38,6 +46,8 @@
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "@uncage/hub": "workspace:^",
+    "@uncage/testkit": "workspace:^",
     "jsdom": "^31.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -54,7 +64,8 @@
     "agent",
     "ai-agent",
     "react",
-    "hooks"
+    "hooks",
+    "react-native"
   ],
   "publishConfig": {
     "access": "public"

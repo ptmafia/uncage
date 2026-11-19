@@ -7,3 +7,4 @@ packages:
   - 'packages/runtime-codex'
   - 'packages/runtime-acp'
   - 'packages/client'
+  - 'packages/react'
