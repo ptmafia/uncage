@@ -30,6 +30,8 @@ export function WeakerIsolation(): JSX.Element {
 export interface RuntimeAvailabilityProps {
   /** What the computer reported (`MachineView.runtimes`); undefined: an older agent that does not report them. */
   runtimes: RuntimeView[] | undefined;
+  /** The computer is paired but its agent has not connected yet (`MachineView.awaitingAgent`): nothing is outdated. */
+  awaitingAgent?: boolean;
   className?: string;
 }
 
@@ -38,8 +40,9 @@ export interface RuntimeAvailabilityProps {
  * Unavailable), the `reason` and `hint` of an unavailable one, and "Weaker isolation on this
  * computer" when the OS sandbox is `weak` or `none`. Not reported: "Runtime status unknown".
  */
-export function RuntimeAvailability({ runtimes, className }: RuntimeAvailabilityProps): JSX.Element {
+export function RuntimeAvailability({ runtimes, awaitingAgent, className }: RuntimeAvailabilityProps): JSX.Element {
   const { t } = useUi();
+  if (!runtimes && awaitingAgent) return <p className={cx('uc-runtimes-empty', className)}>{t.runtimeAwaiting}</p>;
   if (!runtimes) {
     return (
       <p className={cx('uc-runtimes-empty', className)} role="note">

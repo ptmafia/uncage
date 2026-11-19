@@ -44,6 +44,10 @@ export function MachineList({ client, adapters, locale, ...rest }: MachineListPr
   return locale === undefined ? view : <UncageUIProvider locale={locale}>{view}</UncageUIProvider>;
 }
 
+/** "Online", "Not connected yet" (paired, its agent has not called the hub), or "Offline · seen …". */
+export const machineState = (t: Strings, m: MachineView, now: number): string =>
+  m.online ? t.machineOnline : m.awaitingAgent ? t.machineAwaiting : t.machineOffline(t.ago(now - Date.parse(m.lastSeenAt)));
+
 const via = (t: Strings, v: MachineView['connectedVia']): string | undefined =>
   v === 'loopback' ? t.viaLoopback : v === 'ticket' ? t.viaTicket : v ? t.via(v) : undefined;
 
@@ -119,10 +123,10 @@ function MachineRow({ machine: m, origin, highlighted, onRevoke }: { machine: Ma
     <li ref={ref} className="uc-machine-card" aria-labelledby={nameId} data-highlight={highlighted || undefined} {...(highlighted ? { 'aria-current': 'true' as const } : {})}>
       <div className="uc-machine-card-head">
         <span className="uc-machine-dot" data-online={m.online || undefined} aria-hidden />
-        <h3 id={nameId} className="uc-machine-card-name">
+        <h3 id={nameId} className="uc-machine-card-name" title={m.name}>
           {m.name}
         </h3>
-        <span className="uc-machine-card-state">{m.online ? t.machineOnline : t.machineOffline(t.ago(now - Date.parse(m.lastSeenAt)))}</span>
+        <span className="uc-machine-card-state">{machineState(t, m, now)}</span>
         {grant === 'accepted' && (
           <span className="uc-pill" data-tone="ok">
             {t.grantAccepted}
@@ -146,7 +150,7 @@ function MachineRow({ machine: m, origin, highlighted, onRevoke }: { machine: Ma
       {added && <p className="uc-machine-card-meta">{added}</p>}
       {grant === 'pending' && <p className="uc-connect-note">{t.grantPendingHint(origin ?? '<site>')}</p>}
       {grant === 'none' && <p className="uc-connect-note">{t.grantNoneHint}</p>}
-      <RuntimeAvailability runtimes={m.runtimes} />
+      <RuntimeAvailability runtimes={m.runtimes} {...(m.awaitingAgent ? { awaitingAgent: true } : {})} />
       {confirming && (
         <div className="uc-machine-confirm" role="group" aria-labelledby={confirmId}>
           <p id={confirmId} className="uc-machine-confirm-title">

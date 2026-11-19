@@ -25,12 +25,46 @@ export interface ConnectHeadlessProps {
   className?: string;
 }
 
+/** A ticket being shown: everything the poll needs, kept from issue to the end of the grace period. */
+type Issued = {
+  ticket: TicketIssueResponse;
+  /** Local clock: when the ticket stops working (request start + its TTL, so never later than the hub's). */
+  deadline: number;
+  /** Ids on the account before the ticket existed. */
+  baseline: Set<string>;
+  /** Hub clock: when the hub issued the ticket (`expiresAt − TTL`); NaN when `expiresAt` cannot be read. */
+  issuedAt: number;
+};
+
 type Phase =
   | { kind: 'idle'; error?: string }
   | { kind: 'issuing' }
-  | { kind: 'issued'; ticket: TicketIssueResponse; deadline: number; baseline: Set<string>; issuedAt: number }
-  | { kind: 'expired' }
+  | { kind: 'issued'; issued: Issued }
+  /** `settled` once the grace period after expiry passed with no computer. */
+  | { kind: 'expired'; issued: Issued; settled: boolean }
   | { kind: 'connected'; machine: MachineView };
+
+/**
+ * After the countdown ends the flow keeps checking this long: an exchange that the hub accepted just
+ * before expiry (or while this clock ran ahead) still shows its notice instead of "Nothing was connected".
+ */
+export const TICKET_GRACE_MS = 30_000;
+/** Hub clock: a computer created up to this long before the hub's issue time still counts (nodes of a multi-node hub disagree a little). */
+const CREATED_SKEW_MS = 5_000;
+
+/**
+ * The ticket machine, if it joined: not on the account before, joined by ticket and created (hub
+ * clock) at or after the hub issued the ticket (both sides of that comparison are hub time).
+ */
+function ticketMachine(machines: MachineView[], issued: Issued): MachineView | undefined {
+  return machines.find((m) => {
+    if (issued.baseline.has(m.id) || m.connectedVia !== 'ticket') return false;
+    // Unknown on an older hub: the baseline decides.
+    if (m.createdAt === undefined || !Number.isFinite(issued.issuedAt)) return true;
+    const created = Date.parse(m.createdAt);
+    return !Number.isFinite(created) || created >= issued.issuedAt - CREATED_SKEW_MS;
+  });
+}
 
 const clock = (ms: number) => {
   const s = Math.max(0, Math.ceil(ms / 1000));
@@ -42,7 +76,8 @@ const clock = (ms: number) => {
  * machines): issues a one-time ticket (`issueTicket`, 10 minutes, single use, bound to the account)
  * and shows `uncage connect <site> --ticket …` with a copy button, the hub's warning ("Do not send
  * this command to anyone, including support.") in an amber block and a countdown. Polls
- * `machines()` every 3 s until the ticket expires; a computer that joined by ticket since then shows
+ * `machines()` every 3 s until the ticket expires and for 30 s after (an exchange just before expiry
+ * still shows); a computer that joined by ticket since then shows
  * the `<NewMachineNotice>` ("<name> · <os> · <ip> connected just now. Not you? Disconnect").
  */
 export function ConnectHeadless(props: ConnectHeadlessProps): JSX.Element {
@@ -75,49 +110,59 @@ function ConnectHeadlessView({ client: clientProp, pollMs = TICKET_POLL_MS, onCo
     try {
       // Computers already on the account are not the ticket's.
       const before = await client.machines();
+      // `expiresAt` is hub time and this clock may disagree with it by any amount, so it is never
+      // compared with `Date.now()`. The hub issues the ticket after this request starts, so it works
+      // at least until `sent + TTL` here: the countdown and the polling window use that.
+      const sent = Date.now();
       const ticket = await client.issueTicket();
-      const at = Date.now();
-      // The hub's clock may differ from this one: count down the hub's TTL from receipt, never more than 10 min.
-      const left = Math.min(Math.max(0, Date.parse(ticket.expiresAt) - at), TICKET_TTL_MS);
       if (!mounted.current) return;
-      setNow(at);
-      setPhase({ kind: 'issued', ticket, deadline: at + (Number.isFinite(left) ? left : TICKET_TTL_MS), baseline: new Set(before.map((m) => m.id)), issuedAt: Date.parse(ticket.expiresAt) - TICKET_TTL_MS });
+      setNow(Date.now());
+      setPhase({
+        kind: 'issued',
+        issued: { ticket, deadline: sent + TICKET_TTL_MS, baseline: new Set(before.map((m) => m.id)), issuedAt: Date.parse(ticket.expiresAt) - TICKET_TTL_MS },
+      });
     } catch (e) {
       if (mounted.current) setPhase({ kind: 'idle', error: t.headlessFailed(errorMessage(t, e)) });
     }
   };
 
-  // Countdown, polling and expiry while the command is valid.
-  const issued = phase.kind === 'issued' ? phase : undefined;
+  // Countdown, polling and expiry from issue until the grace period after expiry ends.
+  const issued = phase.kind === 'issued' || phase.kind === 'expired' ? phase.issued : undefined;
   useEffect(() => {
     if (!issued) return;
     let stopped = false;
-    const tick = setInterval(() => {
-      const n = Date.now();
-      setNow(n);
-      if (n >= issued.deadline) setPhase((p) => (p === issued ? { kind: 'expired' } : p));
-    }, 1000);
-    const poll = setInterval(() => {
-      if (Date.now() >= issued.deadline) return;
+    const ours = (p: Phase) => (p.kind === 'issued' || p.kind === 'expired') && p.issued === issued;
+    const check = () =>
       client.machines().then(
         (machines) => {
           if (stopped) return;
-          const joined = machines.find(
-            (m) =>
-              !issued.baseline.has(m.id) &&
-              m.connectedVia === 'ticket' &&
-              // Hub time: created after this ticket was issued (unknown on an older hub: the baseline decides).
-              (m.createdAt === undefined || !Number.isFinite(issued.issuedAt) || Date.parse(m.createdAt) >= issued.issuedAt - 1000),
-          );
+          const joined = ticketMachine(machines, issued);
           if (!joined) return;
-          setPhase((p) => (p === issued ? { kind: 'connected', machine: joined } : p));
+          stopped = true;
+          setPhase((p) => (ours(p) ? { kind: 'connected', machine: joined } : p));
           onConnectedRef.current?.(joined);
           if (store) void store.actions.loadMachines();
         },
         // A failed poll is retried on the next tick.
         () => undefined,
       );
+    const poll = setInterval(() => {
+      if (!stopped) void check();
     }, pollMs);
+    const tick = setInterval(() => {
+      const n = Date.now();
+      setNow(n);
+      if (n >= issued.deadline + TICKET_GRACE_MS) {
+        clearInterval(tick);
+        clearInterval(poll);
+        // One last look before saying nothing connected.
+        void check().then(() => {
+          if (!stopped) setPhase((p) => (ours(p) ? { kind: 'expired', issued, settled: true } : p));
+        });
+      } else if (n >= issued.deadline) {
+        setPhase((p) => (p.kind === 'issued' && p.issued === issued ? { kind: 'expired', issued, settled: false } : p));
+      }
+    }, 1000);
     return () => {
       stopped = true;
       clearInterval(tick);
@@ -140,16 +185,16 @@ function ConnectHeadlessView({ client: clientProp, pollMs = TICKET_POLL_MS, onCo
     body = (
       <>
         <p className="uc-connect-step-title uc-headless-run">{t.headlessRun}</p>
-        <CopyCommand command={phase.ticket.command} />
+        <CopyCommand command={phase.issued.ticket.command} />
         <p className="uc-banner uc-headless-warning" data-tone="warn" role="note">
           <ShieldAlert aria-hidden />
-          <span className="uc-banner-text">{phase.ticket.warning || TICKET_WARNING}</span>
+          <span className="uc-banner-text">{phase.issued.ticket.warning || TICKET_WARNING}</span>
         </p>
         <p className="uc-connect-status uc-headless-status">
           <span className="uc-live-dot" aria-hidden />
           <span>{t.headlessWaiting}</span>
           <span className="uc-headless-expiry">
-            {t.headlessSingleUse} <span>{t.headlessExpiresIn(clock(phase.deadline - now))}</span>
+            {t.headlessSingleUse} <span>{t.headlessExpiresIn(clock(phase.issued.deadline - now))}</span>
           </span>
         </p>
       </>
@@ -157,8 +202,8 @@ function ConnectHeadlessView({ client: clientProp, pollMs = TICKET_POLL_MS, onCo
   } else if (phase.kind === 'expired') {
     body = (
       <>
-        <p className="uc-connect-muted" role="status">
-          {t.headlessExpired}
+        <p className="uc-connect-muted" role="status" data-state={phase.settled ? 'expired' : 'checking'}>
+          {phase.settled ? t.headlessExpired : t.headlessExpiredChecking}
         </p>
         <div>
           <button type="button" className="uc-btn uc-btn-primary" onClick={() => void issue()}>

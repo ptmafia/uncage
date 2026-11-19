@@ -70,7 +70,7 @@ import { ConnectHeadless } from '@uncage/react-ui';
 <ConnectHeadless client={client} />;
 ```
 
-**Connect a headless computer** creates a one-time ticket (single use, 10 minutes) and shows `uncage connect <site> --ticket …` with a copy button, the warning **Do not send this command to anyone, including support.**, and a countdown. When the computer has used it, the command is replaced by **<name> · <OS> · <IP> connected just now. Not you? Disconnect**; Disconnect revokes that computer at once.
+**Connect a headless computer** creates a one-time ticket (single use, 10 minutes) and shows `uncage connect <site> --ticket …` with a copy button, the warning **Do not send this command to anyone, including support.**, and a countdown of the full 10 minutes. It keeps checking for 30 seconds after the countdown ends, so a computer that used the command at the last moment is still shown. When the computer has used it, the command is replaced by **“<name>” (<OS> · <IP>) connected just now. Not you? Disconnect**; Disconnect revokes that computer at once.
 
 ### Your computers
 
@@ -80,6 +80,6 @@ import { MachineList } from '@uncage/react-ui';
 <MachineList client={client} highlight={new URLSearchParams(location.search).get('disconnect') ?? undefined} />;
 ```
 
-Each computer shows whether it is online, its OS and IP, how it connected (from its browser, or with a ticket), whether it has confirmed your site's access (and the `uncage sites accept <site>` command when a change waits for confirmation), and each runtime: Ready, Sign-in needed or Unavailable with the reason and the fix, **Weaker isolation on this computer**, or **Runtime status unknown**. **Disconnect** asks first, then revokes the computer. `highlight` marks the computer the "a computer just connected" notification linked to (`?disconnect=<id>`, or the hub's `/uncage/machines/<id>/disconnect` link); if it is already gone, the list says so.
+Each computer shows whether it is online (a computer just paired shows **Not connected yet** until the Uncage agent on it first reaches your site), its OS and IP, how it connected (from its browser, or with a ticket), whether it has confirmed your site's access (and the `uncage sites accept <site>` command when a change waits for confirmation), and each runtime: Ready, Sign-in needed or Unavailable with the reason and the fix, **Weaker isolation on this computer**, or **Runtime status unknown**. **Disconnect** asks first, then revokes the computer. `highlight` marks the computer the "a computer just connected" notification linked to (`?disconnect=<id>`, or the hub's `/uncage/machines/<id>/disconnect` link); if it is already gone, the list says so.
 
 `<RuntimeAvailability runtimes={machine.runtimes} />` is the runtime list on its own, and `<RuntimeSelector>` in the new-session flow disables an unavailable runtime with the same reason.

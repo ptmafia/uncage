@@ -7,7 +7,7 @@ export { Composer } from './components/Composer.js';
 export { ConnectionBanner } from './components/ConnectionBanner.js';
 export { ConnectMachine, CONNECT_POLL_MS } from './components/ConnectMachine.js';
 export type { ConnectMachineProps, InstallCommands } from './components/ConnectMachine.js';
-export { ConnectHeadless, TICKET_POLL_MS } from './components/ConnectHeadless.js';
+export { ConnectHeadless, TICKET_GRACE_MS, TICKET_POLL_MS } from './components/ConnectHeadless.js';
 export type { ConnectHeadlessProps } from './components/ConnectHeadless.js';
 export { CopyCommand } from './components/CopyCommand.js';
 export { ConversationHeader } from './components/ConversationHeader.js';

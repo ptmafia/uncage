@@ -3,6 +3,7 @@ import { ChevronDown } from 'lucide-react';
 import { useRef, type JSX } from 'react';
 import { useUi } from '../context.js';
 import { Popover } from './composer/Popover.js';
+import { machineState } from './MachineList.js';
 import { RuntimeIcon } from './RuntimeIcon.js';
 import { iconOf } from './RuntimeSelector.js';
 
@@ -28,7 +29,7 @@ export function MachineStatus({ selectedId, onSelect, onConnect }: MachineStatus
   const current = machines.find((m) => m.id === selectedId);
   if (machines.length === 0) return null;
   const now = Date.now();
-  const status = (m: MachineView) => (m.online ? t.machineOnline : t.machineOffline(t.ago(now - Date.parse(m.lastSeenAt))));
+  const status = (m: MachineView) => machineState(t, m, now);
   const name = current?.name ?? t.machineLabel;
   const online = current?.online === true;
   return (

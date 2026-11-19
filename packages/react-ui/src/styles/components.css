@@ -2421,6 +2421,20 @@ a.uc-file-chip:focus-visible {
 .uc-new-machine-text strong {
   font-weight: 600;
 }
+/* The agent-chosen name: quoted, bold, capped, so it reads apart from the hub's OS and IP. */
+.uc-new-machine-name {
+  display: inline-block;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  font-weight: 600;
+  color: var(--uncage-ink);
+}
+.uc-new-machine-details {
+  color: var(--uncage-ink-2);
+}
 .uc-new-machine-error {
   font-size: var(--uncage-text-caption);
   line-height: var(--uncage-text-caption-lh);
@@ -2472,6 +2486,10 @@ a.uc-file-chip:focus-visible {
 }
 .uc-root .uc-machine-card-name {
   margin: 0;
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--uncage-text-heading);
   line-height: var(--uncage-text-heading-lh);
   font-weight: 600;

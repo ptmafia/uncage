@@ -36,7 +36,7 @@ export function ConversationHeader(): JSX.Element | null {
           )}
         </>
       )}
-      {machine && !reported && (
+      {machine && !reported && !machine.awaitingAgent && (
         <span className="uc-pill" data-tone="neutral" title={t.runtimeUnknownHint}>
           {t.runtimeUnknown}
         </span>

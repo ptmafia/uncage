@@ -3,16 +3,26 @@ import { UncageProvider, UncageStoreContext, type StoreAdapters } from '@uncage/
 import { webAdapters } from '@uncage/react/web';
 import { useContext, useState, type JSX } from 'react';
 
+const clientKeys = new WeakMap<UncageClient, number>();
+let nextClientKey = 0;
+/** A stable key per client object, so a new `client` prop gets a new store (the old one is disposed). */
+const keyOf = (c: UncageClient): number => {
+  let k = clientKeys.get(c);
+  if (k === undefined) clientKeys.set(c, (k = ++nextClientKey));
+  return k;
+};
+
 /**
- * `client` given: a store of the component's own (web adapters unless `adapters` is given); else the
- * surrounding `<UncageProvider>`'s. `name` is used in the error when there is neither.
+ * `client` given: a store of the component's own (web adapters unless `adapters` is given), made
+ * again when `client` changes; else the surrounding `<UncageProvider>`'s. `name` is used in the error
+ * when there is neither.
  */
 export function WithStore({ client, adapters, name, children }: { client?: UncageClient; adapters?: StoreAdapters; name: string; children: JSX.Element }): JSX.Element {
   const outer = useContext(UncageStoreContext);
-  const [own] = useState(() => (client ? { client, adapters: adapters ?? webAdapters() } : undefined));
-  if (own) {
+  const [defaultAdapters] = useState(() => adapters ?? webAdapters());
+  if (client) {
     return (
-      <UncageProvider client={own.client} adapters={own.adapters}>
+      <UncageProvider key={keyOf(client)} client={client} adapters={adapters ?? defaultAdapters}>
         {children}
       </UncageProvider>
     );

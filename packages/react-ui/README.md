@@ -133,19 +133,25 @@ import { ConnectHeadless, MachineList, PairPage } from '@uncage/react-ui';
 - **`<ConnectHeadless client? pollMs? onConnected? locale? theme?>`** — **Connect a headless
   computer** issues a ticket (`issueTicket`: single use, 10 minutes, bound to the account) and shows
   `uncage connect <site> --ticket …` with a copy button, the warning **Do not send this command to
-  anyone, including support.** in an amber block, and a countdown. It polls `machines()` every 3 s
-  until the ticket expires ("This command expired… Create a new command"). A computer that joined by
-  ticket since then replaces the command with the notice **<name> · <os> · <ip> connected just now.
-  Not you? Disconnect** (`<NewMachineNotice>`); Disconnect revokes it at once.
+  anyone, including support.** in an amber block, and a countdown. The countdown is the 10-minute
+  TTL counted on the browser's clock from the request (the hub's `expiresAt` is never compared with
+  the browser's clock, which may disagree with the hub's). It polls `machines()` every 3 s until
+  then and for 30 s after (`TICKET_GRACE_MS`), so an exchange just before expiry still shows, and
+  only then says "This command expired… Nothing was connected" (with "Create a new command"). A
+  computer that joined by ticket since then replaces the command with the notice **“<name>” (<os> ·
+  <ip>) connected just now. Not you? Disconnect** (`<NewMachineNotice>`; the agent-chosen name is
+  set apart from the hub's OS and IP); Disconnect revokes it at once.
 - **`<MachineList client? highlight? pollMs? onDisconnected? locale? theme?>`** — every computer:
-  name, online / "Offline · seen …", OS, IP, how it connected ("Connected from its browser" /
+  name, online / "Offline · seen …" / "Not connected yet" (paired, its agent has not called the hub:
+  `MachineView.awaitingAgent`), OS, IP, how it connected ("Connected from its browser" /
   "Connected with a ticket"), the date added, its grant ("Access confirmed", "Waiting for
   confirmation" with the `uncage sites accept <site>` hint, "Not confirmed yet") and
   `<RuntimeAvailability>` for its runtimes. **Disconnect** asks to confirm, then revokes. A
   `highlight` id that is no longer on the account says so.
 - **`<RuntimeAvailability runtimes>`** — read-only runtimes of a computer: Ready / Sign-in needed /
   Unavailable with the `reason` and `hint`, **Weaker isolation on this computer** for a `weak` or
-  `none` OS sandbox, **Runtime status unknown** when the computer does not report them.
+  `none` OS sandbox, **Runtime status unknown** when the computer does not report them (or, with
+  `awaitingAgent`, that they show once its agent starts).
 - **`<RuntimeSelector machineId value onChange>`** (new-session flow) disables an unavailable
   runtime and explains it with the same `reason` / `hint`.
 

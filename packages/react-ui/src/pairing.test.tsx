@@ -1,8 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { UncageClientError, type MachineView } from '@uncage/client';
-import { DEFAULT_MANIFEST, TICKET_WARNING } from '@uncage/protocol';
+import { DEFAULT_MANIFEST, TICKET_TTL_MS, TICKET_WARNING } from '@uncage/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentChat, ConnectHeadless, MachineList, PairPage, RuntimeSelector, UncageProvider } from './index.js';
+import { AgentChat, ConnectHeadless, ConnectMachine, MachineList, PairPage, RuntimeSelector, TICKET_GRACE_MS, UncageProvider } from './index.js';
 import { AT, fakeClient, machine, runtime } from './test-fixtures.js';
 
 afterEach(() => {
@@ -83,6 +83,41 @@ describe('PairPage', () => {
   });
 });
 
+describe('PairPage safeguards', () => {
+  it('no account from the hub: says so instead of dropping the account line', async () => {
+    const f = fakeClient();
+    f.client.pairInfo.mockResolvedValue({ origin: 'https://site.test', manifest: DEFAULT_MANIFEST, manifestHash: 'h' });
+    render(<PairPage client={f.client} params={PARAMS} switchAccountHref="/logout" onRedirect={vi.fn()} />);
+    const note = await screen.findByText(/didn't say which account you're signed in as/);
+    expect(note.closest('[data-unknown]')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Switch account' })).toBeTruthy();
+  });
+
+  it('a redirect that is not the loopback callback is not opened', async () => {
+    const f = fakeClient();
+    f.client.pairInfo.mockResolvedValue({ origin: 'https://site.test', manifest: DEFAULT_MANIFEST, manifestHash: 'h', account: { id: 'u1' } });
+    f.client.approvePair.mockResolvedValue({ redirect: 'https://evil.test/cb?code=c1&state=st_1' });
+    const onRedirect = vi.fn();
+    render(<PairPage client={f.client} params={PARAMS} onRedirect={onRedirect} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Connect this computer' }));
+    expect((await screen.findByRole('alert')).textContent).toContain('unexpected address');
+    expect(onRedirect).not.toHaveBeenCalled();
+  });
+
+  it('a double click approves once', async () => {
+    const f = fakeClient();
+    f.client.pairInfo.mockResolvedValue({ origin: 'https://site.test', manifest: DEFAULT_MANIFEST, manifestHash: 'h', account: { id: 'u1' } });
+    f.client.approvePair.mockResolvedValue({ redirect: 'http://127.0.0.1:45678/cb?code=c1&state=st_1' });
+    const onRedirect = vi.fn();
+    render(<PairPage client={f.client} params={PARAMS} onRedirect={onRedirect} />);
+    const button = await screen.findByRole('button', { name: 'Connect this computer' });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(onRedirect).toHaveBeenCalledTimes(1));
+    expect(f.client.approvePair).toHaveBeenCalledTimes(1);
+  });
+});
+
 const ticketMachine = (o: Partial<MachineView> = {}): MachineView =>
   machine({ id: 'mach_t', name: 'ci-runner', os: 'linux', ip: '203.0.113.7', connectedVia: 'ticket', createdAt: new Date().toISOString(), runtimes: undefined, ...o });
 
@@ -101,7 +136,9 @@ describe('ConnectHeadless', () => {
     await waitFor(() => expect(f.client.machines.mock.calls.length).toBeGreaterThan(1));
     f.client.machines.mockResolvedValue([ticketMachine()]);
     const notice = await screen.findByRole('status', { name: 'New computer connected' });
-    expect(notice.textContent).toContain('ci-runner · Linux · 203.0.113.7 connected just now.');
+    expect(notice.textContent).toContain('ci-runner (Linux · 203.0.113.7) connected just now.');
+    // The agent-chosen name is its own element, apart from the hub's OS and IP.
+    expect(notice.querySelector('.uc-new-machine-name')!.textContent).toBe('ci-runner');
     expect(notice.textContent).toContain('Not you?');
     // The command is gone once used.
     expect(screen.queryByText('uncage connect https://site.test --ticket uct_x')).toBeNull();
@@ -122,26 +159,93 @@ describe('ConnectHeadless', () => {
     expect(screen.queryByRole('status', { name: 'New computer connected' })).toBeNull();
   });
 
-  it('the command expires: polling stops and a new one can be created', async () => {
+  /** A ticket as a hub whose clock is `skewMs` ahead of this one issues it now. */
+  const skewedTicket = (skewMs: number) => ({
+    ticket: 'uct_x',
+    expiresAt: new Date(Date.now() + skewMs + TICKET_TTL_MS).toISOString(),
+    command: 'cmd',
+    warning: TICKET_WARNING,
+  });
+  const advance = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+
+  it('the command expires after the TTL on this clock; it keeps checking for a grace period, then polling stops', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const f = fakeClient({ machines: [] });
-    f.client.issueTicket.mockResolvedValue({ ticket: 'uct_x', expiresAt: new Date(Date.now() + 5_000).toISOString(), command: 'cmd', warning: TICKET_WARNING });
-    render(<ConnectHeadless client={f.client} pollMs={1000} />);
+    f.client.issueTicket.mockResolvedValue(skewedTicket(0));
+    render(<ConnectHeadless client={f.client} pollMs={3000} />);
     fireEvent.click(screen.getByRole('button', { name: 'Connect a headless computer' }));
     await screen.findByText('cmd');
-    expect(screen.getByText('Expires in 0:05')).toBeTruthy();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(6_000);
-    });
-    expect(screen.getByText(/This command expired/)).toBeTruthy();
+    expect(screen.getByText(/Expires in (10:00|9:59)/)).toBeTruthy();
+    await advance(TICKET_TTL_MS + 1_000);
+    // Expired, but an exchange just before the end may still show up.
+    expect(screen.getByText(/Checking whether a computer connected just before/)).toBeTruthy();
     expect(screen.queryByText('cmd')).toBeNull();
-    const calls = f.client.machines.mock.calls.length;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5_000);
-    });
+    let calls = f.client.machines.mock.calls.length;
+    await advance(6_000);
+    expect(f.client.machines.mock.calls.length).toBeGreaterThan(calls);
+    await advance(TICKET_GRACE_MS);
+    expect(screen.getByText(/This command expired without being used/)).toBeTruthy();
+    calls = f.client.machines.mock.calls.length;
+    await advance(10_000);
     expect(f.client.machines.mock.calls.length).toBe(calls);
     fireEvent.click(screen.getByRole('button', { name: 'Create a new command' }));
     await waitFor(() => expect(f.client.issueTicket).toHaveBeenCalledTimes(2));
+  });
+
+  it('an exchange the hub accepted just before expiry still shows its notice (grace period)', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const f = fakeClient({ machines: [] });
+    f.client.issueTicket.mockResolvedValue(skewedTicket(0));
+    render(<ConnectHeadless client={f.client} pollMs={3000} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Connect a headless computer' }));
+    await screen.findByText('cmd');
+    // Polls fail right up to the end, so the last in-window poll never saw the computer.
+    f.client.machines.mockRejectedValue(new Error('offline'));
+    await advance(TICKET_TTL_MS + 1_000);
+    expect(screen.getByText(/Checking whether/)).toBeTruthy();
+    f.client.machines.mockResolvedValue([ticketMachine({ createdAt: new Date(Date.now() - 2_000).toISOString() })]);
+    await advance(3_500);
+    const notice = screen.getByRole('status', { name: 'New computer connected' });
+    expect(notice.textContent).toContain('connected just now.');
+  });
+
+  it('a hub clock far behind this one: the command is usable for the full TTL and the hub-time createdAt counts', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const skew = -60 * 60_000; // hub is an hour behind: expiresAt is already in this clock's past
+    const f = fakeClient({ machines: [] });
+    f.client.issueTicket.mockResolvedValue(skewedTicket(skew));
+    render(<ConnectHeadless client={f.client} pollMs={1000} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Connect a headless computer' }));
+    await screen.findByText('cmd');
+    expect(screen.getByText(/Expires in (10:00|9:59)/)).toBeTruthy();
+    await advance(5 * 60_000);
+    expect(screen.getByText('cmd')).toBeTruthy();
+    expect(screen.getByText(/Expires in (5:00|4:59)/)).toBeTruthy();
+    // The hub stamps createdAt with its own (behind) clock.
+    f.client.machines.mockResolvedValue([ticketMachine({ createdAt: new Date(Date.now() + skew).toISOString() })]);
+    await advance(1_500);
+    expect(screen.getByRole('status', { name: 'New computer connected' })).toBeTruthy();
+  });
+
+  it('a hub clock far ahead of this one: never shows more than the TTL; a machine created before the issue (hub time) is not the ticket one', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const skew = 60 * 60_000;
+    const f = fakeClient({ machines: [] });
+    f.client.issueTicket.mockResolvedValue(skewedTicket(skew));
+    render(<ConnectHeadless client={f.client} pollMs={1000} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Connect a headless computer' }));
+    await screen.findByText('cmd');
+    expect(screen.getByText(/Expires in (10:00|9:59)/)).toBeTruthy();
+    // Created (hub time) a minute before the hub issued the ticket: an earlier ticket's computer.
+    f.client.machines.mockResolvedValue([ticketMachine({ createdAt: new Date(Date.now() + skew - 60_000).toISOString() })]);
+    await advance(3_000);
+    expect(screen.queryByRole('status', { name: 'New computer connected' })).toBeNull();
+    f.client.machines.mockResolvedValue([ticketMachine({ id: 'mach_new', createdAt: new Date(Date.now() + skew).toISOString() })]);
+    await advance(1_500);
+    expect(screen.getByRole('status', { name: 'New computer connected' })).toBeTruthy();
   });
 
   it('a refused ticket says why', async () => {
@@ -203,6 +307,26 @@ describe('MachineList', () => {
     const old = screen.getByRole('listitem', { name: 'Old laptop' });
     expect(within(old).getByText('Runtime status unknown')).toBeTruthy();
     expect(within(old).getByText('Not confirmed yet')).toBeTruthy();
+  });
+
+  it('a computer paired but whose agent never connected says so (not online, nothing to update)', async () => {
+    const f = fakeClient({ machines: [machine({ id: 'fresh', name: 'Fresh box', online: false, awaitingAgent: true, runtimes: undefined, connectedVia: 'ticket' })] });
+    render(<MachineList client={f.client} />);
+    const item = await screen.findByRole('listitem', { name: 'Fresh box' });
+    expect(within(item).getByText('Not connected yet')).toBeTruthy();
+    expect(within(item).getByText(/runtimes show here once the Uncage agent on it starts/)).toBeTruthy();
+    expect(within(item).queryByText('Runtime status unknown')).toBeNull();
+    expect(within(item).queryByText(/Offline/)).toBeNull();
+  });
+
+  it('a new client prop gets its own store (the list of the new account)', async () => {
+    const a = fakeClient({ machines: [machine({ id: 'a1', name: 'Alpha' })] });
+    const b = fakeClient({ machines: [machine({ id: 'b1', name: 'Beta' })] });
+    const { rerender } = render(<MachineList client={a.client} />);
+    expect(await screen.findByRole('listitem', { name: 'Alpha' })).toBeTruthy();
+    rerender(<MachineList client={b.client} />);
+    expect(await screen.findByRole('listitem', { name: 'Beta' })).toBeTruthy();
+    expect(screen.queryByRole('listitem', { name: 'Alpha' })).toBeNull();
   });
 
   it('disconnect asks to confirm, then revokes', async () => {
@@ -280,4 +404,39 @@ describe('AgentChat with no computer', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Connect a headless computer' }));
     expect(await screen.findByText('uncage connect https://site.test --ticket uct_x')).toBeTruthy();
   });
+});
+
+describe('ConnectMachine', () => {
+  it('GET /site failing shows the error with Retry, and Retry loads the command', async () => {
+    const f = fakeClient({ machines: [] });
+    f.client.siteInfo.mockRejectedValueOnce(new UncageClientError({ code: 'internal', message: 'boom', status: 500, terminal: false }));
+    render(
+      <UncageProvider client={f.client}>
+        <ConnectMachine variant="inline" />
+      </UncageProvider>,
+    );
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain("Couldn't load the command");
+    expect(screen.queryByText('Loading the command…')).toBeNull();
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('uncage connect https://site.test')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(f.client.siteInfo).toHaveBeenCalledTimes(2);
+  });
+
+  it('the header menu opens "Connect another computer…"; a computer that comes online is selected for new sessions', async () => {
+    const first = machine({ id: 'mac_1', name: 'Studio Mac' });
+    const f = fakeClient({ machines: [first], sessions: [] });
+    render(<AgentChat client={f.client} />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Computer: Studio Mac/ }));
+    fireEvent.click(await screen.findByText('Connect another computer…'));
+    const dialog = await screen.findByRole('dialog', { name: 'Connect your computer' });
+    expect(await within(dialog).findByText('uncage connect https://site.test')).toBeTruthy();
+    expect(within(dialog).getByText('Waiting for your computer…')).toBeTruthy();
+    f.client.machines.mockResolvedValue([first, machine({ id: 'mac_2', name: 'New Laptop' })]);
+    expect(await within(dialog).findByText('Connected: New Laptop', undefined, { timeout: 8_000 })).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: /^Computer: New Laptop/ })).toBeTruthy();
+  }, 15_000);
 });

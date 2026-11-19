@@ -90,7 +90,9 @@ describe('pairing UI against a real hub', () => {
     const { machineId } = (await res!.json()) as { machineId: string };
 
     const notice = await screen.findByRole('status', { name: 'New computer connected' }, TIMEOUT);
-    expect(notice.textContent).toContain(`ci-runner · Linux · ${IP} connected just now.`);
+    expect(notice.textContent).toContain(`ci-runner (Linux · ${IP}) connected just now.`);
+    // Paired, but its agent has not called the hub yet: not online (hub fix, round 1).
+    expect((await client.machines()).find((m) => m.id === machineId)).toMatchObject({ online: false, awaitingAgent: true });
     fireEvent.click(within(notice).getByRole('button', { name: 'Disconnect' }));
     await screen.findByText(/ci-runner was disconnected/, undefined, TIMEOUT);
     expect((await client.machines()).map((m) => m.id)).not.toContain(machineId);

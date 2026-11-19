@@ -1,4 +1,5 @@
 import type { PairInfoResponse, UncageClient } from '@uncage/client';
+import { isLoopbackCallback } from '@uncage/protocol';
 import { CheckCircle2, Laptop, XCircle } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type JSX } from 'react';
 import { cx, UncageUIProvider, useUi } from '../context.js';
@@ -59,6 +60,16 @@ export function PairPage(props: PairPageProps): JSX.Element {
   );
 }
 
+/** `http://127.0.0.1:<port>/cb?…`: the callback the hub accepts, with its query. */
+function isLoopbackRedirect(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.hash === '' && u.username === '' && u.password === '' && isLoopbackCallback(`${u.protocol}//${u.host}${u.pathname}`);
+  } catch {
+    return false;
+  }
+}
+
 function PairPageView({ client: clientProp, params, switchAccountHref, onRedirect, onCancel, theme = 'auto', className }: PairPageProps): JSX.Element {
   const { t, locale } = useUi();
   const client = useClientOf(clientProp, 'PairPage');
@@ -82,15 +93,22 @@ function PairPageView({ client: clientProp, params, switchAccountHref, onRedirec
     };
   }, [client, key]);
 
+  // Two clicks in one frame both see `approving: false` in their render's closure: the ref stops the second.
+  const approving = useRef(false);
   const approve = async () => {
-    if (phase.kind !== 'ready' || phase.approving) return;
+    if (phase.kind !== 'ready' || phase.approving || approving.current) return;
+    approving.current = true;
     setPhase({ ...phase, approving: true, error: undefined } as Phase);
     try {
       const { redirect } = await client.approvePair(req);
+      // Defense in depth (the hub already checks): only ever navigate to the loopback callback.
+      if (!isLoopbackRedirect(redirect)) throw new Error(t.pairBadRedirect);
       setPhase({ kind: 'approved' });
       (onRedirect ?? ((url: string) => window.location.assign(url)))(redirect);
     } catch (e) {
       setPhase({ kind: 'ready', info: phase.info, approving: false, error: asError(t, e).message });
+    } finally {
+      approving.current = false;
     }
   };
 
@@ -152,7 +170,17 @@ function PairPageView({ client: clientProp, params, switchAccountHref, onRedirec
         <p className="uc-approve-body">
           {t.pairIntro} <strong className="uc-pair-origin">{info.origin}</strong>.
         </p>
-        {account !== undefined && (
+        {account === undefined ? (
+          // An older hub (or a label it could not read): say so rather than drop the account check.
+          <p className="uc-pair-account" data-unknown="true" role="note">
+            <span>{t.pairAccountUnknown}</span>
+            {switchAccountHref && (
+              <a className="uc-pair-link" href={switchAccountHref}>
+                {t.pairSwitch}
+              </a>
+            )}
+          </p>
+        ) : (
           <p className="uc-pair-account">
             <span>{t.pairSignedInAs(account)}</span>
             {switchAccountHref && (

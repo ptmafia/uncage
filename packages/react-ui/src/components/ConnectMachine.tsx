@@ -1,7 +1,8 @@
 import { useMachines, useStoreSelector, useUncageStore, type MachineView } from '@uncage/react';
 import { CheckCircle2, ChevronRight, Laptop } from 'lucide-react';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type JSX, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type JSX, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { cx, useUi } from '../context.js';
+import { errorMessage } from '../i18n.js';
 import { ConnectHeadless } from './ConnectHeadless.js';
 import { CopyCommand } from './CopyCommand.js';
 
@@ -69,9 +70,28 @@ export function ConnectMachine({ variant = 'dialog', install, onClose, onConnect
   const { machines, loaded } = useMachines({ poll: CONNECT_POLL_MS });
   const store = useUncageStore();
   const origin = useStoreSelector((s) => s.site?.origin);
-  useEffect(() => {
-    if (store.getState().site === undefined) void store.actions.loadSite();
+  // `loadSite` keeps a failure in the store's `lastError` and leaves `site` unset: shown here with Retry,
+  // never an endless "Loading the command…".
+  const [siteError, setSiteError] = useState<unknown>();
+  const [siteLoading, setSiteLoading] = useState(false);
+  const mountedRef = useRef(true);
+  const loadSite = useCallback(async () => {
+    if (store.getState().site !== undefined) return;
+    setSiteError(undefined);
+    setSiteLoading(true);
+    await store.actions.loadSite();
+    if (!mountedRef.current) return;
+    setSiteLoading(false);
+    const s = store.getState();
+    if (s.site === undefined) setSiteError(s.lastError ?? new Error('GET /site failed'));
   }, [store]);
+  useEffect(() => {
+    mountedRef.current = true;
+    void loadSite();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [loadSite]);
   const id = useId();
   const [tab, setTab] = useState<'unix' | 'windows'>('unix');
   // After mount, not in the initializer: the server render (and hydration) must match, and Node has a
@@ -185,7 +205,18 @@ export function ConnectMachine({ variant = 'dialog', install, onClose, onConnect
         <div className="uc-connect-step">
           <div className="uc-connect-step-body">
             <h3 className="uc-connect-step-title">{t.connectOneCommand}</h3>
-            {origin ? <CopyCommand command={`uncage connect ${origin}`} /> : <p className="uc-connect-muted">{t.loadingCommands}</p>}
+            {origin ? (
+              <CopyCommand command={`uncage connect ${origin}`} />
+            ) : siteError !== undefined ? (
+              <div className="uc-banner" data-tone="err" role="alert">
+                <span className="uc-banner-text">{t.siteLoadFailed(errorMessage(t, siteError))}</span>
+                <button type="button" className="uc-btn uc-btn-secondary uc-btn-sm" disabled={siteLoading} onClick={() => void loadSite()}>
+                  {t.retry}
+                </button>
+              </div>
+            ) : (
+              <p className="uc-connect-muted">{t.loadingCommands}</p>
+            )}
             <p className="uc-connect-note">{t.connectOneCommandNote}</p>
             {install?.connectUrl && /^uncage:\/\/connect\?/i.test(install.connectUrl) && !mobile && (
               <p className="uc-connect-oneclick">
