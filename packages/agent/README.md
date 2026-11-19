@@ -68,6 +68,7 @@ lowercased, characters outside `[a-z0-9.-]` replaced by `_`):
 | `state.json` | the command cursor, the 4096 most recent command ids, active run ids, a `sessionId` to `{ runtime, nativeRef?, settings? }` map, and the replay floor (see below) |
 | `outbox.jsonl` | reports not yet confirmed by the hub; confirmations append an `{"ack":n}` marker, and once the file is over 1 MiB it is rewritten without the confirmed reports (to its header alone when everything is confirmed) |
 | `audit.jsonl` | one line per command or runtime action (and `audit.jsonl.1`, the previous generation) |
+| `spool/<fileId>`, `spool/<fileId>.json` | an oversized report field waiting to be uploaded to the hub as a file, and its metadata; removed once uploaded (see "Large outputs") |
 
 Besides the per-site files: `<home>/.uncage/sites.json` (the paired sites: site key, origin, hub
 URL, machine id), `<home>/.uncage/grants/<siteKey>.json` (the signed grant) and
@@ -142,7 +143,27 @@ droppable events: over it the agent drops the oldest **incremental** events (`me
 had, e.g. `run.completed`). Non-droppable reports are always kept, even over the bound. A run that
 lost incremental events therefore never looks complete.
 
-A single report too big for a batch (over 4 MiB minus 64 KiB as JSON) is truncated when it is
+### Large outputs
+
+Before a report is queued, each top-level string field of an event payload over 256 KiB
+(`SPILL_FIELD_BYTES`) is written to `spool/` and replaced by its first 64 KiB
+(`SPILL_PREVIEW_BYTES`, cut on a UTF-8 character boundary) plus an entry in the payload's
+`spilled[]`: `{ field, file: { fileId, name, mediaType, bytes } }` (name `<event type>.<field>.txt`,
+`text/plain`). Before sending a batch, the agent uploads every spooled field through the hub's file
+routes (`POST /agent/files`, `PUT /agent/files/:id/chunks/:index` in 1 MiB chunks,
+`POST /agent/files/:id/complete`, which checks size and SHA-256), always over HTTP, also with the
+WebSocket transport. A report naming a file goes out only once that file is ready on the hub, and
+reports keep their order behind it. An upload that fails on the network or with a 5xx is retried
+after reconnecting; the spool survives a restart, and a repeated upload is a no-op on the hub. The
+whole value is then downloadable from the hub (`GET /api/files/:id`). Droppable incremental events
+(`message.delta`, `tool.updated`) and events without a session are never spilled.
+
+A hub that refuses the file (an older hub without file routes answers 404; a value over the hub's
+`maxFileBytes` answers 413) gets the field back inline, which then goes the way it did before files
+existed: whole when the report fits a batch, else truncated as below, its run ending
+`run.incomplete`.
+
+A single report still too big for a batch (over 4 MiB minus 64 KiB as JSON) is truncated when it is
 queued: an event keeps its small payload fields (ids, names; long strings become `''`) plus
 `truncated: true` and `originalBytes`, and its run ends `run.incomplete` as above; a command result's
 `data` becomes `{ truncated: true, originalBytes }`. A site tool call with such an input is refused
@@ -200,6 +221,18 @@ loopback reachable). A site whose shell is `none` sees a runtime that cannot enf
 `runtime_unavailable`. The shell `prepare` returns is checked again: a run prepared with shell
 `none` on such a runtime fails `runtime_unavailable` before the runtime starts. `prepare` also gets
 the site's `origin` (when known) and the run's skill names (`skills`).
+
+**Attachments.** A `startRun` may name files the user attached (`attachments: AttachmentRef[]`).
+Before the runtime starts, the agent checks each against the runtime's
+`capabilities.attachments` (`images` for `image/*`, `files` for anything else, `maxBytes` each), then
+downloads it (`GET /agent/files/:id`, over HTTP) to `<scratchDir>/attachments/<n>-<name>` (`0600`,
+created exclusively; `n` counts from 1; the name is the basename with control, bidi and zero-width
+characters removed, at most 240 bytes), verifying its size and SHA-256. The runtime gets them as
+`RunInput.attachments` (`{ name, mediaType, path }`). The scratch dir is read-write inside the
+sandbox (Seatbelt, bubblewrap, Landlock) and removed with the run. Nothing is silently dropped: an
+attachment the runtime cannot take, one that does not match its size or hash, one the hub does not
+serve, or `attachments` the agent cannot read in the command (malformed, more than 20) fail the run
+`run.failed` with `invalid_request` (`internal` when the hub cannot be reached) and a reason naming the attachment (and the runtime).
 
 ### Site tools over MCP
 

@@ -1,10 +1,10 @@
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHub, hashToken, type Hub, type HubStore } from '@uncage/hub';
 import { pgliteHubStore } from '@uncage/hub/node';
-import type { HubEvent, RunContext, RunInput, Runtime, RuntimeEvent } from '@uncage/protocol';
+import { SPILL_PREVIEW_BYTES, type HubEvent, type RunContext, type RunInput, type Runtime, type RuntimeEvent, type SpilledField } from '@uncage/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createAgent } from './agent.js';
 import { readAudit } from './audit.js';
@@ -34,6 +34,10 @@ type TestHub = {
   helloBody?: (b: Record<string, unknown>) => Record<string, unknown>;
   /** Rewrites a reports body before the hub sees it (return it unchanged to pass it through). */
   reportsBody?: (b: Record<string, unknown>) => Record<string, unknown>;
+  /** Answers every `/agent/files` request with this status (an older hub: 404). */
+  filesStatus?: number;
+  /** Makes chunk uploads fail like a network error. */
+  failChunks: boolean;
   /** HTTP status of every reports POST the hub answered. */
   reportStatuses: number[];
   api(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Record<string, unknown>>;
@@ -46,11 +50,12 @@ afterEach(async () => {
   while (closers.length) await closers.pop()!().catch(() => {});
 });
 
-async function startHub(): Promise<TestHub> {
+async function startHub(o: { maxFileBytes?: number } = {}): Promise<TestHub> {
   const store = await pgliteHubStore({});
   const hub = createHub({
     publicUrl: PUBLIC,
     store,
+    ...(o.maxFileBytes !== undefined && { maxFileBytes: o.maxFileBytes }),
     getUser: async (req) => (req.headers.get('x-user') ? { id: req.headers.get('x-user')! } : null),
     longPollMs: 200,
   });
@@ -75,11 +80,14 @@ async function startHub(): Promise<TestHub> {
     calls: [],
     reportStatuses: [],
     failPosts: false,
+    failChunks: false,
     fetch: async (input, init) => {
       let req = new Request(input, init);
       const path = new URL(req.url).pathname;
       th.calls.push(`${req.method} ${path}`);
       if (th.failPosts && path.endsWith('/agent/reports')) throw new TypeError('fetch failed');
+      if (th.filesStatus && path.includes('/agent/files')) return new Response('not found', { status: th.filesStatus });
+      if (th.failChunks && path.includes('/chunks/')) throw new TypeError('fetch failed');
       if (th.postStatus && path.endsWith('/agent/reports')) {
         return Response.json({ code: 'internal', message: 'boom' }, { status: th.postStatus });
       }
@@ -463,16 +471,89 @@ describe('SiteLink: final review fixes', () => {
     expect(state.replayFloor).toBe(0);
   });
 
-  it('a 5 MiB tool.completed is stored truncated, the run ends incomplete, later reports flow', async () => {
-    const th = await startHub();
-    let big = true;
-    const rt = scripted(async function* () {
+  /** A run that reports one tool output of `size()` bytes. */
+  const bigOutput = (size: () => number) =>
+    scripted(async function* () {
       yield { type: 'tool.started', toolId: 't1', name: 'Bash', kind: 'shell' };
-      if (big) yield { type: 'tool.completed', toolId: 't1', output: 'o'.repeat(5 * 1024 * 1024) };
-      else yield { type: 'tool.completed', toolId: 't1', output: 'small' };
+      yield { type: 'tool.completed', toolId: 't1', output: 'o'.repeat(size()) };
       yield { type: 'run.ended', outcome: 'completed' };
     });
-    const l = link(th, await newHome(), await registryOf(rt));
+  const spilledOf = (e: HubEvent | undefined) => (e?.payload as { spilled?: SpilledField[] } | undefined)?.spilled;
+  const download = async (th: TestHub, fileId: string) => {
+    const res = await th.hub.handle(new Request(`${HUB_URL}/api/files/${fileId}`, { headers: { 'x-user': 'u1' } }));
+    expect(res?.status).toBe(200);
+    return res!.text();
+  };
+
+  it('a 3 MiB tool output is spilled, uploaded in 3 chunks and the event keeps a preview', async () => {
+    const th = await startHub();
+    const size = 3 * 1024 * 1024;
+    // Every report batch that names a file is sent only once that file is ready on the hub.
+    const notReady: string[] = [];
+    th.reportsBody = (b) => {
+      for (const r of (b.reports as Array<{ payload?: { spilled?: SpilledField[] } }>) ?? []) {
+        for (const sp of r.payload?.spilled ?? []) {
+          void th.store.tx((t) => t.getFile(sp.file.fileId)).then((f) => f?.state !== 'ready' && notReady.push(sp.file.fileId));
+        }
+      }
+      return b;
+    };
+    const home = await newHome();
+    const l = link(th, home, await registryOf(bigOutput(() => size)));
+    await l.start();
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+    const done = (await th.events(sessionId)).find((e) => e.type === 'tool.completed');
+    const payload = done!.payload as { output: string; spilled: SpilledField[] };
+    expect(payload.output).toBe('o'.repeat(SPILL_PREVIEW_BYTES));
+    expect(payload.spilled).toEqual([
+      { field: 'output', file: { fileId: expect.any(String), name: 'tool.completed.output.txt', mediaType: 'text/plain', bytes: size } },
+    ]);
+    const fileId = payload.spilled[0]!.file.fileId;
+    const chunks = th.calls.filter((c) => c.startsWith(`PUT /uncage/agent/files/${fileId}/chunks/`));
+    expect(chunks).toEqual([0, 1, 2].map((i) => `PUT /uncage/agent/files/${fileId}/chunks/${i}`));
+    expect(th.calls.filter((c) => c === 'POST /uncage/agent/files' || c === `POST /uncage/agent/files/${fileId}/complete`)).toHaveLength(2);
+    expect(await download(th, fileId)).toBe('o'.repeat(size));
+    expect(notReady).toEqual([]);
+    expect((await th.store.tx((t) => t.getFile(fileId)))?.runId).toBe(runId);
+    await expect.poll(() => readdir(join(siteDir(home, siteKey(HUB_URL)), 'spool')), poll).toEqual([]);
+  });
+
+  it('spool upload resumes after restart', async () => {
+    const th = await startHub();
+    th.failChunks = true;
+    const home = await newHome();
+    const spool = join(siteDir(home, siteKey(HUB_URL)), 'spool');
+    const rt = bigOutput(() => 400 * 1024);
+    const registry = await registryOf(rt);
+    const l1 = link(th, home, registry);
+    await l1.start();
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    await expect.poll(async () => (await readdir(spool)).length, poll).toBe(2);
+    await expect.poll(() => l1.status().lastError, poll).toBeTypeOf('string');
+    // The report naming the file (and every later one) waits for the upload.
+    expect(await runState(th, runId)()).toBe('running');
+    expect((await th.events(sessionId)).some((e) => e.type === 'tool.completed')).toBe(false);
+    await l1.abandon();
+
+    th.failChunks = false;
+    const l2 = link(th, home, registry);
+    await l2.start();
+    await expect.poll(runState(th, runId), poll).toBe('completed');
+    const fileId = spilledOf((await th.events(sessionId)).find((e) => e.type === 'tool.completed'))![0]!.file.fileId;
+    expect(await download(th, fileId)).toBe('o'.repeat(400 * 1024));
+    await expect.poll(() => readdir(spool), poll).toEqual([]);
+    expect(rt.calls).toBe(1);
+  });
+
+  it('older hub (404) falls back to truncation', async () => {
+    const th = await startHub();
+    th.filesStatus = 404;
+    let size = 5 * 1024 * 1024;
+    const home = await newHome();
+    const l = link(th, home, await registryOf(bigOutput(() => size)));
     await l.start();
     const sessionId = await readySession(th);
     const r1 = await startRun(th, sessionId, 'k1');
@@ -481,10 +562,25 @@ describe('SiteLink: final review fixes', () => {
     const done = events.find((e) => e.type === 'tool.completed');
     expect(done?.payload).toEqual({ toolId: 't1', output: '', truncated: true, originalBytes: expect.any(Number) });
     expect(events.find((e) => e.type === 'run.incomplete')?.payload).toMatchObject({ reason: 'outbox_overflow', outcome: 'run.completed' });
-    big = false;
+    // Under the report limit, the field goes inline whole, as before files existed.
+    size = 300 * 1024;
     const r2 = await startRun(th, sessionId, 'k2');
     await expect.poll(runState(th, r2), poll).toBe('completed');
+    const inline = (await th.events(sessionId)).filter((e) => e.type === 'tool.completed').at(-1);
+    expect(inline?.payload).toEqual({ toolId: 't1', output: 'o'.repeat(size) });
     await expect.poll(() => l.status().outbox.count, poll).toBe(0);
+    expect(await readdir(join(siteDir(home, siteKey(HUB_URL)), 'spool'))).toEqual([]);
+  });
+
+  it('a spilled field over the hub maxFileBytes falls back to truncation', async () => {
+    const th = await startHub({ maxFileBytes: 1024 * 1024 });
+    const l = link(th, await newHome(), await registryOf(bigOutput(() => 5 * 1024 * 1024)));
+    await l.start();
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    await expect.poll(runState(th, runId), poll).toBe('incomplete');
+    const done = (await th.events(sessionId)).find((e) => e.type === 'tool.completed');
+    expect(done?.payload).toEqual({ toolId: 't1', output: '', truncated: true, originalBytes: expect.any(Number) });
   });
 
   it('a 409 gap mid-session is adopted and the flush loop goes on', async () => {

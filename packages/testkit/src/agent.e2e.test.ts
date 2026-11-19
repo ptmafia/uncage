@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +18,7 @@ import {
   type RuntimeSource,
 } from '@uncage/agent';
 import { defineTool } from '@uncage/hub';
-import type { HubEvent } from '@uncage/protocol';
+import { SPILL_PREVIEW_BYTES, type HubEvent } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { FAKE_CAPABILITIES, fakeRuntime, fakeRuntimeSource, type FakeRuntimeStep } from './fake-runtime.js';
@@ -467,5 +468,61 @@ describe.each(['http', 'ws'] as const)('agent end-to-end (transport: %s)', (tran
     await new Promise((r) => setTimeout(r, 400));
     expect({ fetches, connections: s.n.connections(0) }).toEqual(before);
     expect(s.a.status()[0]!.state).toBe('revoked');
+  });
+
+  it('attachment reaches the fake runtime as a file path', async () => {
+    const body = 'notes for the run\n'.repeat(100);
+    let seen: { path: string; text: string } | undefined;
+    const rt = fakeRuntime({
+      capabilities: { attachments: { images: false, files: true, maxBytes: 1024 * 1024 } },
+      script: (input) => {
+        // Read while the run lives (the scratch dir goes with it).
+        const a = input.attachments[0]!;
+        seen = { path: a.path, text: readFileSync(a.path, 'utf8') };
+        return [completed('read it'), { end: 'completed' }];
+      },
+    });
+    const s = await setup({ runtimes: [fakeRuntimeSource(rt)] });
+    const session = await s.createSession('fake');
+    const browser = s.h.fetchAs(USER, 1);
+    const up = await browser(`${s.h.baseUrl}/api/sessions/${session.id}/files`, {
+      method: 'POST',
+      headers: { 'x-uncage-upload': '1', 'x-uncage-filename': encodeURIComponent('../notes.txt'), 'content-type': 'text/plain' },
+      body,
+    });
+    expect(up.status).toBe(201);
+    const { file } = (await up.json()) as { file: { id: string } };
+    const res = await s.post(`/api/sessions/${session.id}/runs`, { prompt: 'read', idempotencyKey: 'k_att', attachments: [file.id] });
+    expect(res.status).toBe(202);
+    const runId = ((await res.json()) as { run: { id: string } }).run.id;
+    await s.waitRunState(runId, 'completed');
+    expect(seen?.text).toBe(body);
+    expect(rt.runs[0]!.attachments).toEqual([{ name: 'notes.txt', mediaType: 'text/plain', path: seen!.path }]);
+    expect(seen!.path).toBe(join(rt.runs[0]!.exec.scratchDir, 'attachments', '1-notes.txt'));
+  });
+
+  it('large output becomes a downloadable file', { timeout: 20_000 }, async () => {
+    const size = 5 * 1024 * 1024;
+    const rt = fakeRuntime({
+      script: () => [
+        { emit: { type: 'tool.started', toolId: 't1', name: 'Bash', kind: 'shell' } },
+        { emit: { type: 'tool.completed', toolId: 't1', output: 'z'.repeat(size) } },
+        { end: 'completed' },
+      ],
+    });
+    const s = await setup({ runtimes: [fakeRuntimeSource(rt)] });
+    const session = await s.createSession('fake');
+    const runId = await s.startRun(session.id);
+    await s.waitRunState(runId, 'completed', 15_000);
+    const done = (await s.stored(session.id)).find((e) => e.type === 'tool.completed');
+    const payload = done!.payload as { output: string; spilled: Array<{ field: string; file: { fileId: string; bytes: number } }> };
+    expect(payload.output).toBe('z'.repeat(SPILL_PREVIEW_BYTES));
+    expect(payload.spilled).toEqual([{ field: 'output', file: expect.objectContaining({ bytes: size }) }]);
+    const res = await s.h.fetchAs(USER, 1)(`${s.h.baseUrl}/api/files/${payload.spilled[0]!.file.fileId}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-disposition')).toMatch(/^attachment/);
+    const bytes = await res.text();
+    expect(bytes.length).toBe(size);
+    expect(bytes).toBe('z'.repeat(size));
   });
 });

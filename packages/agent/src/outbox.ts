@@ -53,6 +53,11 @@ type Entry = {
 };
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+/** File ids an event payload's `spilled[]` names. */
+export const spilledIds = (payload: unknown): string[] =>
+  isRecord(payload) && Array.isArray(payload.spilled)
+    ? payload.spilled.flatMap((s: unknown) => (isRecord(s) && isRecord(s.file) && typeof s.file.fileId === 'string' ? [s.file.fileId] : []))
+    : [];
 const isDroppable = (r: Report): boolean => r.kind === 'event' && droppable.has(r.type);
 const jsonSize = (v: unknown): number => {
   try {
@@ -205,6 +210,40 @@ export class Outbox {
     return e.live ? e.r.seq : 0;
   }
 
+  /**
+   * The hub refused the file a spilled field was uploaded as (an older hub without file routes, a file
+   * over its `maxFileBytes`): the event naming `fileId` gets the field back inline (`value`) without
+   * its `spilled` entry, and goes the pre-files way: whole when it fits `MAX_REPORT_BYTES`, else
+   * truncated, its run lossy and its terminal event `run.incomplete`. `value` null (the spooled bytes
+   * are gone) keeps the preview and marks the payload `truncated` (the run is lossy too).
+   *
+   * Never renumbers. Such a report and all after it were held back (`next`'s `stopAt`), so they are
+   * rewritten even when frozen by a restart. Resolves once on disk; false when no report names `fileId`.
+   */
+  async unspill(fileId: string, field: string, value: string | null, originalBytes: number): Promise<boolean> {
+    const at = this.entries.findIndex((e) => e.r.kind === 'event' && spilledIds(e.r.payload).includes(fileId));
+    if (at < 0) return false;
+    const e = this.entries[at] as Entry;
+    if (e.r.kind !== 'event' || !isRecord(e.r.payload)) return false;
+    const payload: Record<string, unknown> = { ...e.r.payload };
+    const rest = (payload.spilled as unknown[]).filter((s) => !(isRecord(s) && isRecord(s.file) && s.file.fileId === fileId));
+    if (rest.length > 0) payload.spilled = rest;
+    else delete payload.spilled;
+    let r: Report = { ...e.r, payload };
+    if (value === null) {
+      if (r.runId !== undefined) this.lossy.set(r.runId, (this.lossy.get(r.runId) ?? 0) + 1);
+      r = { ...r, payload: { ...payload, truncated: true, originalBytes } };
+    } else {
+      payload[field] = value;
+      const size = Buffer.byteLength(JSON.stringify(r));
+      if (size > MAX_REPORT_BYTES) r = this.truncate(r, size);
+    }
+    this.setReport(e, r);
+    this.convertPass(at + 1);
+    await this.requestRewrite();
+    return true;
+  }
+
   /** The truncated form of an oversized event or command result (an event's run becomes lossy). */
   private truncate(r: Report, originalBytes: number): Report {
     this.log.warn('outbox: report over the size limit; truncated', {
@@ -231,8 +270,11 @@ export class Outbox {
    *
    * Waits for queued writes first and only returns reports whose current seq is on disk. If the
    * latest numbering cannot be written (one retry), it logs a warning and returns `[]`.
+   *
+   * `stopAt`: the batch ends before the first report it answers true for (a report naming a spilled
+   * file not uploaded yet); then `[]` when that is the oldest.
    */
-  async next(max: { count?: number; bytes?: number } = {}): Promise<Report[]> {
+  async next(max: { count?: number; bytes?: number; stopAt?: (r: Report) => boolean } = {}): Promise<Report[]> {
     for (let i = 0; i < 3; i++) {
       await this.chain;
       if (!this.dirty) {
@@ -255,13 +297,14 @@ export class Outbox {
     return [];
   }
 
-  private take(max: { count?: number; bytes?: number }): Report[] {
+  private take(max: { count?: number; bytes?: number; stopAt?: (r: Report) => boolean }): Report[] {
     const countCap = Math.min(max.count ?? MAX_REPORTS, MAX_REPORTS);
     const byteCap = Math.min(max.bytes ?? MAX_REPORTS_BODY_BYTES, MAX_REPORTS_BODY_BYTES);
     const out: Report[] = [];
     let total = ENVELOPE_SLACK + 2;
     for (const e of this.entries) {
       if (out.length >= countCap || e.onDisk === 0) break;
+      if (max.stopAt?.(e.r)) break;
       const add = e.size + (out.length > 0 ? 1 : 0);
       if (out.length > 0 && total + add > byteCap) break;
       out.push(e.r);

@@ -4,6 +4,7 @@ import { CapabilityManifestSchema, PROTOCOL, manifestHash, type AgentHelloReques
 import { z } from 'zod';
 import { AuditLog, type AuditInput } from './audit.js';
 import { processCommand, type CommandDeps } from './commands.js';
+import { Spool } from './files.js';
 import type { GrantGuard } from './grants.js';
 import type { AgentLogger } from './logger.js';
 import { Outbox, type OutgoingReport } from './outbox.js';
@@ -13,6 +14,7 @@ import { RuntimeHost, type ReportSink } from './runtime/host.js';
 import type { RuntimeRegistry } from './runtime/registry.js';
 import { SiteState } from './state.js';
 import { fileStamp, type GrantStore } from './trust/grant-store.js';
+import { hubFiles, type HubFiles } from './transport/files.js';
 import { errorFromStatus, resolveToken, tryJson, unavailable } from './transport/types.js';
 import {
   TransportError,
@@ -174,6 +176,10 @@ export class SiteLink {
 
   private state!: SiteState;
   private outbox!: Outbox;
+  private spool!: Spool;
+  private files!: HubFiles;
+  /** Set while a spill is being written: later reports queue behind it, so the outbox keeps their order. */
+  private spillTail: Promise<void> | undefined;
   private audit!: AuditLog;
   private host!: RuntimeHost;
   private transport!: AgentTransport;
@@ -233,6 +239,9 @@ export class SiteLink {
       onError: (e) => logger.error('audit: write failed', { site: this.key, error: shortError(e) }),
     });
     this.outbox = await Outbox.open(join(this.dir, 'outbox.jsonl'), { ...this.o.outbox, logger });
+    this.spool = await Spool.open(join(this.dir, 'spool'), logger);
+    // File bytes always go over HTTP, also when commands and reports use the WebSocket (ledger ruling).
+    this.files = hubFiles({ hubUrl: this.o.site.hubUrl, token: this.o.site.token, ...(this.o.fetch && { fetch: this.o.fetch }) });
     const sink: ReportSink = { enqueue: (r) => this.enqueue(r) };
     this.host = new RuntimeHost({
       site: this.key,
@@ -245,6 +254,7 @@ export class SiteLink {
       state: this.state,
       sink,
       logger,
+      files: this.files,
     });
     this.deps = { host: this.host, state: this.state, sink, guard: this.o.guard, audit: this.audit, logger };
     await this.host.refreshEnvironment();
@@ -629,8 +639,11 @@ export class SiteLink {
       if (signal.aborted) return;
       await sleep(this.flushDelayMs, signal);
       if (signal.aborted) return;
-      // [] while reports are queued means "not durable yet": retry after the flush delay.
-      const batch = await this.outbox.next();
+      // Spilled fields first: a report goes out only once the files it names are on the hub.
+      await this.uploadSpills(signal);
+      if (signal.aborted) return;
+      // [] while reports are queued means "not durable yet" (or waiting for an upload): retry after the flush delay.
+      const batch = await this.outbox.next({ stopAt: (r) => this.spool.blocks(r) });
       if (signal.aborted) return;
       if (batch.length === 0) continue;
       let cursor: number;
@@ -657,9 +670,71 @@ export class SiteLink {
     }
   }
 
+  /**
+   * Uploads every spooled field (create → chunks → complete; repeats are no-ops on the hub), then
+   * forgets it. A hub that refuses the file (`rejected`: 404 from an older hub, 413 over its
+   * `maxFileBytes`) gets the field back inline in its report, which then goes the pre-files way
+   * (`Outbox.unspill`: whole, or truncated with the run `run.incomplete`). Any other failure rejects
+   * (the link reconnects and retries; the spool survives a restart).
+   */
+  private async uploadSpills(signal: AbortSignal): Promise<void> {
+    const { logger } = this.o;
+    for (const e of this.spool.entries()) {
+      if (signal.aborted) return;
+      try {
+        await this.spool.upload(this.files, e, signal);
+      } catch (err) {
+        if (signal.aborted) return;
+        if (!(err instanceof TransportError && err.kind === 'rejected')) throw err;
+        logger.warn('the hub refused a spilled report field; sending it inline (truncated when too large)', {
+          site: this.key,
+          fileId: e.fileId,
+          bytes: e.bytes,
+          status: err.status,
+          error: shortError(err),
+        });
+        const value = await this.spool.value(e).catch(() => null);
+        await this.outbox.unspill(e.fileId, e.field, value, e.bytes);
+      }
+      await this.spool.remove(e);
+    }
+  }
+
   // ---- outbox wiring ---------------------------------------------------------------------------
 
-  private async enqueue(r: OutgoingReport): Promise<number> {
+  /**
+   * Spills oversized fields to the spool (`Spool.spill`), then enqueues. While a spill is written,
+   * later reports wait behind it, so the outbox order is the call order. A spill that cannot be
+   * written leaves the report as it is (the outbox truncates it when too large).
+   */
+  private enqueue(r: OutgoingReport): Promise<number> {
+    if (this.abandoned) return Promise.resolve(0);
+    const spill = this.spool.needsSpill(r);
+    if (!spill && this.spillTail === undefined) return this.enqueueNow(r);
+    const prev = this.spillTail ?? Promise.resolve();
+    const p = prev.then(async () => {
+      let out = r;
+      if (spill) {
+        try {
+          out = await this.spool.spill(r);
+        } catch (e) {
+          this.o.logger.error('could not spool an oversized report field; sending it as is', { site: this.key, error: shortError(e) });
+        }
+      }
+      return this.enqueueNow(out);
+    });
+    const tail = p.then(
+      () => {},
+      () => {},
+    );
+    this.spillTail = tail;
+    void tail.then(() => {
+      if (this.spillTail === tail) this.spillTail = undefined;
+    });
+    return p;
+  }
+
+  private async enqueueNow(r: OutgoingReport): Promise<number> {
     if (this.abandoned) return 0;
     try {
       return await this.outbox.enqueue(r);
