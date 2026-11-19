@@ -53,6 +53,7 @@ With `client`, the chat makes its own store with the web adapters (`webAdapters(
 | `sidebar`, `showTools` | `true` | Show the session list; show tool steps. |
 | `starterPrompts` | `[]` | Buttons on the empty state; one starts a session with that prompt. |
 | `components` | — | Replace `UserMessage`, `AssistantMessage`, `ToolSteps`, `ApprovalCard`, `Composer`, `EmptyState`. |
+| `install` | — | `{ install, windows?, connectUrl? }`: your installer commands, shown in "Connect your computer" for a computer without the Uncage CLI. |
 
 Restyle with the `--uncage-*` CSS variables; every class uses the `uc-` prefix.
 
@@ -97,21 +98,79 @@ shows **Weaker isolation on this computer**; a computer that does not report its
 agent) shows **Runtime status unknown** (and the agent decides). An offline computer disables the
 composer with "Your computer is offline. Waiting for it to reconnect…".
 
+## Pairing and computers
+
+With no computer on the account, the empty state is **Connect your computer**: the command
+`uncage connect <your site>` (copy button), your installer when `install` is given, a live
+"Waiting for your computer…" → "Connected: <name>" row, and **That computer has no browser (SSH
+server, CI, WSL)?**, which opens the headless ticket flow. The header's computer menu has "Connect
+another computer…" (the same flow in a dialog).
+
+```tsx
+import { ConnectHeadless, MachineList, PairPage } from '@uncage/react-ui';
+
+// <basePath>/pair — the page `uncage connect <site>` opens in the computer's browser.
+<PairPage client={client} params={Object.fromEntries(new URLSearchParams(location.search))} switchAccountHref="/logout" />
+
+// Settings → Computers. `highlight`: the computer from the post-connect notification
+// (`?disconnect=<id>`, or the hub's `<basePath>/machines/<id>/disconnect` link).
+<MachineList client={client} highlight={params.get('disconnect') ?? undefined} />
+
+// A headless computer (SSH server, CI, WSL, remote dev machine).
+<ConnectHeadless client={client} />
+```
+
+- **`<PairPage client params switchAccountHref? onRedirect? onCancel? locale? theme?>`** — the
+  loopback pair page (RFC 8252). Shows **Signed in as <label or id>** (`getUser`'s `label`) with a
+  "Switch account" link, the site origin, and what the manifest lets the site ask of the computer
+  (files: its workspace folder; network allow list; shell; site tools; skills; the most it can ask
+  for). **Connect this computer** calls `approvePair`; the hub answers with a one-time
+  `http://127.0.0.1:<port>/cb?code=…&state=…` redirect, followed with `onRedirect(url)` (default
+  `location.assign`). The hub accepts no other callback: a `localhost`, IPv6 or remote callback, a
+  malformed challenge and so on are shown as the hub's error ("The callback must be
+  http://127.0.0.1:<port>/cb"), with no button. Cancel approves nothing. Serve it on your own
+  origin behind your sign-in and refuse framing (`Content-Security-Policy: frame-ancestors 'none'`).
+- **`<ConnectHeadless client? pollMs? onConnected? locale? theme?>`** — **Connect a headless
+  computer** issues a ticket (`issueTicket`: single use, 10 minutes, bound to the account) and shows
+  `uncage connect <site> --ticket …` with a copy button, the warning **Do not send this command to
+  anyone, including support.** in an amber block, and a countdown. It polls `machines()` every 3 s
+  until the ticket expires ("This command expired… Create a new command"). A computer that joined by
+  ticket since then replaces the command with the notice **<name> · <os> · <ip> connected just now.
+  Not you? Disconnect** (`<NewMachineNotice>`); Disconnect revokes it at once.
+- **`<MachineList client? highlight? pollMs? onDisconnected? locale? theme?>`** — every computer:
+  name, online / "Offline · seen …", OS, IP, how it connected ("Connected from its browser" /
+  "Connected with a ticket"), the date added, its grant ("Access confirmed", "Waiting for
+  confirmation" with the `uncage sites accept <site>` hint, "Not confirmed yet") and
+  `<RuntimeAvailability>` for its runtimes. **Disconnect** asks to confirm, then revokes. A
+  `highlight` id that is no longer on the account says so.
+- **`<RuntimeAvailability runtimes>`** — read-only runtimes of a computer: Ready / Sign-in needed /
+  Unavailable with the `reason` and `hint`, **Weaker isolation on this computer** for a `weak` or
+  `none` OS sandbox, **Runtime status unknown** when the computer does not report them.
+- **`<RuntimeSelector machineId value onChange>`** (new-session flow) disables an unavailable
+  runtime and explains it with the same `reason` / `hint`.
+
+`PairPage` and `ConnectHeadless` take a `client` or use the enclosing `<UncageProvider>`'s;
+`MachineList` makes its own store from `client` or uses the enclosing one (so it shares the
+computer list with the chat).
+
 ## Building blocks
 
 `AgentChat`, `SessionSidebar`, `ConversationHeader`, `MessageList`, `UserMessage`,
 `AssistantMessage`, `ToolSteps`, `ApprovalCard`, `RunStatusBar`, `ConnectionBanner`, `Composer`,
-`EmptyState`, `RuntimeSelector`, `RuntimeIcon`, `MachineStatus`, `Markdown`, `UncageUIProvider`.
+`EmptyState`, `RuntimeSelector`, `RuntimeIcon`, `MachineStatus`, `Markdown`, `UncageUIProvider`,
+and for pairing `PairPage`, `ConnectMachine`, `ConnectHeadless`, `NewMachineNotice`,
+`MachineList`, `RuntimeAvailability`, `CopyCommand`.
 Outside `<AgentChat>` they act on the store's selected session (`useSessions().select`). Model
 output is rendered as GFM Markdown with raw HTML inert, unsafe URLs dropped and remote images shown
 as links.
 
-`ConnectMachine` and `CopyCommand` remain from 0.4 and are replaced by the 1.0 pairing UI.
-
 ## Demo
 
 `pnpm --filter @uncage/react-ui build && pnpm --filter @uncage/react-ui demo` serves `<AgentChat>`
-against a real in-process hub (PGlite) and a scripted agent from `@uncage/testkit` on one origin.
+against a real in-process hub (PGlite) and scripted agents from `@uncage/testkit` on one origin.
+Also: `/uncage/pair?challenge=…&callback=http://127.0.0.1:<port>/cb&state=…` (pair page),
+`/machines` (machine list; a second computer is paired by a real ticket exchange and reports a
+weakly isolated runtime), `/headless` (ticket flow), `/?user=u2` (a user with no computer).
 
 ## Changes from 0.4
 
@@ -120,6 +179,10 @@ against a real in-process hub (PGlite) and a scripted agent from `@uncage/testki
   (`persistSession` is gone).
 - Permission modes (`default` / `acceptEdits` / `plan` / `bypassPermissions`) became the three tiers
   `read` / `write` / `grant`; `UNCAGE_ALLOW_BYPASS` is gone.
+- Pairing: `<PairPage>` (loopback), `<ConnectHeadless>` (ticket), `<MachineList>`,
+  `<RuntimeAvailability>`, `<NewMachineNotice>`; `<ConnectMachine>` shows `uncage connect <site>`
+  (its `install` prop is `{ install, windows?, connectUrl? }`; `setup` and the `--no-browser` device
+  code are gone).
 - Removed: `<ApproveDevice>` (computers pair instead of approving a device code),
   `<AgentOutdatedNotice>`, the local-daemon mode. Component props take 1.0 items
   (`UserMessageItem`, `AssistantMessageItem`, `ToolItem`, `ApprovalItem` from `@uncage/react`).
