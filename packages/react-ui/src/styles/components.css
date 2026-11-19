@@ -2171,3 +2171,80 @@
   align-items: center;
   margin-inline-start: auto;
 }
+
+/* ---------- 1.0 additions ---------- */
+
+/* A sent file is a download link that looks like the 0.4 chip. */
+a.uc-file-chip {
+  text-decoration: none;
+}
+a.uc-file-chip:hover {
+  border-color: var(--uncage-border-strong);
+}
+a.uc-file-chip:focus-visible {
+  box-shadow: var(--uncage-shadow-focus);
+  outline: none;
+}
+
+/* "Full output (3.0 MB)" on a step whose output was spilled to a file. */
+.uc-step-file {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  color: var(--uncage-accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.uc-step-file svg {
+  width: 12px;
+  height: 12px;
+}
+.uc-step-file:focus-visible {
+  border-radius: 2px;
+  box-shadow: var(--uncage-shadow-focus);
+  outline: none;
+}
+
+/* A pill with a leading icon ("Weaker isolation on this computer"). */
+.uc-pill-icon {
+  gap: 4px;
+}
+.uc-pill-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* "not exact" next to a permission tier the runtime cannot map exactly. */
+.uc-menu-tag {
+  flex-shrink: 0;
+  align-self: center;
+  padding: 0 6px;
+  border-radius: 9999px;
+  font-size: var(--uncage-text-micro);
+  line-height: 18px;
+  font-weight: 500;
+  white-space: nowrap;
+  background: var(--uncage-warn-bg);
+  color: var(--uncage-warn-fg);
+}
+
+/* Runtime choice: a weak OS sandbox is said, never hidden. */
+.uc-runtime-help .uc-runtime-weak {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--uncage-warn-fg);
+}
+.uc-runtime-weak svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* Retry inside a connection banner. */
+.uc-banner > .uc-btn-secondary {
+  margin-left: auto;
+  flex-shrink: 0;
+}

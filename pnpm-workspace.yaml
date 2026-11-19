@@ -8,3 +8,4 @@ packages:
   - 'packages/runtime-acp'
   - 'packages/client'
   - 'packages/react'
+  - 'packages/react-ui'

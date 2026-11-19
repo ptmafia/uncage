@@ -1,6 +1,6 @@
-import { useApprovals, useRun } from '@uncage/react';
+import { useApprovals, useSession } from '@uncage/react';
 import type { JSX } from 'react';
-import { useNow, useUi } from '../context.js';
+import { useChatController, useNow, useUi } from '../context.js';
 
 /**
  * One quiet line above the composer about the latest run: "Running · 12s · 1 waiting for you"
@@ -8,14 +8,16 @@ import { useNow, useUi } from '../context.js';
  */
 export function RunStatusBar(): JSX.Element | null {
   const { t } = useUi();
-  const { run, isActive } = useRun();
-  const { pending } = useApprovals();
-  const now = useNow(isActive);
+  const { sessionId } = useChatController();
+  const { runs, activeRun } = useSession(sessionId);
+  const { pending } = useApprovals(sessionId);
+  const now = useNow(activeRun !== undefined);
+  const run = activeRun ?? runs.at(-1);
   if (!run) return null;
 
-  const start = Date.parse(run.startedAt ?? run.createdAt);
+  const start = Date.parse(run.startedAt ?? run.queuedAt ?? '') || now;
   const end = run.endedAt ? Date.parse(run.endedAt) : now;
-  const elapsed = t.elapsed(end - start);
+  const elapsed = t.elapsed(run.durationMs ?? end - start);
   const waiting = pending.filter((a) => a.runId === run.id).length;
 
   let tone: 'active' | 'muted' | 'warn' | 'err' = 'muted';
@@ -26,7 +28,6 @@ export function RunStatusBar(): JSX.Element | null {
       label = t.queued;
       break;
     case 'running':
-    case 'waiting_approval':
       tone = 'active';
       label = t.running;
       break;
@@ -36,14 +37,16 @@ export function RunStatusBar(): JSX.Element | null {
     case 'cancelled':
       label = t.runCancelled;
       break;
-    case 'interrupted':
+    case 'incomplete':
       tone = 'warn';
-      label = t.runInterrupted;
+      label = t.runIncomplete;
       break;
     case 'failed':
       tone = 'err';
       label = t.runFailed(run.error?.message ?? '');
       break;
+    default:
+      label = run.state;
   }
 
   // Polite live region; the ticking seconds are aria-hidden so they are not announced every second.
@@ -52,7 +55,7 @@ export function RunStatusBar(): JSX.Element | null {
       {tone === 'active' && <span className="uc-runstatus-dot" data-waiting={waiting > 0 || undefined} aria-hidden />}
       <span className="uc-runstatus-text">
         {label}
-        {tone === 'active' && <span aria-hidden>{` · ${elapsed}`}</span>}
+        {tone === 'active' && <span aria-hidden>{` · ${t.elapsed(now - start)}`}</span>}
         {tone === 'active' && waiting > 0 && <span className="uc-runstatus-waiting">{` · ${t.waitingForYou(waiting)}`}</span>}
       </span>
     </div>

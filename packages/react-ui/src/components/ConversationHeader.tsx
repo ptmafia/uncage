@@ -1,49 +1,60 @@
-import { useMachines, useSession } from '@uncage/react';
+import { weakerIsolation } from '@uncage/protocol';
+import { ShieldAlert } from 'lucide-react';
 import type { JSX } from 'react';
-import { useChatController, useRuntimeInfo, useUi } from '../context.js';
+import { useChatController, useRuntimeInfo, useSessionInfo, useTarget, useUi } from '../context.js';
 import { MachineStatus } from './MachineStatus.js';
 import { RuntimeIcon } from './RuntimeIcon.js';
+import { iconOf } from './RuntimeSelector.js';
 
 /**
- * Title row of an open session: title, runtime name, read-only tag. In connected mode it also
- * shows the computer the conversation runs on (with a picker), in a draft too; picking another
- * computer while a session is open starts a new session on it.
+ * Title row: the open session's title and runtime, and the computer it runs on (with a picker for
+ * new sessions). Says so when the computer's OS sandbox is weak ("Weaker isolation on this
+ * computer") or when the computer does not report its runtimes ("Runtime status unknown").
  */
 export function ConversationHeader(): JSX.Element | null {
   const { t } = useUi();
-  const { session } = useSession();
-  const { draft, startNewSession } = useChatController();
-  const { connected, currentId } = useMachines();
-  const { info, name } = useRuntimeInfo(session?.runtimeId);
-  const showSession = session !== undefined && !draft;
-  if (!showSession && !connected) return null;
+  const { sessionId, setMachineId, startNewSession } = useChatController();
+  const session = useSessionInfo(sessionId);
+  const { machineId, runtimeId } = useTarget();
+  const { machine, runtime, reported, name } = useRuntimeInfo(machineId, runtimeId);
+  const showSession = sessionId !== undefined;
+  if (!showSession && !machine) return null;
   return (
     <header className="uc-header">
       {showSession && (
         <>
-          <h2 className="uc-header-title" title={session.title}>
-            {session.title}
+          <h2 className="uc-header-title" title={session?.title}>
+            {session?.title ?? t.untitled}
           </h2>
-          <span className="uc-pill" data-tone="neutral">
-            <RuntimeIcon runtime={info ?? { displayName: name }} />
-            {name}
-          </span>
-          {session.readOnly && (
-            <span className="uc-pill" data-tone="warn">
-              {t.readOnlyTag}
+          {runtimeId !== undefined && (
+            <span className="uc-pill" data-tone="neutral">
+              <RuntimeIcon runtime={runtime ? iconOf(runtime) : { displayName: name }} />
+              {name}
             </span>
           )}
         </>
       )}
-      {connected && (
-        <div className="uc-header-end">
-          <MachineStatus
-            onSelect={(m) => {
-              if (!draft && currentId !== undefined && m.id !== currentId) startNewSession?.();
-            }}
-          />
-        </div>
+      {machine && !reported && (
+        <span className="uc-pill" data-tone="neutral" title={t.runtimeUnknownHint}>
+          {t.runtimeUnknown}
+        </span>
       )}
+      {runtime && weakerIsolation(runtime) && (
+        <span className="uc-pill uc-pill-icon" data-tone="warn" title={t.weakerIsolationHint}>
+          <ShieldAlert aria-hidden />
+          {t.weakerIsolation}
+        </span>
+      )}
+      <div className="uc-header-end">
+        <MachineStatus
+          {...(machineId !== undefined ? { selectedId: machineId } : {})}
+          onSelect={(m) => {
+            setMachineId(m.id);
+            // Another computer for an open session: start a new one there.
+            if (showSession && m.id !== machineId) startNewSession();
+          }}
+        />
+      </div>
     </header>
   );
 }

@@ -1,15 +1,23 @@
-import type { MachineInfo } from '@uncage/protocol';
-import { useMachines, useUncageStore } from '@uncage/react';
+import { useMachines, type MachineView } from '@uncage/react';
 import { CheckCircle2, ChevronRight, Laptop } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type JSX, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { cx, useUi } from '../context.js';
-import { errorText } from '../i18n.js';
 import { CopyCommand } from './CopyCommand.js';
 
 /** How often the dialog checks whether the computer came online. */
 export const CONNECT_POLL_MS = 3000;
 
+/** The site's setup commands (`install`: macOS / Linux installer, `windows`, `setup`: `uncage setup <url>`). */
+export interface InstallCommands {
+  install: string;
+  windows?: string;
+  setup: string;
+  connectUrl?: string;
+}
+
 export interface ConnectMachineProps {
+  /** The commands to show; until given, "Loading commands…". (Pairing by ticket replaces this in Task 9.) */
+  install?: InstallCommands;
   /**
    * `'dialog'` (default): a modal with Cancel (Esc and a backdrop click also close it).
    * `'inline'`: embedded in the page, e.g. the chat's empty state; no Cancel.
@@ -21,7 +29,7 @@ export interface ConnectMachineProps {
    * A computer came online while this was shown (a new one, or a known one reconnecting). It is
    * selected for new sessions before this is called.
    */
-  onConnected?(machine: MachineInfo): void;
+  onConnected?(machine: MachineView): void;
   className?: string;
 }
 
@@ -53,10 +61,9 @@ function detectMobile(nav: { userAgent?: string; platform?: string; userAgentDat
  * hub every 3 s while shown and the page is visible. Mount it only while it should be visible
  * (unmounting stops the polling). Connected mode only (needs an Uncage hub).
  */
-export function ConnectMachine({ variant = 'dialog', onClose, onConnected, className }: ConnectMachineProps): JSX.Element {
+export function ConnectMachine({ variant = 'dialog', install, onClose, onConnected, className }: ConnectMachineProps): JSX.Element {
   const { t, locale } = useUi();
-  const store = useUncageStore();
-  const { machines, install, error, connected, loadInstallInfo } = useMachines({ watch: CONNECT_POLL_MS });
+  const { machines, loaded } = useMachines({ poll: CONNECT_POLL_MS });
   const id = useId();
   const [tab, setTab] = useState<'unix' | 'windows'>('unix');
   // After mount, not in the initializer: the server render (and hydration) must match, and Node has a
@@ -67,8 +74,7 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
     setTab(detectOs());
     setMobile(detectMobile());
   }, []);
-  const [installFailed, setInstallFailed] = useState<typeof error>();
-  const [joined, setJoined] = useState<MachineInfo>();
+  const [joined, setJoined] = useState<MachineView>();
   /** Ids online when the dialog opened (captured from the first connected-mode list). */
   const baseline = useRef<Set<string> | null>(null);
   const onConnectedRef = useRef(onConnected);
@@ -76,19 +82,8 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
     onConnectedRef.current = onConnected;
   });
 
-  const mounted = useRef(true);
   useEffect(() => {
-    mounted.current = true;
-    void loadInstallInfo().then((ok) => {
-      if (mounted.current && !ok) setInstallFailed(store.getState().machines.error);
-    });
-    return () => {
-      mounted.current = false;
-    };
-  }, [store, loadInstallInfo]);
-
-  useEffect(() => {
-    if (!connected || joined) return;
+    if (!loaded || joined) return;
     if (baseline.current === null) {
       baseline.current = new Set(machines.filter((m) => m.online).map((m) => m.id));
       return;
@@ -101,16 +96,8 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
       return;
     }
     setJoined(fresh);
-    store.actions.selectMachine(fresh.id);
     onConnectedRef.current?.(fresh);
-  }, [connected, machines, joined, store]);
-
-  const retryInstall = () => {
-    setInstallFailed(undefined);
-    void loadInstallInfo().then((ok) => {
-      if (mounted.current && !ok) setInstallFailed(store.getState().machines.error);
-    });
-  };
+  }, [loaded, machines, joined]);
 
   const dialog = variant === 'dialog';
   const panel = useRef<HTMLDivElement>(null);
@@ -161,9 +148,6 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
     document.getElementById(`${id}-tab-${to}`)?.focus();
   };
 
-  const shownError = installFailed && errorText(t, installFailed);
-  const retryable = installFailed !== undefined;
-  const pollError = error && !installFailed && error.code === 'rate_limited' ? errorText(t, error) : undefined;
 
   const body = (
     <div
@@ -212,16 +196,7 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
               ))}
             </div>
             <div id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-tab-${tab}`} className="uc-tabpanel">
-              {shownError ? (
-                <div className="uc-connect-error" role="alert">
-                  <span>{shownError.message}</span>
-                  {retryable && (
-                    <button type="button" className="uc-btn uc-btn-secondary uc-btn-sm" onClick={retryInstall}>
-                      {t.retry}
-                    </button>
-                  )}
-                </div>
-              ) : !install ? (
+              {!install ? (
                 <p className="uc-connect-muted">{t.loadingCommands}</p>
               ) : tab === 'unix' ? (
                 <CopyCommand command={install.install} />
@@ -255,11 +230,6 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
         {joined ? <CheckCircle2 className="uc-connect-ok" aria-hidden /> : <span className="uc-live-dot" aria-hidden />}
         <span>{joined ? t.computerConnected(joined.name) : t.waitingForComputer}</span>
       </p>
-      {pollError && (
-        <p className="uc-connect-muted" role="note">
-          {pollError.message}
-        </p>
-      )}
 
       <details className="uc-connect-more">
         <summary>

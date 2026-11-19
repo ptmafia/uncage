@@ -1,23 +1,23 @@
 import {
-  isDraft,
-  useApprovals,
+  activeRun,
+  UncageProvider,
+  UncageStoreContext,
   useMachines,
-  useMessages,
-  useRun,
-  useRuntimes,
   useSession,
   useSessions,
-  useStoreSelector,
-  usePersistSession,
   useUncageStore,
-  type PersistSessionMode,
+  type RunPermission,
+  type StoreAdapters,
+  type StoreState,
+  type UncageClient,
+  type UncageStore,
 } from '@uncage/react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 'react';
-import { ChatControllerContext, cx, UncageUIProvider, useUi, type ChatComponents, type ChatController } from '../context.js';
+import { webAdapters } from '@uncage/react/web';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 'react';
+import { ChatControllerContext, cx, UncageUIProvider, useUi, type ChatComponents, type ChatController, type DraftFile, type NewSessionDraft } from '../context.js';
 import type { Locale } from '../i18n.js';
 import { BypassBanner } from './BypassBanner.js';
 import { Composer as DefaultComposer } from './Composer.js';
-import { ConnectMachine } from './ConnectMachine.js';
 import { ConnectionBanner } from './ConnectionBanner.js';
 import { ConversationHeader } from './ConversationHeader.js';
 import { EmptyState as DefaultEmptyState } from './EmptyState.js';
@@ -27,28 +27,40 @@ import { pickRuntime } from './RuntimeSelector.js';
 import { SessionSidebar } from './SessionSidebar.js';
 
 export interface AgentChatProps {
+  /**
+   * The hub client. With it the chat makes its own store (web adapters unless `adapters` is
+   * given); without it, it must be inside `<UncageProvider>`.
+   */
+  client?: UncageClient;
+  /** Platform adapters for the chat's own store (default: `webAdapters()`). */
+  adapters?: StoreAdapters;
+  /** Open this session (and follow changes of the prop). */
+  sessionId?: string;
+  /** Called when the open session changes (`undefined`: a new session is being started). */
+  onSessionChange?(sessionId: string | undefined): void;
+  /** The computer new sessions start on (default: the first online one). */
+  machineId?: string;
+  /** Runtime preselected for new sessions (default: the computer's first available one). */
+  defaultRuntime?: string;
   /** UI language (default `'en'`). */
   locale?: Locale;
   /** Sets `data-theme` on the root (default `'auto'`: follows the OS). */
   theme?: 'light' | 'dark' | 'auto';
   /** Show the session sidebar (default `true`). */
   sidebar?: boolean;
-  /** Runtime id preselected for new sessions (default: first available). */
-  defaultRuntime?: string;
   /** Prompts offered on the empty state. */
   starterPrompts?: string[];
   /** Show tool steps between messages (default `true`). */
   showTools?: boolean;
-  /**
-   * Where the open session is remembered so a reload reopens it (default `'url'`: `?session=<id>`,
-   * kept in sync with `history.replaceState`). `'localStorage'` keeps the URL clean; `false` turns
-   * it off (e.g. when the host app routes sessions itself).
-   */
-  persistSession?: PersistSessionMode;
   /** Replace any of the default building blocks. */
   components?: Partial<ChatComponents>;
   className?: string;
 }
+
+/** How often the chat refreshes computer status (online, runtimes). */
+const MACHINES_POLL_MS = 5000;
+/** How long the first send waits for the computer to confirm a new session. */
+const SESSION_READY_MS = 60_000;
 
 /** Keeps a scroll container pinned to the bottom while the user has not scrolled up. */
 function useStickToBottom(deps: unknown[]) {
@@ -66,90 +78,259 @@ function useStickToBottom(deps: unknown[]) {
   return { ref, onScroll };
 }
 
+const statusOf = (s: StoreState, id: string) => s.live[id]?.session?.status ?? s.sessions.find((x) => x.id === id)?.status;
+
+/** Resolves true once the session is `ready` (its computer confirmed it), false if it failed or took too long. */
+function waitReady(store: UncageStore, id: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      unsubscribe();
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const check = () => {
+      const st = statusOf(store.getState(), id);
+      if (st === 'ready') finish(true);
+      else if (st === 'failed') finish(false);
+    };
+    const unsubscribe = store.subscribe(check);
+    const timer = setTimeout(() => finish(false), SESSION_READY_MS);
+    check();
+  });
+}
+
+let draftIds = 0;
+
+/**
+ * The composer of a session that does not exist yet. Text, files and settings stay here until the
+ * first send; then the session is created on `machineId` / `runtimeId`, the text and files move to
+ * its composer at once (the files start uploading), and once the computer confirms the session the
+ * model / effort / permission are applied and the prompt is sent.
+ */
+function useNewSessionDraft(machineId: string | undefined, runtimeId: string | undefined): NewSessionDraft {
+  const store = useUncageStore();
+  const [text, setText] = useState('');
+  const [files, setFiles] = useState<DraftFile[]>([]);
+  const [model, setModel] = useState<string>();
+  const [effort, setEffort] = useState<string>();
+  const [permission, setPermission] = useState<RunPermission>();
+  const [committing, setCommitting] = useState(false);
+  const busy = useRef(false);
+  const filesRef = useRef(files);
+  filesRef.current = files;
+  useEffect(() => () => filesRef.current.forEach((f) => f.previewUri && URL.revokeObjectURL(f.previewUri)), []);
+
+  // Settings chosen for one runtime do not carry over to another.
+  useEffect(() => {
+    setModel(undefined);
+    setEffort(undefined);
+  }, [machineId, runtimeId]);
+
+  return useMemo<NewSessionDraft>(
+    () => ({
+      text,
+      setText,
+      files,
+      addFiles: (picked) =>
+        setFiles((fs) => [
+          ...fs,
+          ...picked.map((file) => ({
+            localId: `draft_${++draftIds}`,
+            file,
+            ...(file.type.startsWith('image/') && typeof URL.createObjectURL === 'function' ? { previewUri: URL.createObjectURL(file) } : {}),
+          })),
+        ]),
+      removeFile: (localId) =>
+        setFiles((fs) => {
+          const gone = fs.find((f) => f.localId === localId);
+          if (gone?.previewUri) URL.revokeObjectURL(gone.previewUri);
+          return fs.filter((f) => f.localId !== localId);
+        }),
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+      ...(permission !== undefined ? { permission } : {}),
+      setModel: (m) => setModel(m ?? undefined),
+      setEffort: (e) => setEffort(e ?? undefined),
+      setPermission,
+      committing,
+      async commit(override) {
+        const prompt = override ?? text;
+        if (busy.current || machineId === undefined || runtimeId === undefined || prompt.trim() === '') return false;
+        busy.current = true;
+        setCommitting(true);
+        try {
+          let id: string;
+          try {
+            id = (await store.actions.createSession({ machineId, runtime: runtimeId })).id;
+          } catch {
+            return false; // In the store's lastError (the banner shows it); the draft is kept.
+          }
+          // The prompt and files move to the new session's composer at once.
+          const picked = files;
+          store.actions.setDraft(id, prompt);
+          if (permission) store.actions.setPermission(id, permission);
+          setText('');
+          setFiles([]);
+          if (picked.length > 0) {
+            void store.actions.addFiles(
+              id,
+              picked.map((f) => f.file),
+            );
+            picked.forEach((f) => f.previewUri && URL.revokeObjectURL(f.previewUri));
+          }
+          if (!(await waitReady(store, id))) return false;
+          if (model !== undefined) await store.actions.updateSettings(id, { model });
+          if (effort !== undefined) await store.actions.updateSettings(id, { effort });
+          return await store.actions.send(id);
+        } finally {
+          busy.current = false;
+          setCommitting(false);
+        }
+      },
+    }),
+    [store, text, files, model, effort, permission, committing, machineId, runtimeId],
+  );
+}
+
+/**
+ * Keeps following sessions the user leaves while their run goes on (so the "N running" chip can
+ * show them), until the run ends. A layout effect: it takes over the stream before the conversation
+ * that was open lets go of it, so the stream is never closed in between.
+ */
+function useBackgroundRuns(current: string | undefined): string[] {
+  const store = useUncageStore();
+  const stops = useRef(new Map<string, () => void>());
+  const previous = useRef<string | undefined>(undefined);
+  const [ids, setIds] = useState<string[]>([]);
+  useLayoutEffect(() => {
+    const prev = previous.current;
+    previous.current = current;
+    const map = stops.current;
+    if (current && map.has(current)) {
+      map.get(current)!();
+      map.delete(current);
+    }
+    if (prev && prev !== current && !map.has(prev)) {
+      const live = store.getState().live[prev];
+      if (live && activeRun(live)) map.set(prev, store.actions.watchSession(prev));
+    }
+    setIds([...map.keys()]);
+  }, [store, current]);
+  useEffect(
+    () =>
+      store.subscribe(() => {
+        const map = stops.current;
+        let changed = false;
+        for (const [id, stop] of map) {
+          const live = store.getState().live[id];
+          if (!live || !activeRun(live)) {
+            stop();
+            map.delete(id);
+            changed = true;
+          }
+        }
+        if (changed) setIds([...map.keys()]);
+      }),
+    [store],
+  );
+  useEffect(
+    () => () => {
+      for (const stop of stops.current.values()) stop();
+      stops.current.clear();
+    },
+    [],
+  );
+  return ids;
+}
+
 interface LayoutProps {
   sidebar: boolean;
   theme: string;
   className?: string;
+  sessionId?: string;
+  onSessionChange?(id: string | undefined): void;
+  machineId?: string;
   defaultRuntime?: string;
   starterPrompts: string[];
-  persistSession: PersistSessionMode;
 }
 
-/** How often the chat refreshes computer status in connected mode. */
-const MACHINES_STATUS_POLL_MS = 5000;
-/** How long the empty state keeps "Connected: <name>" before showing the new-session view. */
-const CONNECTED_LINGER_MS = 1200;
-
-/**
- * Connected mode (the server is an Uncage hub): keeps computer status fresh and decides whether
- * the empty state shows `<ConnectMachine>` (no computer yet; it stays a moment after one joins).
- */
-function useConnectedMode(): { connected: boolean; showConnect: boolean } {
-  const connected = useStoreSelector((s) => s.machines.mode === 'connected');
-  const { machines } = useMachines({ watch: connected ? MACHINES_STATUS_POLL_MS : false });
-  const needed = connected && machines.length === 0;
-  // Stays set for a moment after the first computer appears, so `<ConnectMachine>` can show
-  // "Connected: <name>" before the empty state takes over.
-  const [shown, setShown] = useState(false);
-  useEffect(() => {
-    if (needed) {
-      setShown(true);
-      return;
-    }
-    if (!shown) return;
-    const id = setTimeout(() => setShown(false), CONNECTED_LINGER_MS);
-    return () => clearTimeout(id);
-  }, [needed, shown]);
-  return { connected, showConnect: needed || (connected && shown) };
-}
-
-function ChatLayout({ sidebar, theme, className, defaultRuntime, starterPrompts, persistSession }: LayoutProps): JSX.Element {
+function ChatLayout({ sidebar, theme, className, sessionId: wanted, onSessionChange, machineId: preferredMachine, defaultRuntime, starterPrompts }: LayoutProps): JSX.Element {
   const { locale, components } = useUi();
-  usePersistSession(persistSession);
-  const connectedMode = useConnectedMode();
-  const controller = useChatSession(defaultRuntime, starterPrompts);
-  const { draft } = controller.value;
-  const { activeSessionId, select } = useSessions();
-  const { timeline, messages } = useMessages();
-  const { all: approvals } = useApprovals();
-  const { run } = useRun();
-  // Any content change (new item, streamed text, approval card, run status) keeps the view pinned.
-  const scroll = useStickToBottom([timeline, messages, approvals, run, draft]);
+  const store = useUncageStore();
+  const { machines } = useMachines({ poll: MACHINES_POLL_MS });
+  const { sessions, loaded, current, select } = useSessions();
+
+  // A controlled session id wins over the remembered one.
+  useEffect(() => {
+    if (wanted !== undefined) select(wanted);
+  }, [wanted, select]);
+  const onChange = useRef(onSessionChange);
+  onChange.current = onSessionChange;
+  const reported = useRef<string | undefined | null>(null);
+  useEffect(() => {
+    if (reported.current === current) return;
+    reported.current = current;
+    onChange.current?.(current);
+  }, [current]);
+
+  // A remembered session that no longer exists opens nothing.
+  const open = current !== undefined && (!loaded || sessions.some((s) => s.id === current) || current === wanted) ? current : undefined;
+
+  // The computer and runtime for new sessions.
+  const [chosenMachine, setChosenMachine] = useState<string>();
+  const [chosenRuntime, setChosenRuntime] = useState<string>();
+  const machine =
+    machines.find((m) => m.id === (chosenMachine ?? preferredMachine)) ?? machines.find((m) => m.online) ?? machines[0];
+  const runtimeId = pickRuntime(machine?.runtimes, chosenRuntime ?? defaultRuntime);
+  const newDraft = useNewSessionDraft(machine?.id, runtimeId);
+  const background = useBackgroundRuns(open);
+
+  const controller = useMemo<ChatController>(
+    () => ({
+      ...(open ? { sessionId: open } : {}),
+      ...(machine ? { machineId: machine.id } : {}),
+      setMachineId: (id) => {
+        setChosenMachine(id);
+        setChosenRuntime(undefined);
+      },
+      ...(runtimeId ? { runtimeId } : {}),
+      setRuntimeId: setChosenRuntime,
+      starterPrompts,
+      startNewSession: () => store.actions.selectSession(undefined),
+      openSession: (id) => store.actions.selectSession(id),
+      newDraft,
+      background,
+    }),
+    [open, machine, runtimeId, starterPrompts, store, newDraft, background],
+  );
+
+  const { items, runs } = useSession(open);
+  // Any content change (new item, streamed text, run status) keeps the view pinned.
+  const scroll = useStickToBottom([items, runs, open]);
   const Composer = components.Composer ?? DefaultComposer;
   const EmptyState = components.EmptyState ?? DefaultEmptyState;
 
   return (
-    <ChatControllerContext.Provider value={controller.value}>
+    <ChatControllerContext.Provider value={controller}>
       <div className={cx('uc-root', 'uc-chat', className)} data-theme={theme} lang={locale}>
-        {sidebar && (
-          <SessionSidebar
-            {...(draft ? { activeId: undefined } : activeSessionId !== undefined ? { activeId: activeSessionId } : {})}
-            onSelect={(id) => void select(id)}
-            onNew={() => controller.value.startNewSession?.()}
-          />
-        )}
+        {sidebar && <SessionSidebar activeId={open} onSelect={controller.openSession} onNew={controller.startNewSession} />}
         <main className="uc-main">
-          {(!draft || connectedMode.connected) && <ConversationHeader />}
+          <ConversationHeader />
           <div className="uc-scroll" ref={scroll.ref} onScroll={scroll.onScroll}>
             <div className="uc-column">
               <div className="uc-top-banners">
                 <BypassBanner />
                 <ConnectionBanner />
               </div>
-              {!draft ? (
-                <MessageList />
-              ) : connectedMode.showConnect ? (
-                <div className="uc-empty uc-empty-connect">
-                  <ConnectMachine variant="inline" />
-                </div>
-              ) : (
-                <EmptyState />
-              )}
+              {open ? <MessageList /> : <EmptyState />}
             </div>
           </div>
           <div className="uc-dock">
             <div className="uc-column">
-              {!draft && <RunStatusBar />}
+              {open && <RunStatusBar />}
               <Composer />
             </div>
           </div>
@@ -161,101 +342,55 @@ function ChatLayout({ sidebar, theme, className, defaultRuntime, starterPrompts,
 
 const NO_PROMPTS: string[] = [];
 
-/**
- * The chat's draft/session controller, over the store's draft. With no session open (or after
- * "New session") the chat is a draft on the chosen runtime: settings and files picked in the
- * composer stay in the draft; the first prompt commits it (creates the session and applies them),
- * opens the new session, then sends. The composer stays disabled until the session is open.
- */
-function useChatSession(defaultRuntime: string | undefined, starterPrompts: string[]) {
-  const store = useUncageStore();
-  const { select } = useSessions();
-  const { runtimes } = useRuntimes();
-  const { session } = useSession();
-  const { send } = useRun();
-  const draft = useStoreSelector(isDraft);
-  const draftRuntime = useStoreSelector((s) => s.draft.runtimeId);
-  const [chosen, setChosen] = useState<string>();
-  const [committing, setCommitting] = useState(false);
-  const busy = useRef(false);
-  const preferred = pickRuntime(runtimes, chosen ?? defaultRuntime);
-  const draftKnown = draftRuntime !== undefined && runtimes.some((r) => r.id === draftRuntime);
-  // A draft uses the runtime chosen for new sessions; an open session always uses its own runtime.
-  const runtimeId = draft ? (draftKnown ? draftRuntime : preferred) : session?.runtimeId;
-
-  // Keep the store's draft on a listed runtime, so its capabilities drive the composer. Not while
-  // committing: the committed draft is closed but the new session is not open yet, and reopening
-  // a draft then would drop the files moving to the new session.
-  useEffect(() => {
-    if (draft && !committing && !draftKnown && preferred !== undefined) store.actions.openDraft(preferred);
-  }, [store, draft, committing, draftKnown, preferred]);
-
-  const value = useMemo<ChatController>(
-    () => ({
-      draft,
-      ...(runtimeId !== undefined ? { runtimeId } : {}),
-      setRuntimeId(id) {
-        setChosen(id);
-        store.actions.openDraft(id);
-      },
-      starterPrompts,
-      committing,
-      startNewSession: () => store.actions.openDraft(preferred),
-      openSession: (id) => void select(id),
-      async send(text) {
-        if (!draft) return send(text);
-        if (runtimeId === undefined || busy.current) return false;
-        busy.current = true;
-        setCommitting(true);
-        try {
-          let id: string;
-          try {
-            id = await store.actions.commitDraft(draftKnown ? {} : { runtime: runtimeId });
-          } catch {
-            // Recorded in the store's lastError (shown by ConnectionBanner); the draft is kept.
-            return false;
-          }
-          // No input until the new session is open: files added in between would be dropped.
-          await select(id);
-          setCommitting(false);
-          return await store.actions.sendPrompt(text);
-        } finally {
-          busy.current = false;
-          setCommitting(false);
-        }
-      },
-    }),
-    [store, draft, draftKnown, runtimeId, preferred, starterPrompts, committing, send, select],
-  );
-  return { value };
+/** `client` given: the chat's own store; else the surrounding `<UncageProvider>`'s. */
+function WithStore({ client, adapters, children }: { client?: UncageClient; adapters?: StoreAdapters; children: JSX.Element }): JSX.Element {
+  const outer = useContext(UncageStoreContext);
+  const [own] = useState(() => (client ? { client, adapters: adapters ?? webAdapters() } : undefined));
+  if (own) {
+    return (
+      <UncageProvider client={own.client} adapters={own.adapters}>
+        {children}
+      </UncageProvider>
+    );
+  }
+  if (!outer) throw new Error('<AgentChat> needs a `client` prop or an enclosing <UncageProvider>.');
+  return children;
 }
 
 /**
  * The default Uncage chat: session sidebar, conversation column (max 720px) and a pinned
- * composer, styled after Kumi. Import `@uncage/react-ui/styles.css` once. Must be rendered inside
- * `<UncageProvider>`.
+ * Claude Code–style composer, styled after Kumi. Import `@uncage/react-ui/styles.css` once.
+ * Pass `client` (an `@uncage/client`), or render it inside `<UncageProvider>`.
  */
 export function AgentChat({
+  client,
+  adapters,
+  sessionId,
+  onSessionChange,
+  machineId,
+  defaultRuntime,
   locale = 'en',
   theme = 'auto',
   sidebar = true,
-  defaultRuntime,
   starterPrompts,
   showTools = true,
-  persistSession = 'url',
   components,
   className,
 }: AgentChatProps): JSX.Element {
   return (
-    <UncageUIProvider locale={locale} showTools={showTools} {...(components ? { components } : {})}>
-      <ChatLayout
-        sidebar={sidebar}
-        theme={theme}
-        starterPrompts={starterPrompts ?? NO_PROMPTS}
-        persistSession={persistSession}
-        {...(defaultRuntime !== undefined ? { defaultRuntime } : {})}
-        {...(className !== undefined ? { className } : {})}
-      />
-    </UncageUIProvider>
+    <WithStore {...(client ? { client } : {})} {...(adapters ? { adapters } : {})}>
+      <UncageUIProvider locale={locale} showTools={showTools} {...(components ? { components } : {})}>
+        <ChatLayout
+          sidebar={sidebar}
+          theme={theme}
+          starterPrompts={starterPrompts ?? NO_PROMPTS}
+          {...(sessionId !== undefined ? { sessionId } : {})}
+          {...(onSessionChange ? { onSessionChange } : {})}
+          {...(machineId !== undefined ? { machineId } : {})}
+          {...(defaultRuntime !== undefined ? { defaultRuntime } : {})}
+          {...(className !== undefined ? { className } : {})}
+        />
+      </UncageUIProvider>
+    </WithStore>
   );
 }

@@ -1,223 +1,185 @@
-import { UncageClientError, type InstallInfo, type SubscribeHandlers, type UncageClient } from '@uncage/client';
 import type {
-  ActiveRunInfo,
-  ApprovalRequest,
-  Attachment,
-  RuntimeCapabilities,
-  ErrorCode,
-  EventType,
-  MachineInfo,
-  Run,
-  RuntimeInfo,
-  Session,
-  SessionSettings,
-  SessionSnapshot,
-  UncageEvent,
-  UncageEventMap,
-} from '@uncage/protocol';
-import { ATTACHMENT_LIMITS } from '@uncage/protocol';
-import { vi } from 'vitest';
+  ConnectionState,
+  FileView,
+  HubEvent,
+  MachineView,
+  RunView,
+  RuntimeView,
+  SessionView,
+  SubscribeHandlers,
+  Subscription,
+  UncageClient,
+} from '@uncage/client';
+import type { UncageClientError } from '@uncage/client';
+import type { RuntimeCapabilities } from '@uncage/protocol';
+import { vi, type Mock } from 'vitest';
 
-export const T0 = new Date(Date.now() - 5_000).toISOString();
-const IN_10_MIN = new Date(Date.now() + 600_000).toISOString();
+/** Test-only helpers (not exported from the package). */
 
-const capabilities = {
-  streaming: true,
-  approval: { once: true, session: false, types: ['shell' as const, 'file' as const] },
-  nativeResume: true,
-  diffEvents: false,
-  mcp: false,
-  skills: 'unknown' as const,
-  siteTools: false,
-  models: [],
-  efforts: [],
-  permissionModes: ['default' as const],
-  attachments: { images: false, files: false, maxBytes: ATTACHMENT_LIMITS.maxBytes },
-};
+export const AT = new Date(Date.now() - 5_000).toISOString();
 
-/** Capabilities with every composer control populated (bypass only when `bypass`). */
-export const richCaps = (bypass = false): RuntimeCapabilities => ({
-  ...capabilities,
+/** Capabilities with every composer control populated. */
+export const caps = (o: Partial<RuntimeCapabilities> = {}): RuntimeCapabilities => ({
+  siteTools: 'in-process',
+  approvals: true,
+  resume: true,
+  cancel: true,
+  skills: 'native',
+  attachments: { images: true, files: true, maxBytes: 10 * 1024 * 1024 },
   models: [
-    { id: 'default', label: 'Default', description: 'The runtime default' },
-    { id: 'opus', label: 'Opus', description: 'Most capable' },
+    { id: 'opus', label: 'Opus' },
     { id: 'sonnet', label: 'Sonnet' },
   ],
   modelsAuthoritative: true,
-  efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
-  permissionModes: ['default', 'acceptEdits', 'plan', 'auto', ...(bypass ? (['bypassPermissions'] as const) : [])],
-  attachments: { images: true, files: true, maxBytes: ATTACHMENT_LIMITS.maxBytes },
+  efforts: ['low', 'medium', 'high'],
+  permissions: {
+    read: { native: 'plan', exact: true },
+    write: { native: 'acceptEdits', exact: true },
+    grant: { native: 'default', exact: false },
+  },
+  enforcement: { shellNone: true, innerSandbox: 'nests', settingsInjectionSafe: true, proxyEnv: true },
+  ...o,
 });
 
-export const attachment = (over: Partial<Attachment> = {}): Attachment => ({
-  id: 'att_1',
-  sessionId: 'ses_1',
-  name: 'shot.png',
-  mime: 'image/png',
-  size: 2048,
-  kind: 'image',
-  sha256: 'x',
-  createdAt: T0,
-  ...over,
-});
-
-export const session = (over: Partial<Session> = {}): Session => ({
-  id: 'ses_1',
-  runtimeId: 'claude',
-  workspace: '/w',
-  title: 'Fix the build',
-  status: 'ready',
-  readOnly: false,
-  createdAt: T0,
-  capabilities,
-  settings: { permissionMode: 'default' },
-  ...over,
-});
-
-export const runtime = (over: Partial<RuntimeInfo> = {}): RuntimeInfo => ({
+export const runtime = (o: Partial<RuntimeView> = {}): RuntimeView => ({
   id: 'claude',
   displayName: 'Claude Code',
-  status: 'available',
-  version: '2.1.0',
-  capabilities,
-  ...over,
+  available: true,
+  outerSandbox: 'seatbelt',
+  capabilities: caps(),
+  ...o,
 });
 
-export const run = (over: Partial<Run> = {}): Run => ({
-  id: 'run_1',
-  sessionId: 'ses_1',
-  prompt: 'hello',
-  state: 'queued',
-  createdAt: T0,
-  ...over,
-});
-
-export const approval = (over: Partial<ApprovalRequest> = {}): ApprovalRequest => ({
-  id: 'apr_1',
-  sessionId: 'ses_1',
-  runId: 'run_1',
-  toolId: 'tool_1',
-  runtimeId: 'claude',
-  category: 'shell',
-  title: 'Bash',
-  description: 'Remove the build folder',
-  target: { command: 'rm -rf build', cwd: '/w' },
-  allowedScopes: ['once'],
-  availableDecisions: ['allow_once', 'deny'],
-  state: 'pending',
-  createdAt: T0,
-  expiresAt: IN_10_MIN,
-  version: 1,
-  ...over,
-});
-
-export const snapshot = (over: Partial<SessionSnapshot> = {}): SessionSnapshot => ({
-  session: session(),
-  runs: [],
-  pendingApprovals: [],
-  lastSequence: 0,
-  ...over,
-});
-
-export const machine = (over: Partial<MachineInfo> = {}): MachineInfo => ({
+export const machine = (o: Partial<MachineView> = {}): MachineView => ({
   id: 'mac_1',
-  name: 'MacBook Pro',
+  name: 'Studio Mac',
   os: 'darwin',
-  agentVersion: '0.3.0',
-  runtimes: [runtime()],
+  lastSeenAt: AT,
   online: true,
-  lastSeenAt: T0,
-  agentOutdated: false,
-  transport: 'ws',
-  ...over,
+  runtimes: [runtime()],
+  ...o,
 });
 
-export const INSTALL = {
-  install: 'curl -fsSL https://site.test/api/uncage/install.sh | bash',
-  setup: 'uncage setup https://site.test/api/uncage',
-  windows: 'irm https://site.test/api/uncage/install.ps1 | iex' as string | null,
-};
+export const sessionView = (o: Partial<SessionView> = {}): SessionView => ({
+  id: 'ses_1',
+  userId: 'u1',
+  machineId: 'mac_1',
+  runtime: 'claude',
+  title: 'Fix the build',
+  status: 'ready',
+  settings: {},
+  lastSeq: 0,
+  createdAt: AT,
+  ...o,
+});
 
-export const clientError = (code: ErrorCode, status: number, message: string = code, hint?: string) =>
-  new UncageClientError({ code, message, retryable: false, ...(hint ? { hint } : {}) }, status);
+export const ev = (seq: number, type: string, payload: unknown, runId?: string, sessionId = 'ses_1'): HubEvent => ({
+  seq,
+  sessionId,
+  ...(runId !== undefined ? { runId } : {}),
+  type,
+  v: [1, 0],
+  at: AT,
+  payload,
+});
 
-/** Builds events with auto-incrementing sequences. */
-export function eventFactory(start = 1) {
-  let seq = start;
-  return <K extends EventType>(type: K, payload: UncageEventMap[K], runId = 'run_1'): UncageEvent =>
-    ({
-      eventId: `evt_${seq}`,
-      sequence: seq++,
-      sessionId: 'ses_1',
-      runId,
-      type,
-      occurredAt: new Date().toISOString(),
-      schemaVersion: '1.0',
-      payload,
-    }) as UncageEvent;
+export const fileView = (id: string, name: string, mediaType = 'text/plain', bytes = 1): FileView => ({
+  id,
+  sessionId: 'ses_1',
+  name,
+  mediaType,
+  bytes,
+  sha256: 'a'.repeat(64),
+  state: 'ready',
+  origin: 'upload',
+  createdAt: AT,
+});
+
+export interface FakeSub {
+  sessionId: string;
+  handlers: SubscribeHandlers;
+  sub: Subscription & { reconnect: Mock<() => void>; close: Mock<() => void> };
+  closed: boolean;
+  /** Delivers events the way the client does (seq > cursor only). */
+  push(...events: HubEvent[]): void;
+  state(s: ConnectionState): void;
+  error(e: UncageClientError): void;
 }
 
-/**
- * An in-memory UncageClient driving the real store. `emit` pushes events to the live subscription.
- * A local daemon by default (`machines()` → 404); `machines` makes it a connected-mode hub (a
- * function is read on every poll).
- */
-export function fakeClient(
-  opts: {
-    runtimes?: RuntimeInfo[];
-    sessions?: Session[];
-    snapshot?: () => SessionSnapshot;
-    machines?: MachineInfo[] | (() => MachineInfo[]);
-  } = {},
-) {
-  const subs: (SubscribeHandlers & { sessionId: string; closed: boolean })[] = [];
-  let runCount = 0;
-  let uploadCount = 0;
-  const snap = opts.snapshot ?? (() => snapshot());
+/** A fake `UncageClient` whose subscriptions the test drives. Every method is a `vi.fn`. */
+export function fakeClient(o: { sessions?: SessionView[]; machines?: MachineView[]; maxPermission?: 'read' | 'write' | 'grant' } = {}) {
+  const subs: FakeSub[] = [];
+  let runs = 0;
   const client = {
-    health: vi.fn(async () => ({ ok: true as const, protocol: '1.0' as const })),
-    runtimes: vi.fn(async () => opts.runtimes ?? [runtime()]),
-    createSession: vi.fn(async (b: { runtime: string }) => session({ id: 'ses_new', runtimeId: b.runtime, title: 'New' })),
-    listSessions: vi.fn(async () => opts.sessions ?? [session()]),
-    snapshot: vi.fn(async (id: string) => {
-      const s = snap();
-      return id === s.session.id ? s : { ...s, session: { ...s.session, id } };
+    machines: vi.fn(async (): Promise<MachineView[]> => o.machines ?? [machine()]),
+    revokeMachine: vi.fn(async () => undefined),
+    listSessions: vi.fn(async () => o.sessions ?? [sessionView()]),
+    createSession: vi.fn(async (r: { machineId: string; runtime: string; title?: string }) =>
+      sessionView({ id: 'ses_new', machineId: r.machineId, runtime: r.runtime, status: 'pending', title: undefined }),
+    ),
+    updateSettings: vi.fn(async (id: string, settings: Record<string, unknown>) => {
+      const clean = Object.fromEntries(Object.entries(settings).filter(([, v]) => v !== null));
+      return sessionView({ id, settings: clean });
     }),
-    startRun: vi.fn(async (sessionId: string, b: { prompt: string }) =>
-      run({ id: `run_${++runCount}`, sessionId, prompt: b.prompt }),
+    startRun: vi.fn(async (sessionId: string): Promise<RunView> => ({ id: `run_${++runs}`, sessionId, state: 'queued', createdAt: AT })),
+    cancelRun: vi.fn(async (runId: string): Promise<RunView> => ({ id: runId, sessionId: 'ses_1', state: 'cancelled', createdAt: AT })),
+    decide: vi.fn(async (approvalId: string, decision: 'allow' | 'deny') => ({
+      id: approvalId,
+      sessionId: 'ses_1',
+      runId: 'run_1',
+      machineId: 'mac_1',
+      title: 't',
+      decision,
+      createdAt: AT,
+    })),
+    uploadFile: vi.fn(async (_sessionId: string, file: { name: string; type?: string; size?: number }) =>
+      fileView(`fil_${file.name.replace(/[^A-Za-z0-9]/g, '_')}`, file.name, file.type || 'text/plain', file.size ?? 1),
     ),
-    cancelRun: vi.fn(async (id: string) => run({ id, state: 'cancelled' })),
-    updateSettings: vi.fn(async (id: string, patch: Partial<SessionSettings>) =>
-      session({ id, settings: { permissionMode: 'default', ...patch } }),
-    ),
-    uploadAttachment: vi.fn(async (sessionId: string, file: Blob & { name: string }) =>
-      attachment({ id: `att_${++uploadCount}`, sessionId, name: file.name, size: file.size, mime: file.type }),
-    ),
-    attachmentUrl: vi.fn((id: string) => `/api/uncage/attachments/${id}`),
-    listActiveRuns: vi.fn(async (): Promise<ActiveRunInfo[]> => []),
-    decide: vi.fn(async (id: string) => approval({ id, state: 'approved', decision: 'allow', version: 2 })),
-    machines: vi.fn(async (): Promise<MachineInfo[]> => {
-      const m = opts.machines;
-      if (m === undefined) throw clientError('not_found', 404, 'No route for GET /v1/machines.');
-      return typeof m === 'function' ? m() : m;
-    }),
-    installInfo: vi.fn(async (): Promise<InstallInfo> => INSTALL),
-    revokeMachine: vi.fn(async (): Promise<void> => undefined),
-    lookupDevice: vi.fn(async () => null),
-    decideDevice: vi.fn(async (): Promise<'ok' | 'not_found' | 'expired'> => 'ok'),
-    reconnect: vi.fn(() => undefined),
-    subscribe: vi.fn((sessionId: string, h: SubscribeHandlers) => {
-      const sub = { ...h, sessionId, closed: false };
-      subs.push(sub);
-      return () => {
-        sub.closed = true;
+    fileUrl: vi.fn((id: string, opts?: { inline?: boolean }) => `https://site.test/uncage/api/files/${id}${opts?.inline ? '?inline=1' : ''}`),
+    pairInfo: vi.fn(),
+    approvePair: vi.fn(),
+    issueTicket: vi.fn(),
+    siteInfo: vi.fn(async () => ({ origin: 'https://site.test', manifest: { version: 1, maxPermission: o.maxPermission ?? 'grant' }, manifestHash: 'h' })),
+    subscribe: vi.fn((sessionId: string, handlers: SubscribeHandlers, opts?: { after?: number }) => {
+      let cursor = opts?.after ?? 0;
+      const f: FakeSub = {
+        sessionId,
+        handlers,
+        closed: false,
+        sub: {
+          close: vi.fn(() => {
+            f.closed = true;
+          }),
+          pause: vi.fn(() => handlers.onState?.('paused')),
+          resume: vi.fn(() => handlers.onState?.('live')),
+          reconnect: vi.fn(() => handlers.onState?.('connecting')),
+          get cursor() {
+            return cursor;
+          },
+        } as FakeSub['sub'],
+        push(...events) {
+          for (const e of events) {
+            if (f.closed || e.seq <= cursor) continue;
+            cursor = e.seq;
+            handlers.onEvent(e);
+          }
+        },
+        state(s) {
+          handlers.onState?.(s);
+        },
+        error(e) {
+          handlers.onError?.(e);
+        },
       };
+      subs.push(f);
+      handlers.onState?.('live');
+      return f.sub;
     }),
-  } satisfies UncageClient;
-  const live = () => subs.filter((s) => !s.closed).at(-1);
+  };
   return {
-    client,
-    emit: (e: UncageEvent) => live()?.onEvent(e),
-    live: () => live()?.onState?.('live'),
+    client: client as unknown as UncageClient & typeof client,
+    subs,
+    /** The open subscription of a session (the most recent). */
+    sub: (sessionId = 'ses_1') => subs.filter((s) => s.sessionId === sessionId && !s.closed).at(-1),
   };
 }

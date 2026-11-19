@@ -1,9 +1,14 @@
-import { isImageDataUri, type RuntimeInfo } from '@uncage/protocol';
 import type { JSX } from 'react';
 import { cx } from '../context.js';
 
+/** Largest accepted icon data URI (each variant), in bytes. */
+const MAX_ICON_BYTES = 16 * 1024;
+const DATA_URI = /^data:image\/(?:svg\+xml|png);base64,[A-Za-z0-9+/]+={0,2}$/;
+const isImageDataUri = (s: unknown): s is string => typeof s === 'string' && s.length <= MAX_ICON_BYTES && DATA_URI.test(s);
+
 export interface RuntimeIconProps {
-  runtime: Pick<RuntimeInfo, 'displayName' | 'icon'>;
+  /** `icon` is optional: a computer may report `{ light, dark? }` data URIs with its runtimes. */
+  runtime: { displayName: string; icon?: { light?: unknown; dark?: unknown } | undefined };
   className?: string;
   /**
    * Default true: shown next to the runtime's name, so `alt=""` (the name is not read twice).

@@ -1,6 +1,6 @@
-import { useSession, type MessageView } from '@uncage/react';
+import type { AssistantMessageItem } from '@uncage/react';
 import type { JSX, ReactNode } from 'react';
-import { cx, useNow, useRuntimeInfo, useUi } from '../context.js';
+import { cx, useNow, useRuntimeInfo, useTarget, useUi } from '../context.js';
 import { Markdown } from './Markdown.js';
 
 /**
@@ -8,8 +8,8 @@ import { Markdown } from './Markdown.js';
  * `live`, the monogram's ring breathes — the only moving element on screen.
  */
 export function Byline({ live, status, elapsed }: { live: boolean; status?: ReactNode; elapsed?: string }): JSX.Element {
-  const { session } = useSession();
-  const { name } = useRuntimeInfo(session?.runtimeId);
+  const { machineId, runtimeId } = useTarget();
+  const { name } = useRuntimeInfo(machineId, runtimeId);
   return (
     <div className="uc-byline" data-live={live || undefined}>
       <span className={cx('uc-avatar', live && 'uc-breathe')} aria-hidden>
@@ -37,15 +37,12 @@ export function Byline({ live, status, elapsed }: { live: boolean; status?: Reac
 }
 
 /** An assistant answer: byline (name, and elapsed time while streaming) and Markdown body. No bubble. */
-export function AssistantMessage({ message }: { message: MessageView }): JSX.Element {
+export function AssistantMessage({ message }: { message: AssistantMessageItem }): JSX.Element {
   const { t } = useUi();
   const now = useNow(message.streaming);
   return (
     <div className="uc-assistant">
-      <Byline
-        live={message.streaming}
-        {...(message.streaming ? { elapsed: t.elapsed(now - Date.parse(message.startedAt)) } : {})}
-      />
+      <Byline live={message.streaming} {...(message.streaming ? { elapsed: t.elapsed(now - Date.parse(message.at)) } : {})} />
       <Markdown text={message.text} />
     </div>
   );

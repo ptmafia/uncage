@@ -1,15 +1,12 @@
 export { UncageProvider } from '@uncage/react';
 export { AgentChat } from './components/AgentChat.js';
-export { AgentOutdatedNotice } from './components/AgentOutdatedNotice.js';
 export type { AgentChatProps } from './components/AgentChat.js';
 export { ApprovalCard } from './components/ApprovalCard.js';
-export { ApproveDevice } from './components/ApproveDevice.js';
-export type { ApproveDeviceProps, ApproveDeviceState, DeviceLookupInfo } from './components/ApproveDevice.js';
 export { AssistantMessage } from './components/AssistantMessage.js';
 export { Composer } from './components/Composer.js';
 export { ConnectionBanner } from './components/ConnectionBanner.js';
 export { ConnectMachine, CONNECT_POLL_MS } from './components/ConnectMachine.js';
-export type { ConnectMachineProps } from './components/ConnectMachine.js';
+export type { ConnectMachineProps, InstallCommands } from './components/ConnectMachine.js';
 export { CopyCommand } from './components/CopyCommand.js';
 export { ConversationHeader } from './components/ConversationHeader.js';
 export { EmptyState } from './components/EmptyState.js';
