@@ -210,10 +210,55 @@ Each call runs once per claim (a 60 s lease; another node takes over an expired 
 first completion reaches the agent. Watch `ctx.signal`, and pass your platform's `waitUntil` on
 serverless hosts.
 
+## Attention and push
+
+`createHub({ onAttention, attentionContent })` calls `onAttention` once per approval request and once
+per run that ends `completed` or `failed`, in the background after the commit (failures are logged and
+never fail an agent report; `waitUntil` is honoured). An `Attention` is
+`{ kind, userId, sessionId, runId?, approvalId?, deepLink: '/sessions/<id>' }` and carries
+`content: { title?, text? }` only when you set `attentionContent: true`; the default is content-free.
+
+`@uncage/hub/push-expo` is a ready `onAttention` for Expo push:
+
+```ts
+import { createExpoPusher } from '@uncage/hub/push-expo';
+const pusher = createExpoPusher({
+  tokensFor: (userId) => db.pushTokens(userId),
+  removeToken: (t) => db.removePushToken(t),
+  accessToken: process.env.EXPO_ACCESS_TOKEN, // optional
+});
+createHub({ ...opts, onAttention: pusher.send });
+// every few minutes (cron): removes tokens Expo reports DeviceNotRegistered
+await pusher.pollReceipts();
+```
+
+Messages say "Uncage" / "Needs your attention" (or "Run finished" / "Run failed") with
+`data: { deepLink, sessionId, kind }`, Android `channelId` (default `uncage`), and `collapseId` + `tag`
+set to the session id so a session keeps one notification. Batches of 100; tickets are kept and their
+receipts fetched after `receiptDelayMs` (default 15 min).
+
+## App tokens (React Native, extension)
+
+`@uncage/hub/app-tokens` is a reference for bearer auth where cookies do not work: Web Crypto only,
+random 256-bit tokens stored as SHA-256, 15 min access / 30 day refresh. Refresh rotates; a refresh
+token presented twice revokes the whole device login.
+
+```ts
+import { createAppTokens, memoryAppTokenStore } from '@uncage/hub/app-tokens';
+const tokens = createAppTokens({ store: memoryAppTokenStore(), onRevoke: ({ tokenId }) => unbindPush(tokenId) });
+createHub({ ...opts, getUser: (req) => cookieUser(req) ?? tokens.verify(req) });
+// your sign-in route: const pair = await tokens.issue(user.id, { name: 'Pixel' });
+// POST /token/refresh: await tokens.refresh(body.refreshToken); POST /token/revoke: await tokens.revoke(tokenId)
+```
+
+Implement `AppTokenStore` on your database for production; `memoryAppTokenStore` is for tests and a
+single process.
+
 ## Entries
 
 - `@uncage/hub`: `createHub`, `postgresHubStore`, `memoryBus`, `pollBus`, `postgresBus`,
   `defineTool`, store types. Web-standard only (checked at build).
+- `@uncage/hub/s3`, `@uncage/hub/push-expo`, `@uncage/hub/app-tokens`: Web-standard only (checked at build).
 - `@uncage/hub/node`: `toNodeHandler`, `attachWebSocket`, `pgliteHubStore`, `pglitePool`,
   `pgliteListen`. `ws`, `@electric-sql/pglite` and `pg` are optional peers, loaded only when used.
 

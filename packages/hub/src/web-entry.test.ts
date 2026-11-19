@@ -38,5 +38,7 @@ describe('web-entry check on the built hub entries', () => {
     const src = await readFile(new URL('../scripts/check-web-entry.mjs', import.meta.url), 'utf8');
     expect(src).toContain("'dist/index.js'");
     expect(src).toContain("'dist/s3.js'");
+    expect(src).toContain("'dist/push-expo.js'");
+    expect(src).toContain("'dist/app-tokens.js'");
   });
 });

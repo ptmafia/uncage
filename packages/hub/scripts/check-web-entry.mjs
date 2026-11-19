@@ -9,7 +9,7 @@ import { checkWebEntry } from './web-entry-check.mjs';
 
 const pkgDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 /** Built files of every entry outside `/node`; add new subpaths here. */
-export const WEB_ENTRIES = ['dist/index.js', 'dist/s3.js'];
+export const WEB_ENTRIES = ['dist/index.js', 'dist/s3.js', 'dist/push-expo.js', 'dist/app-tokens.js'];
 const entries = process.argv[2] ? [resolve(process.argv[2])] : WEB_ENTRIES.map((e) => join(pkgDir, e));
 let failed = false;
 for (const entry of entries) {

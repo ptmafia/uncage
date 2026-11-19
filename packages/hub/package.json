@@ -22,6 +22,14 @@
       "types": "./dist/s3.d.ts",
       "import": "./dist/s3.js"
     },
+    "./push-expo": {
+      "types": "./dist/push-expo.d.ts",
+      "import": "./dist/push-expo.js"
+    },
+    "./app-tokens": {
+      "types": "./dist/app-tokens.d.ts",
+      "import": "./dist/app-tokens.js"
+    },
     "./node": {
       "types": "./dist/node/index.d.ts",
       "import": "./dist/node/index.js"
