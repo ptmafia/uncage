@@ -843,19 +843,27 @@ describe('RuntimeHost', () => {
   });
 
   it('a long run does not accumulate abandon listeners', async () => {
+    // The spy is global (EventTarget.prototype), so listeners added by unrelated background work would count too.
+    // Compare a long run against a short one instead of an absolute number: a per-delta leak shows as growth,
+    // fixed per-run listeners and stray ones cancel out.
+    const abortListenersFor = async (n: number) => {
+      const rt = scripted('fake', async function* () {
+        for (let i = 0; i < n; i++) yield { type: 'message.delta', messageId: 'm', text: 'x' };
+        yield { type: 'run.ended', outcome: 'completed' };
+      });
+      const h = await setup([rt]);
+      const add = vi.spyOn(EventTarget.prototype, 'addEventListener');
+      await h.start();
+      await h.ended();
+      const count = add.mock.calls.filter(([type]) => type === 'abort').length;
+      add.mockRestore();
+      return { count, h };
+    };
+    const short = await abortListenersFor(10);
     const N = 10_000;
-    const rt = scripted('fake', async function* () {
-      for (let i = 0; i < N; i++) yield { type: 'message.delta', messageId: 'm', text: 'x' };
-      yield { type: 'run.ended', outcome: 'completed' };
-    });
-    const h = await setup([rt]);
-    const add = vi.spyOn(EventTarget.prototype, 'addEventListener');
-    await h.start();
-    await h.ended();
-    const abortListeners = add.mock.calls.filter(([type]) => type === 'abort').length;
-    add.mockRestore();
-    expect(abortListeners).toBeLessThanOrEqual(2);
-    const deltas = h.events().filter((e) => e.type === 'message.delta');
+    const long = await abortListenersFor(N);
+    expect(long.count - short.count).toBeLessThanOrEqual(2);
+    const deltas = long.h.events().filter((e) => e.type === 'message.delta');
     expect(deltas).toHaveLength(N);
     expect((deltas.at(-1)?.payload as { chunkIndex: number }).chunkIndex).toBe(N - 1);
   });
