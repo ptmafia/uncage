@@ -99,6 +99,10 @@ describe('planSandbox', () => {
     expect(p.denyUnder).toContain(`${HOME}/.uncage`);
     expect(p.readWrite).toContain(`${HOME}/.uncage/sites/a.test/runs/r1`);
     expect(p.readWrite).toContain(`${HOME}/.uncage/runtime-state/a.test/claude`);
+    // Run attachments are downloaded into `<scratch>/attachments`: covered by the scratch subtree
+    // (Seatbelt subpath, bwrap bind, Landlock path-beneath), after the `~/.uncage` deny.
+    const attachments = `${HOME}/.uncage/sites/a.test/runs/r1/attachments`;
+    expect(p.readWrite.some((d) => inside(d, attachments))).toBe(true);
   });
 
   it('credential files are readable only with shared state (an isolated run logs in through its env)', () => {

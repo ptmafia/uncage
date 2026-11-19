@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import {
   MAX_EXTENSIONS_BYTES,
   MAX_REPORTS_BODY_BYTES,
@@ -6,10 +7,12 @@ import {
   parseRuntimeEvent,
   type ApprovalAnswer,
   type ApprovalRequest,
+  type AttachmentRef,
   type ErrorBody,
   type RunContext,
   type RunExec,
   type RunInput,
+  type RunAttachment,
   type RunPermission,
   type Runtime,
   type RuntimeCapabilities,
@@ -22,10 +25,12 @@ import {
 } from '@uncage/protocol';
 import { LINGER_KILL_MS, STOP_WAIT_MS } from '@uncage/protocol/node';
 import { jsonBytes, type AuditEntry, type AuditLog } from '../audit.js';
+import { AttachmentError, checkAttachments, downloadAttachments } from '../files.js';
 import type { GrantAction, GrantDecision, GrantGuard, RuntimeActionRequest, RuntimeActionTarget } from '../grants.js';
 import { silentLogger, type AgentLogger } from '../logger.js';
 import type { OutgoingReport } from '../outbox.js';
 import type { SiteState } from '../state.js';
+import type { HubFiles } from '../transport/files.js';
 import { RunUnavailableError, type PreparedExec, type RunEnvironment } from './environment.js';
 import type { RuntimeRegistry } from './registry.js';
 import { startSiteMcpServer } from './site-mcp.js';
@@ -44,6 +49,13 @@ export type StartRunArgs = {
   runtime: string;
   settings: Record<string, unknown>;
   skills: SkillSpec[];
+  /** Files attached to the run, downloaded into `<scratchDir>/attachments` before the runtime starts. */
+  attachments?: AttachmentRef[];
+  /**
+   * The command named attachments the agent could not read (malformed, too many): the run fails
+   * `invalid_request` and never runs without them.
+   */
+  attachmentsInvalid?: boolean;
 };
 
 /** Safe scalar audit detail (never prompt text or tool inputs, only lengths). */
@@ -187,6 +199,7 @@ export class RuntimeHost {
   private readonly state: SiteState;
   private readonly sink: ReportSink;
   private readonly logger: AgentLogger;
+  private readonly files: Pick<HubFiles, 'download'> | undefined;
   private readonly cancelGraceMs: number;
   private readonly settleMs: number;
   private readonly lingerMs: number;
@@ -222,6 +235,8 @@ export class RuntimeHost {
     state: SiteState;
     sink: ReportSink;
     logger?: AgentLogger;
+    /** The hub's agent file routes (run attachments are downloaded through them). */
+    files?: Pick<HubFiles, 'download'>;
     cancelGraceMs?: number;
     /**
      * Bound on waiting for a stopped run's runtime to end before cleanup, and for the previous run
@@ -244,6 +259,7 @@ export class RuntimeHost {
     this.state = o.state;
     this.sink = o.sink;
     this.logger = o.logger ?? silentLogger;
+    this.files = o.files;
     this.cancelGraceMs = o.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
     this.settleMs = o.settleMs ?? DEFAULT_SETTLE_MS;
     this.lingerMs = o.lingerMs ?? DEFAULT_LINGER_MS;
@@ -609,6 +625,19 @@ export class RuntimeHost {
       }
     }
 
+    // Attachments the runtime cannot take fail the run before anything is prepared (never a silent drop).
+    const refs = a.attachments ?? [];
+    const refused: ErrorBody | null = a.attachmentsInvalid
+      ? { code: 'invalid_request', message: 'the run\'s attachments could not be read; it is not run without them' }
+      : (checkAttachments(refs, caps.attachments, run.runtime) ??
+        (refs.length > 0 && !this.files ? { code: 'internal', message: 'this agent cannot fetch attachments from the hub' } : null));
+    if (refused) {
+      run.settle();
+      this.logger.warn('run attachments refused', { runId: run.runId, error: refused.message });
+      await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, refused));
+      return;
+    }
+
     // The site MCP server starts before the environment is prepared: the OS sandbox lets the run
     // reach exactly its port (ledger X11).
     let mcp: SiteMcpEndpoint | null = null;
@@ -698,6 +727,26 @@ export class RuntimeHost {
       });
     }
 
+    // Attachments go into the run's scratch dir, which the sandbox lets the run read and write.
+    let attachments: RunAttachment[] = [];
+    if (refs.length > 0 && this.files) {
+      try {
+        attachments = await downloadAttachments(this.files, refs, join(prepared.scratchDir, 'attachments'), caps.attachments.maxBytes, run.ac.signal);
+      } catch (e) {
+        run.settle();
+        if (run.ended) return;
+        const error: ErrorBody = e instanceof AttachmentError ? e.error : { code: 'internal', message: `could not download the run's attachments: ${errMessage(e)}` };
+        this.logger.warn('run attachments failed', { runId: run.runId, error: error.message });
+        await this.finish(run, run.cancelled ? CANCELLED(run.runId) : FAILED(run.runId, error));
+        return;
+      }
+      if (run.ended || run.cancelled) {
+        run.settle();
+        if (!run.ended) await this.finish(run, CANCELLED(run.runId));
+        return;
+      }
+    }
+
     const nativeRef = this.state.session(run.sessionId)?.nativeRef;
     const env = prepared.proxy ? withProxyEnv(prepared.env, prepared.proxy.url) : prepared.env;
     const exec: RunExec = {
@@ -715,7 +764,7 @@ export class RuntimeHost {
       sessionId: run.sessionId,
       runId: run.runId,
       prompt: a.prompt,
-      attachments: [],
+      attachments,
       siteTools: { tools: a.tools, mcp },
       skills: a.skills,
       permission: run.permission,

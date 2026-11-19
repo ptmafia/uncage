@@ -1,6 +1,7 @@
 /* eslint-disable require-yield -- scripted runtimes that only call host services are still async generators */
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -67,6 +68,7 @@ async function setup(
     environment?: RunEnvironment;
     logger?: AgentLogger;
     origin?: string;
+    files?: { download(fileId: string, signal?: AbortSignal): Promise<Response> };
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'uncage-host-'));
@@ -99,6 +101,7 @@ async function setup(
     drainMs: o.drainMs,
     ...(o.lingerMs !== undefined && { lingerMs: o.lingerMs }),
     ...(o.logger && { logger: o.logger }),
+    ...(o.files && { files: o.files }),
   });
   let seq = 0;
   const start = async (over: Partial<StartRunArgs> = {}) => {
@@ -1646,5 +1649,74 @@ describe('RuntimeHost: lingering backends (phase-3 N1, N3, A13)', () => {
     await h.ended();
     expect(h.types()).toEqual(['run.started', 'run.completed']);
     expect((await h.auditEntries()).find((a) => a.action === 'run.started')?.detail).toEqual({ runtime: 'fake', isolation: 'shared' });
+  });
+});
+
+describe('RuntimeHost: attachments', () => {
+  const body = 'attached text';
+  const sha = createHash('sha256').update(body).digest('hex');
+  const att = (over: Record<string, unknown> = {}) => ({ fileId: 'file_1', name: 'notes.txt', mediaType: 'text/plain', bytes: body.length, sha256: sha, ...over });
+  const files = { download: async (id: string) => (id === 'file_1' ? new Response(body) : Promise.reject(new Error('missing'))) };
+  const takesFiles = { ...TEST_CAPABILITIES, attachments: { images: false, files: true, maxBytes: 1024 } };
+
+  it('an attachment reaches the runtime as a file path in the scratch dir', async () => {
+    let seen: string | undefined;
+    const rt = scripted('fake', async function* (input) {
+      seen = await readFile(input.attachments[0]!.path, 'utf8');
+      yield { type: 'run.ended', outcome: 'completed' };
+    }, takesFiles);
+    const h = await setup([rt], { files });
+    await h.start({ attachments: [att()] });
+    await h.ended();
+    expect(h.terminal()).toEqual(['run.completed']);
+    expect(seen).toBe(body);
+    expect(rt.inputs[0]!.attachments).toEqual([
+      { name: 'notes.txt', mediaType: 'text/plain', path: join(h.env.root, 'runs', 'r1', 'attachments', '1-notes.txt') },
+    ]);
+  });
+
+  it('attachment with wrong sha256 fails the run', async () => {
+    const rt = scripted('fake', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    }, takesFiles);
+    const h = await setup([rt], { files });
+    await h.start({ attachments: [att({ sha256: 'a'.repeat(64) })] });
+    await h.ended();
+    expect(h.terminal()).toEqual(['run.failed']);
+    expect(h.events().at(-1)?.payload).toEqual({ runId: 'r1', error: { code: 'invalid_request', message: expect.stringContaining('SHA-256') } });
+    expect(rt.inputs).toEqual([]);
+    expect(h.env.cleanedUp).toEqual(['r1']);
+  });
+
+  it('unsupported attachment type fails the run with a reason', async () => {
+    const rt = scripted('fake', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    }, takesFiles);
+    const h = await setup([rt], { files });
+    await h.start({ attachments: [att({ name: 'cat.png', mediaType: 'image/png' })] });
+    await h.ended();
+    expect(h.terminal()).toEqual(['run.failed']);
+    expect(h.events().at(-1)?.payload).toEqual({
+      runId: 'r1',
+      error: { code: 'invalid_request', message: expect.stringMatching(/^attachment "cat\.png" not supported by fake/) },
+    });
+    expect(rt.inputs).toEqual([]);
+    expect(h.env.prepared).toEqual([]);
+  });
+
+  it('unreadable startRun attachments fail the run (never run without them)', async () => {
+    const rt = scripted('fake', async function* () {
+      yield { type: 'run.ended', outcome: 'completed' };
+    }, takesFiles);
+    const h = await setup([rt], { files });
+    const reports: unknown[] = [];
+    const deps = { host: h.host, state: h.state, sink: { enqueue: async (r: unknown) => reports.push(r) }, guard: unrestrictedGrantGuard(), audit: undefined as never, logger: silentLogger };
+    await h.state.setSession('s1', { runtime: 'fake' });
+    const args = { sessionId: 's1', runId: 'r1', prompt: 'p', permission: 'write', tools: [], attachments: [{ fileId: 'file_1' }] };
+    await processCommand({ seq: 1, id: 'c1', op: 'startRun', args, at: new Date().toISOString() }, deps);
+    await h.ended();
+    expect(h.terminal()).toEqual(['run.failed']);
+    expect(h.events().at(-1)?.payload).toEqual({ runId: 'r1', error: { code: 'invalid_request', message: expect.stringContaining('attachments') } });
+    expect(rt.inputs).toEqual([]);
   });
 });

@@ -1,5 +1,7 @@
 import {
   CommandArgsSchemas,
+  ID_PATTERN,
+  type AttachmentRef,
   type Command,
   type CommandOp,
   type ErrorBody,
@@ -35,6 +37,7 @@ type Args = {
     runtime?: string;
     settings?: Record<string, unknown>;
     skills: SkillSpec[];
+    attachments?: AttachmentRef[];
   };
   cancelRun: { runId: string };
   decide: { approvalId: string; decision: 'allow' | 'deny' };
@@ -45,6 +48,20 @@ type Args = {
 };
 
 const isOp = (op: string): op is CommandOp => Object.hasOwn(CommandArgsSchemas, op);
+
+const SHA256 = /^[0-9a-f]{64}$/;
+
+/**
+ * Whether a `startRun` names attachments the agent cannot use: present in the raw args but dropped
+ * by the schema's `.catch` (malformed, too many), or with an id or SHA-256 the agent will not put in
+ * a URL or trust. Such a run fails; it never runs without its attachments.
+ */
+function attachmentsInvalid(raw: unknown, parsed: AttachmentRef[] | undefined): boolean {
+  const named = typeof raw === 'object' && raw !== null && (raw as Record<string, unknown>).attachments !== undefined;
+  if (!named) return false;
+  if (parsed === undefined) return true;
+  return parsed.some((r) => !ID_PATTERN.test(r.fileId) || !SHA256.test(r.sha256));
+}
 
 const errMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -170,6 +187,8 @@ export async function processCommand(cmd: Command, deps: CommandDeps): Promise<v
         runtime,
         settings: a.settings ?? ref?.settings ?? {},
         skills: a.skills,
+        ...(a.attachments !== undefined && a.attachments.length > 0 && { attachments: a.attachments }),
+        ...(attachmentsInvalid(cmd.args, a.attachments) && { attachmentsInvalid: true }),
       });
       if (!started.ok) {
         await answer(false, started.error);
