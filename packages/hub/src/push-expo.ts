@@ -5,6 +5,8 @@ const RECEIPTS_URL = 'https://exp.host/--/api/v2/push/getReceipts';
 const SEND_BATCH = 100;
 const RECEIPT_BATCH = 1000;
 /** Expo clears receipts after 24 h: a ticket still unanswered then is dropped. */
+/** In-memory ticket cap: the oldest tickets are dropped beyond it (state is per process). */
+const MAX_TICKETS = 10_000;
 const RECEIPT_TTL_MS = 24 * 3_600_000;
 
 export type ExpoPusherOptions = {
@@ -20,6 +22,8 @@ export type ExpoPusherOptions = {
   /** Wait before a ticket's receipt is fetched. Default 15 min (Expo's recommendation). */
   receiptDelayMs?: number;
   now?: () => number;
+  /** Sees every failure Expo reports (ticket/receipt errors other than DeviceNotRegistered, failed batches). */
+  onError?(e: { stage: 'send' | 'receipt'; token?: string; error: string }): void;
 };
 
 export type ExpoPusher = {
@@ -82,17 +86,29 @@ export function createExpoPusher(opts: ExpoPusherOptions): ExpoPusher {
         sound: 'default',
         data: { deepLink: a.deepLink, sessionId: a.sessionId, kind: a.kind },
       }));
+      let failure: unknown;
       for (let i = 0; i < messages.length; i += SEND_BATCH) {
         const batch = messages.slice(i, i + SEND_BATCH);
-        const res = (await post(SEND_URL, batch)) as { data?: ExpoResult[] };
+        let res: { data?: ExpoResult[] };
+        try {
+          res = (await post(SEND_URL, batch)) as { data?: ExpoResult[] };
+        } catch (e) {
+          failure ??= e; // keep sending the other batches, then report
+          opts.onError?.({ stage: 'send', error: e instanceof Error ? e.message : String(e) });
+          continue;
+        }
         const data = Array.isArray(res.data) ? res.data : [];
         for (const [j, t] of data.entries()) {
           const token = batch[j]?.to;
           if (token === undefined) continue;
-          if (t.status === 'ok' && t.id) tickets.set(t.id, { token, sentAt: now() });
-          else if (t.details?.error === 'DeviceNotRegistered') await opts.removeToken(token);
+          if (t.status === 'ok' && t.id) {
+            tickets.set(t.id, { token, sentAt: now() });
+            if (tickets.size > MAX_TICKETS) tickets.delete(tickets.keys().next().value!);
+          } else if (t.details?.error === 'DeviceNotRegistered') await opts.removeToken(token);
+          else if (t.status === 'error') opts.onError?.({ stage: 'send', token, error: t.details?.error ?? 'unknown' });
         }
       }
+      if (failure !== undefined) throw failure;
     },
 
     async pollReceipts() {
@@ -108,7 +124,10 @@ export function createExpoPusher(opts: ExpoPusherOptions): ExpoPusher {
             continue;
           }
           tickets.delete(id);
-          if (r.status === 'error' && r.details?.error === 'DeviceNotRegistered') await opts.removeToken(t.token);
+          if (r.status === 'error') {
+            if (r.details?.error === 'DeviceNotRegistered') await opts.removeToken(t.token);
+            else opts.onError?.({ stage: 'receipt', token: t.token, error: r.details?.error ?? 'unknown' });
+          }
         }
       }
     },

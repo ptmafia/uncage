@@ -26,8 +26,13 @@ export interface AppTokenStore {
   insert(r: AppTokenRecord): Promise<void>;
   getByAccessHash(hash: string): Promise<AppTokenRecord | null>;
   getByRefreshHash(hash: string): Promise<AppTokenRecord | null>;
-  /** Compare-and-set: true only for the one caller that moves the row from unrotated to rotated. */
-  markRotated(id: string, at: string): Promise<boolean>;
+  /**
+   * Atomic rotation (one transaction / one critical section): moves row `oldId` from unrotated to rotated
+   * AND inserts `next`, but only if `oldId` is unrotated and no row of its family is revoked. Returns true
+   * only for the one caller that wins. A revoke can therefore never leave a live row behind: it either
+   * lands before (rotate returns false) or after (it revokes the new row too).
+   */
+  rotate(oldId: string, next: AppTokenRecord, at: string): Promise<boolean>;
   /** Revokes every row of the family; returns the user when something was still active, else null. */
   revokeFamily(tokenId: string, at: string): Promise<{ userId: string } | null>;
 }
@@ -49,7 +54,10 @@ export type AppTokens = {
   issue(userId: string, device?: Record<string, unknown>): Promise<IssuedAppToken>;
   /** Usable as the hub's `getUser`: `Authorization: Bearer <accessToken>`. */
   verify(req: Request): Promise<{ id: string; tokenId: string } | null>;
-  /** Rotation: the old refresh token dies. A refresh token presented twice revokes the whole family. */
+  /**
+   * Rotation: the old refresh token dies. A refresh token presented twice revokes the whole family. The
+   * previous access token stays valid until its own expiry (default 15 min); revoke() kills it at once.
+   */
   refresh(refreshToken: string): Promise<IssuedAppToken | null>;
   revoke(tokenId: string): Promise<void>;
 };
@@ -75,12 +83,16 @@ export function createAppTokens(opts: AppTokensOptions): AppTokens {
   const accessTtl = opts.accessTtlMs ?? 900_000;
   const refreshTtl = opts.refreshTtlMs ?? 2_592_000_000;
 
-  async function mint(userId: string, tokenId: string, device?: Record<string, unknown>): Promise<IssuedAppToken> {
+  async function mint(
+    userId: string,
+    tokenId: string,
+    device?: Record<string, unknown>,
+  ): Promise<{ record: AppTokenRecord; issued: IssuedAppToken }> {
     const accessToken = randomToken(ACCESS_PREFIX);
     const refreshToken = randomToken(REFRESH_PREFIX);
     const t = now().getTime();
     const expiresAt = new Date(t + accessTtl).toISOString();
-    await store.insert({
+    const record: AppTokenRecord = {
       id: crypto.randomUUID(),
       tokenId,
       userId,
@@ -90,8 +102,8 @@ export function createAppTokens(opts: AppTokensOptions): AppTokens {
       refreshHash: await sha256Hex(refreshToken),
       refreshExpiresAt: new Date(t + refreshTtl).toISOString(),
       createdAt: new Date(t).toISOString(),
-    });
-    return { accessToken, refreshToken, tokenId, expiresAt };
+    };
+    return { record, issued: { accessToken, refreshToken, tokenId, expiresAt } };
   }
 
   async function revokeFamily(tokenId: string): Promise<void> {
@@ -100,7 +112,11 @@ export function createAppTokens(opts: AppTokensOptions): AppTokens {
   }
 
   return {
-    issue: (userId, device) => mint(userId, crypto.randomUUID(), device),
+    async issue(userId, device) {
+      const { record, issued } = await mint(userId, crypto.randomUUID(), device);
+      await store.insert(record);
+      return issued;
+    },
 
     async verify(req) {
       const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '');
@@ -119,11 +135,12 @@ export function createAppTokens(opts: AppTokensOptions): AppTokens {
         return null;
       }
       if (Date.parse(r.refreshExpiresAt) <= now().getTime()) return null;
-      if (!(await store.markRotated(r.id, now().toISOString()))) {
-        await revokeFamily(r.tokenId); // lost a race with another use of the same token: also reuse
+      const { record, issued } = await mint(r.userId, r.tokenId, r.device);
+      if (!(await store.rotate(r.id, record, now().toISOString()))) {
+        await revokeFamily(r.tokenId); // lost a race with another use of the token (or a revoke): end the family
         return null;
       }
-      return mint(r.userId, r.tokenId, r.device);
+      return issued;
     },
 
     revoke: revokeFamily,
@@ -144,10 +161,11 @@ export function memoryAppTokenStore(): AppTokenStore & { dump(): AppTokenRecord[
     async getByRefreshHash(h) {
       return find((r) => r.refreshHash === h);
     },
-    async markRotated(id, at) {
-      const r = rows.get(id);
-      if (!r || r.rotatedAt || r.revokedAt) return false;
+    async rotate(oldId, next, at) {
+      const r = rows.get(oldId);
+      if (!r || r.rotatedAt || [...rows.values()].some((x) => x.tokenId === r.tokenId && x.revokedAt)) return false;
       r.rotatedAt = at;
+      rows.set(next.id, { ...next });
       return true;
     },
     async revokeFamily(tokenId, at) {

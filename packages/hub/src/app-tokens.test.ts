@@ -81,4 +81,49 @@ describe('app tokens', () => {
     const results = await Promise.all([tokens.refresh(t.refreshToken), tokens.refresh(t.refreshToken)]);
     expect(results.filter(Boolean)).toHaveLength(1);
   });
+
+  it('a refresh racing reuse detection leaves no live token in the family', async () => {
+    const revoked: unknown[] = [];
+    const { tokens } = setup({ onRevoke: async (r) => void revoked.push(r) });
+    const t = await tokens.issue('u1');
+    const [a, b] = await Promise.all([tokens.refresh(t.refreshToken), tokens.refresh(t.refreshToken)]);
+    const winner = a ?? b;
+    expect(winner).not.toBeNull();
+    expect(revoked).toHaveLength(1);
+    expect(await tokens.verify(req(winner!.accessToken))).toBeNull();
+    expect(await tokens.refresh(winner!.refreshToken)).toBeNull();
+  });
+
+  it('a revoke landing between the rotation check and the write kills the new pair', async () => {
+    const store = memoryAppTokenStore();
+    const ref: { tokens?: ReturnType<typeof createAppTokens> } = {};
+    let tokenId = '';
+    let armed = false;
+    const racing = {
+      ...store,
+      async rotate(...args: Parameters<typeof store.rotate>) {
+        if (armed) {
+          armed = false;
+          await ref.tokens!.revoke(tokenId); // sign-out lands just before the rotation write
+        }
+        return store.rotate(...args);
+      },
+    };
+    const tokens = (ref.tokens = createAppTokens({ store: racing }));
+    const t = await tokens.issue('u1');
+    tokenId = t.tokenId;
+    armed = true;
+    expect(await tokens.refresh(t.refreshToken)).toBeNull();
+    expect(await tokens.verify(req(t.accessToken))).toBeNull();
+    expect(store.dump().every((r) => r.revokedAt)).toBe(true);
+  });
+
+  it('a revoke right after a rotation also revokes the new pair', async () => {
+    const { tokens } = setup();
+    const t = await tokens.issue('u1');
+    const n = (await tokens.refresh(t.refreshToken))!;
+    await tokens.revoke(t.tokenId);
+    expect(await tokens.verify(req(n.accessToken))).toBeNull();
+    expect(await tokens.refresh(n.refreshToken)).toBeNull();
+  });
 });

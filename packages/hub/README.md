@@ -232,6 +232,11 @@ createHub({ ...opts, onAttention: pusher.send });
 await pusher.pollReceipts();
 ```
 
+Pending receipt tickets live in the pusher's process memory (capped at 10 000, lost on restart), so call
+`pollReceipts` from the same instance that sends. `onError` reports Expo failures other than
+`DeviceNotRegistered`. A rotated pair's previous access token stays valid until it expires (15 min);
+`revoke` ends the whole device login at once, and `AppTokenStore.rotate` must be atomic.
+
 Messages say "Uncage" / "Needs your attention" (or "Run finished" / "Run failed") with
 `data: { deepLink, sessionId, kind }`, Android `channelId` (default `uncage`), and `collapseId` + `tag`
 set to the session id so a session keeps one notification. Batches of 100; tickets are kept and their
@@ -246,7 +251,7 @@ token presented twice revokes the whole device login.
 ```ts
 import { createAppTokens, memoryAppTokenStore } from '@uncage/hub/app-tokens';
 const tokens = createAppTokens({ store: memoryAppTokenStore(), onRevoke: ({ tokenId }) => unbindPush(tokenId) });
-createHub({ ...opts, getUser: (req) => cookieUser(req) ?? tokens.verify(req) });
+createHub({ ...opts, getUser: async (req) => (await cookieUser(req)) ?? (await tokens.verify(req)) });
 // your sign-in route: const pair = await tokens.issue(user.id, { name: 'Pixel' });
 // POST /token/refresh: await tokens.refresh(body.refreshToken); POST /token/revoke: await tokens.revoke(tokenId)
 ```

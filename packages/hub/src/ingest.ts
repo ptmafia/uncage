@@ -159,6 +159,7 @@ export function isTransientDbError(e: unknown): boolean {
 async function applyIsolated(ctx: Ctx, raw: unknown): Promise<void> {
   const hints = new Map(ctx.hints);
   const toolCalls = ctx.toolCalls.length;
+  const attention = ctx.attention.length;
   try {
     await ctx.t.savepoint(() => applyReport(ctx, raw));
   } catch (e) {
@@ -167,6 +168,7 @@ async function applyIsolated(ctx: Ctx, raw: unknown): Promise<void> {
     if (isTransientDbError(e)) throw e;
     ctx.hints = hints;
     ctx.toolCalls.length = toolCalls;
+    ctx.attention.length = attention; // only state that committed may notify (I3)
     skip(ctx, raw, `failed to apply: ${e instanceof Error ? e.message : String(e)}`);
   }
 }

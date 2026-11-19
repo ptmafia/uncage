@@ -398,6 +398,31 @@ describe('ingest hardening (final review)', () => {
     expect(r.hints).toEqual([{ log: { kind: 'session', id: 's1' }, seq: 2 }]);
   });
 
+  it('a report whose isolated apply rolls back fires no attention', async () => {
+    const failing: HubStore = {
+      shared: false,
+      blobs: store.blobs,
+      close: () => store.close(),
+      tx: (fn) =>
+        store.tx((t) => {
+          const wrapped = Object.create(t) as HubTx;
+          wrapped.appendEvent = async (e) => {
+            if (e.type === 'approval.requested') throw new Error('db said no');
+            return t.appendEvent(e);
+          };
+          return fn(wrapped);
+        }),
+    };
+    const r = await ingest(
+      failing,
+      machine,
+      0,
+      [ev(1, 'approval.requested', { approval: { id: 'a9', runId: 'r1', title: 'x' } }, { runId: 'r1' })],
+      { logger: { warn: () => {} } },
+    );
+    expect(r).toMatchObject({ skipped: 1, attention: [] });
+  });
+
   it('agents may not author hub-only event types', async () => {
     const r = await run(0, [
       ev(1, 'session.created', { session: { id: 's1' } }),
