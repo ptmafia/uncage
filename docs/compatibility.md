@@ -504,3 +504,15 @@ Observed:
 - Not run on Linux: no live runtime has run under bubblewrap or Landlock. Whether a runtime needs more than the read-only `/sys` bind (Task 10 review) is open.
 - No runtime action of category `other` was requested in these runs (ledger X31): every guarded action was `runtime.shell`.
 - An early run labelled the ACP attacks "model declined": the adapter's `tool.started` carries no command (claude-agent-acp's Terminal puts it in the output), so the classifier missed them. The effect assertions and the in-run probe held regardless; the classifier now looks at every tool event of the call.
+
+## 1.0 clients (phase 5): React Native and browser extension (preview)
+
+Both examples are back in the workspace on the 1.0 client. Until a run on a real device or browser profile against the 1.0 stack is recorded here, they are **preview, not verified on device** (I8).
+
+| Platform | Example | Checked here (2026-11-19) | Status |
+| --- | --- | --- | --- |
+| Expo, iOS | `examples/connected-expo` (Expo SDK 58, React Native 0.88) | typecheck, lint, Vitest (`lib/`: bearer client, AppState background pause / foreground resume from the cursor, token refresh, push registered once and removed on sign-out, runtime availability), `expo export --platform ios` (Hermes bundle) | **Preview, not verified on device.** iOS push also needs a paid Apple Developer account. |
+| Expo, Android | `examples/connected-expo` | the same, `expo export --platform android` | **Preview, not verified on device** (Expo Go or a development build). |
+| Chrome extension (MV3 side panel) | `examples/connected-extension` (Chrome 116+) | typecheck, lint, Vitest (cookie client with `credentials: 'include'` and no bearer, SSE events, build config), `vite build` | **Preview, not verified on device** (not loaded unpacked against a 1.0 site yet; the `extension-mock` e2e returns in phase 6). The hub side, `createHub({ trustedOrigins })`, is unit-tested in `@uncage/hub`. |
+
+The site routes the Expo app signs in with (`/api/app/sign-in`, `/api/app/token/refresh`, `/api/app/token/revoke`, `/api/app/push-tokens`) are documented in its README as a contract; connected-demo implements them in phase 6. `expo export --platform web` does not apply: the app targets iOS and Android only (`app.json` `platforms`, no `react-native-web`).
