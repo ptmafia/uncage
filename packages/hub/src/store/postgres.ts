@@ -55,7 +55,7 @@ const toMachine = (r: Row): MachineRecord => {
       agentVersion: String(r.agent_version),
       protocol: [Number(r.protocol_major), Number(r.protocol_minor)] as const,
       createdAt: String(r.created_at),
-      lastSeenAt: String(r.last_seen_at),
+      lastSeenAt: r.last_seen_at === null || r.last_seen_at === undefined ? null : String(r.last_seen_at),
     },
     {
       revokedAt: opt(r.revoked_at),
@@ -265,7 +265,7 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
     async touchMachine(id, at, minIntervalMs) {
       const before = new Date(Date.parse(at) - minIntervalMs).toISOString();
       await c.query(
-        `UPDATE ${t.machines} SET last_seen_at = $2 WHERE id = $1 AND last_seen_at::timestamptz < $3::timestamptz`,
+        `UPDATE ${t.machines} SET last_seen_at = $2 WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at::timestamptz < $3::timestamptz)`,
         [id, at, before],
       );
     },

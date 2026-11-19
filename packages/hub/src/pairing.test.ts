@@ -304,6 +304,28 @@ describe('headless tickets', () => {
     expect(view).toMatchObject({ id: out.machineId, name: 'ci-box', os: 'linux', ip: '203.0.113.9', connectedVia: 'ticket' });
   });
 
+  it('a machine just paired is not online until its agent calls the hub (hello, commands or reports)', async () => {
+    const at = new Date(T0).toISOString();
+    // Ticket pairing: offline, awaiting its agent, lastSeenAt is the pairing time on the wire.
+    const out = (await redeem((await issueTicket()).ticket)).json as unknown as PairExchangeResponse;
+    expect((await machines())[0]).toMatchObject({ online: false, awaitingAgent: true, lastSeenAt: at, createdAt: at });
+    // Loopback pairing too.
+    const lb = (await exchange(await approve())).json as unknown as PairExchangeResponse;
+    expect((await machines()).find((m) => m.id === lb.machineId)).toMatchObject({ online: false, awaitingAgent: true });
+    // The first agent call marks it seen even inside the presence batching interval (here 5 s).
+    nowMs = T0 + 5_000;
+    expect((await hello(out.token)).status).toBe(200);
+    const seen = (await machines()).find((m) => m.id === out.machineId)!;
+    expect(seen).toMatchObject({ online: true, lastSeenAt: new Date(T0 + 5_000).toISOString() });
+    expect(seen.awaitingAgent).toBeUndefined();
+    // Any agent call counts, not just hello: a commands poll.
+    expect((await send('GET', '/agent/commands?after=0', { token: lb.token })).status).toBe(200);
+    expect((await machines()).find((m) => m.id === lb.machineId)).toMatchObject({ online: true });
+    // And it goes offline again after the online window.
+    nowMs = T0 + 5_000 + 61_000;
+    expect((await machines()).find((m) => m.id === out.machineId)).toMatchObject({ online: false });
+  });
+
   it('a custom disconnectUrl and pairPageUrl are used; a failing notifier does not fail the exchange', async () => {
     const warn = vi.fn();
     await reset({

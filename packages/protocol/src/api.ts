@@ -174,6 +174,11 @@ export const MachineViewSchema = z.looseObject({
   /** What the agent reported at hello (phase 5); a list that cannot be read is dropped, the machine kept. */
   runtimes: z.array(RuntimeViewSchema).optional().catch(undefined),
   runtimesReportedAt: z.string().optional().catch(undefined),
+  /**
+   * `true` while the machine is paired but its agent has not called the hub yet (`online` is false and
+   * `lastSeenAt` is the pairing time). Absent once the agent connected, and from older hubs.
+   */
+  awaitingAgent: z.boolean().optional().catch(undefined),
 });
 export type MachineView = {
   id: string;
@@ -188,6 +193,8 @@ export type MachineView = {
   grant?: GrantStatus;
   runtimes?: RuntimeView[];
   runtimesReportedAt?: string;
+  /** `true` while paired but the agent has not called the hub yet. */
+  awaitingAgent?: boolean;
 };
 
 /** `GET /api/machines` 200 body: the user's machines that are not revoked. */

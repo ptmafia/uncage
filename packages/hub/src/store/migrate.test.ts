@@ -4,7 +4,7 @@ import { pglitePool } from '../node/pglite.js';
 import { migrateHubStore, sqlHubStore } from './postgres.js';
 import { SCHEMA_VERSION, migrations, tableNames } from './sql.js';
 
-describe('migrations 6 and 7 are additive', () => {
+describe('migrations 6 to 8 are additive', () => {
   it('upgrades a version-5 database in place and keeps its rows', async () => {
     const pool = pglitePool(new PGlite());
     const t = tableNames('uncage_');
@@ -25,6 +25,10 @@ describe('migrations 6 and 7 are additive', () => {
     const m = await store.tx((tx) => tx.getMachine('m1'));
     expect(m).toMatchObject({ id: 'm1', name: 'laptop' });
     expect(m?.runtimes).toBeUndefined();
+    // Migration 8 keeps the stored last_seen_at and allows null for machines not yet seen.
+    expect(m?.lastSeenAt).toBe('l');
+    await store.tx((tx) => tx.insertMachine({ ...m!, id: 'm2', tokenHash: 'h2', lastSeenAt: null }));
+    expect((await store.tx((tx) => tx.getMachine('m2')))?.lastSeenAt).toBeNull();
     await pool.end();
   });
 });

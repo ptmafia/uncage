@@ -22,7 +22,11 @@ export type MachineRecord = {
   agentVersion: string;
   protocol: ProtocolVersion;
   createdAt: string;
-  lastSeenAt: string;
+  /**
+   * When the agent last called the hub (hello, commands, reports; batched). `null` until its first
+   * call: a machine just paired whose agent has not connected yet is never online.
+   */
+  lastSeenAt: string | null;
   revokedAt?: string;
   /** Source IP of the pairing exchange, when the hub's `clientIp` hook knew it. */
   connectIp?: string;
@@ -151,7 +155,10 @@ export interface HubTx {
   updateMachine(id: string, patch: MachinePatch): Promise<void>;
   /** The machine row taken `FOR UPDATE` (held until the tx ends), or null when unknown. Lock order: machine before session. */
   lockMachine(id: string): Promise<MachineRecord | null>;
-  /** Writes `lastSeenAt = at` only when the stored value is older than `at - minIntervalMs` (batched presence). */
+  /**
+   * Writes `lastSeenAt = at` when it is still null (the agent's first call) or older than
+   * `at - minIntervalMs` (batched presence).
+   */
   touchMachine(id: string, at: string, minIntervalMs: number): Promise<void>;
 
   /** Stores a pairing code. Also drops codes that expired more than a day before `expiresAt`. */

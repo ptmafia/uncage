@@ -223,7 +223,12 @@ export function migrations(t: Tables): string[][] {
       `CREATE INDEX ${t.files}_sha_idx ON ${t.files} (sha256)`,
       `CREATE INDEX ${t.fileChunks}_sha_idx ON ${t.fileChunks} (sha256)`,
     ],
+    [
+      // Phase 5: a machine just paired has no `last_seen_at` until its agent first calls the hub, so it
+      // is not shown online before then. Existing rows keep their value.
+      `ALTER TABLE ${t.machines} ALTER COLUMN last_seen_at DROP NOT NULL`,
+    ],
   ];
 }
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;

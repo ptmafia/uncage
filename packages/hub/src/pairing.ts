@@ -223,7 +223,8 @@ export function registerPairingRoutes(router: Router, deps: PairingDeps, authed:
       agentVersion: '',
       protocol: PROTOCOL.min,
       createdAt: m.at,
-      lastSeenAt: m.at,
+      // Set by the agent's first call (hello, commands, reports), not by pairing: not online before.
+      lastSeenAt: null,
       connectedVia: m.via,
       grantState: 'none',
       ...(m.ip !== null ? { connectIp: m.ip } : {}),

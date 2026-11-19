@@ -233,8 +233,10 @@ function machineView(m: MachineRecord, nowMs: number): MachineView {
     id: m.id,
     name: m.name,
     os: m.os,
-    lastSeenAt: m.lastSeenAt,
-    online: nowMs - Date.parse(m.lastSeenAt) <= ONLINE_WINDOW_MS,
+    // Always a string on the wire (older clients require it): the pairing time until the agent's first call.
+    lastSeenAt: m.lastSeenAt ?? m.createdAt,
+    online: m.lastSeenAt !== null && nowMs - Date.parse(m.lastSeenAt) <= ONLINE_WINDOW_MS,
+    ...(m.lastSeenAt === null ? { awaitingAgent: true } : {}),
     createdAt: m.createdAt,
     ip: m.connectIp ?? null,
     connectedVia: m.connectedVia ?? null,

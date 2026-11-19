@@ -328,6 +328,13 @@ export function hubStoreContract(make: StoreFactory): void {
       await store.tx((t) => t.touchMachine('m1', iso(1), 0));
       expect(await seen()).toBe(iso(40_000));
     });
+    it('touchMachine writes the first contact of a machine never seen (lastSeenAt null)', async () => {
+      await store.tx((t) => t.insertMachine(machineFixture({ lastSeenAt: null })));
+      const seen = async () => (await store.tx((t) => t.getMachine('m1')))?.lastSeenAt;
+      expect(await seen()).toBeNull();
+      await store.tx((t) => t.touchMachine('m1', iso(1_000), 30_000));
+      expect(await seen()).toBe(iso(1_000));
+    });
     it('machines: pairing and grant columns round-trip; patch sets and clears them', async () => {
       const m1 = machineFixture({ connectIp: '203.0.113.9', connectedVia: 'ticket', grantState: 'none' });
       await store.tx((t) => t.insertMachine(m1));

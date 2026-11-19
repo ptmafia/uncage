@@ -50,6 +50,10 @@ describe('phase 4 additions', () => {
     const newer = MachinesListResponseSchema.parse({ machines: [{ ...m, connectedVia: 'passkey', grant: { state: 'revoked', version: 1, hash: 'h' } }, { ...m, grant: { state: 1 } }] });
     expect(newer.machines[0]).toMatchObject({ connectedVia: 'passkey', grant: { state: 'unknown', version: 1, hash: 'h' } });
     expect(newer.machines[1]!.grant).toBeUndefined();
+    // `awaitingAgent` (phase 5) is kept when a boolean and dropped otherwise, never a failed list.
+    const awaiting = MachinesListResponseSchema.parse({ machines: [{ ...m, online: false, awaitingAgent: true }, { ...m, awaitingAgent: 'yes' }] });
+    expect(awaiting.machines[0]!.awaitingAgent).toBe(true);
+    expect(awaiting.machines[1]!.awaitingAgent).toBeUndefined();
   });
 });
 
