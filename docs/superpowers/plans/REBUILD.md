@@ -1,6 +1,6 @@
 # Rebuild: which phase brings each package back
 
-On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit`, (from phase 2) `agent` and (from phase 3) `runtime-claude`, `runtime-codex`, `runtime-acp`. Everything else stays on disk untouched but is outside `pnpm-workspace.yaml` until its phase. Old 0.4 code stays on `main` and in history; later phases port from there.
+On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit`, (from phase 2) `agent` and (from phase 3) `runtime-claude`, `runtime-codex`, `runtime-acp` and (from phase 5) `client`. Everything else stays on disk untouched but is outside `pnpm-workspace.yaml` until its phase. Old 0.4 code stays on `main` and in history; later phases port from there.
 
 | Package / app | Phase |
 | --- | --- |
@@ -11,9 +11,9 @@ On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit`, (from 
 | `packages/runtime-claude` | 3 (back on design/1.0; the agent does not depend on it: callers load it with `importRuntime`, and it devDepends on `@uncage/testkit`) |
 | `packages/runtime-codex` | 3 (back on design/1.0; the agent does not depend on it: callers load it with `importRuntime`, and it devDepends on `@uncage/testkit`) |
 | `packages/runtime-acp` | 3 (back on design/1.0, as above; the ACP registry, discovery and consent return with the CLI in phase 6) |
-| `packages/client` | 5 |
-| `packages/react` | 5 |
-| `packages/react-ui` | 5 |
+| `packages/client` | 5 (back on design/1.0, rebuilt on the 1.0 browser API; devDepends on `@uncage/hub` and `@uncage/testkit` for its real-hub tests) |
+| `packages/react` | 5 (Task 7; still 0.4 code on disk and outside the workspace until it is ported, since it does not build against the 1.0 protocol) |
+| `packages/react-ui` | 5 (Task 8; as `react`) |
 | `examples/connected-expo` | 5 |
 | `examples/connected-extension` | 5 |
 | `packages/cli` | 6 |

@@ -1,5 +1,14 @@
 # @uncage/client
 
+## 1.0.0-next.0 (unreleased)
+
+### Major Changes
+
+- Rebuilt on the Uncage 1.0 hub browser API (`<baseUrl>/api/...`; `baseUrl` is the hub mount, e.g. `/uncage`, and is required). New: `machines`, `revokeMachine`, `listSessions`, `createSession`, `updateSettings`, `startRun` (attachments, permission, idempotency key generated and reused on retry), `cancelRun`, `decide(approvalId, 'allow' | 'deny', machineId?)`, `uploadFile` (raw body with `x-uncage-upload`, `x-uncage-filename`, `idempotency-key`; browser `File` or React Native `{ uri, name, type }`), `fileUrl`, `pairInfo`, `approvePair`, `issueTicket`, `siteInfo`. Options: `credentials`, `transport: 'auto' | 'sse' | 'poll'`.
+- One transport: SSE over a fetch stream (`Last-Event-ID`), resumed from the cursor at once when the hub ends a stream; JSON long-poll (`?after=&wait=25`) when the platform has no streaming body or SSE fails twice in a row; 401 / 403 / 404 are terminal (`failed`); network failures back off 0.5 s → 30 s with jitter and stop in `offline` after 10 in a row (`reconnect()` resumes). `subscribe` returns a `Subscription` (`close`, `pause`, `resume`, `reconnect`, `cursor`); states `connecting | live | polling | reconnecting | paused | offline | failed`.
+- `UncageClientError` is `{ code, message, status?, terminal, details? }`; events are protocol 1.0 `HubEvent`s (`seq`, unknown types delivered).
+- Removed (0.4 only): `health`, `runtimes`, `snapshot`, `listActiveRuns`, `installInfo`, `lookupDevice`, `decideDevice`, `uploadAttachment`, `attachmentUrl`, client-wide `reconnect`, `STREAM_RECONNECT_EVENT`, `ERROR_REASONS`, `isUncageEvent`.
+
 ## 0.4.0
 
 ### Minor Changes
