@@ -1,24 +1,27 @@
 /**
- * Home: the user's computers (online state, which one new chats run on), the chats, and "New chat"
- * with a runtime picker (the runtimes the chosen computer reports).
+ * Home: the user's computers (online state, runtimes with their availability, which one new chats
+ * run on), the chats, and "New chat" with a runtime picker. Computers connect from the computer
+ * itself (`uncage connect <site>` in its browser), never from the phone: with none connected the
+ * screen says "Open <site> on your computer to connect it".
  */
-import type { MachineInfo, Session } from '@uncage/client';
-import { useMachines, useRunningSessions, useSessions, useUncageError } from '@uncage/react';
+import type { MachineView, SessionView } from '@uncage/react';
+import { useMachines, useSessions, useUncageError } from '@uncage/react';
 import { Stack, useRouter } from 'expo-router';
 import { useEffect, useState, type JSX } from 'react';
 import { FlatList, Pressable, RefreshControl, Share, StyleSheet, Text, View } from 'react-native';
 import { Banner, Button, Card, PickerSheet, SectionTitle } from '../components/ui';
-import { secureStore, takePendingDeviceCode, useAuth } from '../lib/app';
+import { useAuth } from '../lib/app';
 import { sanitizeId } from '../lib/links';
+import { machineStatus, RUNTIME_STATUS_UNKNOWN, runtimeOptions, runtimeRows } from '../lib/machines';
 import { describePush } from '../lib/push';
 import { useTheme } from '../lib/theme';
-import { sessionStorageAdapter } from '../lib/uncage';
 
-/** The last open chat is reopened once per app launch (usePersistSession keeps it in SecureStore). */
+/** The last open chat is reopened once per app launch (the store keeps it in SecureStore). */
 let reopenedForLaunch = false;
 
-function MachineRow({ machine, selected, onPress }: { machine: MachineInfo; selected: boolean; onPress(): void }): JSX.Element {
+function MachineRow({ machine, selected, onPress }: { machine: MachineView; selected: boolean; onPress(): void }): JSX.Element {
   const t = useTheme();
+  const { unknown, rows } = runtimeRows(machine);
   return (
     <Pressable
       onPress={onPress}
@@ -27,19 +30,26 @@ function MachineRow({ machine, selected, onPress }: { machine: MachineInfo; sele
       style={[styles.row, { backgroundColor: t.surface, borderColor: selected ? t.accent : t.border }]}
     >
       <View style={[styles.dot, { backgroundColor: machine.online ? t.success : t.border }]} />
-      <View style={{ flex: 1 }}>
+      <View style={{ flex: 1, gap: 2 }}>
         <Text style={{ color: t.text, fontSize: 15, fontWeight: '600' }}>{machine.name}</Text>
         <Text style={{ color: t.muted, fontSize: 12 }}>
-          {machine.online ? 'Online' : 'Offline'} · {machine.os} · agent {machine.agentVersion}
-          {machine.agentOutdated ? ' · update needed' : ''}
+          {machineStatus(machine)} · {machine.os}
         </Text>
+        {unknown && <Text style={{ color: t.muted, fontSize: 12 }}>{RUNTIME_STATUS_UNKNOWN}: the computer's agent decides.</Text>}
+        {rows.map((r) => (
+          <Text key={r.id} style={{ color: r.available ? t.muted : t.danger, fontSize: 12 }}>
+            {r.label}: {r.available ? 'available' : 'unavailable'}
+            {r.detail ? ` · ${r.detail}` : ''}
+            {r.notes.map((n) => ` · ${n}`).join('')}
+          </Text>
+        ))}
       </View>
       {selected && <Text style={{ color: t.accent, fontSize: 12, fontWeight: '600' }}>New chats</Text>}
     </Pressable>
   );
 }
 
-function SessionRow({ session, machineName, running, onPress }: { session: Session; machineName?: string; running: boolean; onPress(): void }): JSX.Element {
+function SessionRow({ session, machineName, onPress }: { session: SessionView; machineName?: string; onPress(): void }): JSX.Element {
   const t = useTheme();
   return (
     <Pressable onPress={onPress} accessibilityRole="button" style={[styles.row, { backgroundColor: t.surface, borderColor: t.border }]}>
@@ -48,11 +58,11 @@ function SessionRow({ session, machineName, running, onPress }: { session: Sessi
           {session.title || 'Untitled chat'}
         </Text>
         <Text style={{ color: t.muted, fontSize: 12 }} numberOfLines={1}>
-          {session.runtimeId}
+          {session.runtime}
           {machineName ? ` · ${machineName}` : ''} · {new Date(session.createdAt).toLocaleString()}
         </Text>
       </View>
-      {running && <Text style={{ color: t.accent, fontSize: 12, fontWeight: '600' }}>Running</Text>}
+      {session.status === 'failed' && <Text style={{ color: t.danger, fontSize: 12, fontWeight: '600' }}>Failed</Text>}
     </Pressable>
   );
 }
@@ -60,53 +70,31 @@ function SessionRow({ session, machineName, running, onPress }: { session: Sessi
 export default function Home(): JSX.Element {
   const t = useTheme();
   const router = useRouter();
-  const { auth, signOut, push, siteUrl } = useAuth();
-  const machines = useMachines({ watch: 5000 });
-  const { sessions, loading, reload, create } = useSessions();
-  const { runs } = useRunningSessions();
+  const { signed, signOut, push, siteUrl } = useAuth();
+  const machines = useMachines({ poll: 5000 });
+  const { sessions, loading, current, refresh, create } = useSessions();
   const { error, dismiss } = useUncageError();
   const [picking, setPicking] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [chosen, setChosen] = useState<string | undefined>();
 
-  // A /device link that arrived while signed out (app/+native-intent.tsx) opens now; else the
-  // chat that was open when the app was last closed.
-  const userId = auth?.user.id;
+  // The chat that was open when the app was last closed (restored from storage by the store).
   useEffect(() => {
-    const code = takePendingDeviceCode();
-    if (code) {
-      router.push({ pathname: '/device', params: { code } });
-      return;
-    }
-    if (reopenedForLaunch || !userId) return;
+    if (reopenedForLaunch || !current) return;
     reopenedForLaunch = true;
-    void Promise.resolve(sessionStorageAdapter(secureStore, userId).get())
-      .then((stored) => {
-        const id = sanitizeId(stored);
-        if (id) router.push({ pathname: '/chat/[id]', params: { id } });
-      })
-      .catch(() => undefined);
-  }, [router, userId]);
+    const id = sanitizeId(current);
+    if (id) router.push({ pathname: '/chat/[id]', params: { id } });
+  }, [router, current]);
 
-  const { loadInstallInfo } = machines;
-  const noMachines = machines.connected && machines.machines.length === 0;
-  useEffect(() => {
-    if (noMachines) void loadInstallInfo();
-  }, [noMachines, loadInstallInfo]);
-
-  const target = machines.selected;
-  const runtimeOptions = (target?.runtimes ?? []).map((r) => ({
-    value: r.id,
-    label: r.displayName,
-    hint: r.status === 'available' ? r.version : (r.message ?? r.status),
-    disabled: r.status !== 'available',
-  }));
+  const target = machines.machines.find((m) => m.id === chosen) ?? machines.machines.find((m) => m.online) ?? machines.machines[0];
+  const noMachines = machines.loaded && machines.machines.length === 0;
 
   const newChat = async (runtime: string) => {
     if (!target) return;
     setCreating(true);
     try {
-      const id = await create({ runtime, machineId: target.id });
-      router.push({ pathname: '/chat/[id]', params: { id } });
+      const s = await create({ runtime, machineId: target.id });
+      router.push({ pathname: '/chat/[id]', params: { id: s.id } });
     } catch {
       // shown by the error banner (useUncageError)
     } finally {
@@ -114,10 +102,8 @@ export default function Home(): JSX.Element {
     }
   };
 
-  const running = new Set(runs.map((r) => r.sessionId));
   const machineName = (id?: string) => machines.machines.find((m) => m.id === id)?.name;
-  const install = machines.install;
-  const setupCommand = install ? `${install.install}\n${install.setup}` : `uncage setup ${siteUrl ?? ''}`;
+  const connectLine = `Open ${siteUrl ?? 'the website'} on your computer to connect it.`;
 
   return (
     <>
@@ -138,7 +124,7 @@ export default function Home(): JSX.Element {
           <RefreshControl
             refreshing={loading || machines.loading}
             onRefresh={() => {
-              void reload();
+              void refresh();
               void machines.refresh();
             }}
           />
@@ -146,26 +132,21 @@ export default function Home(): JSX.Element {
         ListHeaderComponent={
           <View>
             {error && <Banner kind="error" text={error.message} action={{ title: 'Dismiss', onPress: dismiss }} />}
-            {machines.error && <Banner kind="warning" text={machines.error.message} />}
             <Text style={[styles.signedIn, { color: t.muted }]}>
-              Signed in as {auth?.user.name} · {describePush(push)}
+              Signed in as {signed?.auth.user.name} · {describePush(push)}
             </Text>
             <SectionTitle>Computers</SectionTitle>
             {noMachines && (
               <Card style={{ marginHorizontal: 12 }}>
                 <Text style={{ color: t.text, fontWeight: '600', marginBottom: 6 }}>Connect a computer</Text>
                 <Text style={{ color: t.muted, fontSize: 13, marginBottom: 8 }}>
-                  On your computer, install the Uncage agent and run this. Then approve the computer: scan the QR code it prints, or tap
-                  Approve a computer below and type its code.
+                  {connectLine} The website shows the command to run there; the computer then appears here.
                 </Text>
-                <Text selectable style={[styles.code, { color: t.text, backgroundColor: t.bg, borderColor: t.border }]}>
-                  {setupCommand}
-                </Text>
-                <Button title="Share command" kind="secondary" onPress={() => void Share.share({ message: setupCommand })} style={{ marginTop: 10 }} />
+                <Button title="Share the link" kind="secondary" onPress={() => void Share.share({ message: siteUrl ?? '' })} style={{ marginTop: 4 }} />
               </Card>
             )}
             {machines.machines.map((m) => (
-              <MachineRow key={m.id} machine={m} selected={m.id === target?.id} onPress={() => machines.select(m.id)} />
+              <MachineRow key={m.id} machine={m} selected={m.id === target?.id} onPress={() => setChosen(m.id)} />
             ))}
             <Button
               title="New chat"
@@ -175,32 +156,24 @@ export default function Home(): JSX.Element {
               style={{ marginHorizontal: 12, marginTop: 12 }}
             />
             {target && !target.online && (
-              <Text style={[styles.signedIn, { color: t.muted }]}>{target.name} is offline: start the agent on it to chat.</Text>
+              <Text style={[styles.signedIn, { color: t.muted }]}>
+                {target.awaitingAgent ? `${target.name} is not connected yet: start the agent on it.` : `${target.name} is offline: start the agent on it to chat.`}
+              </Text>
             )}
-            <Button
-              title="Approve a computer"
-              kind="secondary"
-              onPress={() => router.push('/device')}
-              style={{ marginHorizontal: 12, marginTop: 8 }}
-            />
+            {machines.machines.length > 0 && <Text style={[styles.signedIn, { color: t.muted }]}>Another computer? {connectLine}</Text>}
             <SectionTitle>Chats</SectionTitle>
             {!loading && sessions.length === 0 && <Text style={[styles.signedIn, { color: t.muted }]}>No chats yet.</Text>}
           </View>
         }
         renderItem={({ item }) => (
-          <SessionRow
-            session={item}
-            machineName={machineName(item.machineId)}
-            running={running.has(item.id)}
-            onPress={() => router.push({ pathname: '/chat/[id]', params: { id: item.id } })}
-          />
+          <SessionRow session={item} machineName={machineName(item.machineId)} onPress={() => router.push({ pathname: '/chat/[id]', params: { id: item.id } })} />
         )}
         contentContainerStyle={{ paddingBottom: 32 }}
       />
       <PickerSheet
         visible={picking}
         title={`New chat on ${target?.name ?? 'computer'}`}
-        options={runtimeOptions}
+        options={runtimeOptions(target)}
         onPick={(runtime) => void newChat(runtime)}
         onClose={() => setPicking(false)}
       />
@@ -212,5 +185,4 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: 12, marginHorizontal: 12, marginVertical: 4, padding: 12, borderRadius: 12, borderWidth: 1 },
   dot: { width: 10, height: 10, borderRadius: 5 },
   signedIn: { fontSize: 12, marginHorizontal: 16, marginTop: 10 },
-  code: { fontFamily: 'Courier', fontSize: 13, padding: 10, borderRadius: 8, borderWidth: 1 },
 });

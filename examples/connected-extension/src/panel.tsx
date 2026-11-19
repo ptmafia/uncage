@@ -1,23 +1,17 @@
-import { createUncageClient } from '@uncage/client';
-import { AgentChat, UncageProvider } from '@uncage/react-ui';
+import { AgentChat } from '@uncage/react-ui';
 import '@uncage/react-ui/styles.css';
 import { createRoot } from 'react-dom/client';
+import { createPanelClient } from './panel-client';
 
 /**
- * The site's hub, reached from the extension's own origin (chrome-extension://<id>). Two things make
- * that work:
- *  - `credentials: 'include'` + the manifest's host permission for the hub's origin send the user's
- *    cookies for the site, so the hub's `getUser` sees the user already signed in on the site;
- *  - the hub lists this extension in `HubOptions.trustedOrigins`, so its cross-site guard lets the
- *    extension's POSTs through.
+ * The side panel: `@uncage/react-ui`'s AgentChat on the site's hub, signed in with the site's cookie
+ * (see panel-client.ts). With no computer on the account it shows "Connect your computer" (the
+ * command runs on the computer; pairing always happens there).
  */
-const client = createUncageClient({
-  baseUrl: `${__HUB_ORIGIN__}/api/uncage`,
-  fetch: (url, init) => fetch(url, { ...init, credentials: 'include' }),
-});
+const client = createPanelClient(__HUB__);
 
 createRoot(document.getElementById('root')!).render(
-  <UncageProvider client={client}>
-    <AgentChat />
-  </UncageProvider>,
+  <div style={{ height: '100%' }}>
+    <AgentChat client={client} />
+  </div>,
 );

@@ -1,33 +1,21 @@
 /**
- * The app shell: sign-in state (lib/app.tsx), the hub client (`UncageProvider`, one per signed-in
- * user), and the navigation stack. Signed out, only the sign-in screen is reachable.
+ * The app shell: sign-in state (lib/app.tsx), one Uncage store per device login (`UncageProvider`
+ * with the bearer client and the React Native adapters: AppState pauses streams in the background
+ * and resumes them from the cursor; SecureStore keeps the last chat and drafts), and the navigation
+ * stack. Signed out, only the sign-in screen is reachable.
  */
-import { UncageProvider, usePersistSession, useReconnect } from '@uncage/react';
+import { UncageProvider } from '@uncage/react';
 import { Stack, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useMemo, type JSX } from 'react';
-import { ActivityIndicator, AppState, Text, View } from 'react-native';
+import { useEffect, type JSX } from 'react';
+import { ActivityIndicator, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { AuthProvider, isExpoGo, secureStore, useAuth } from '../lib/app';
+import { AuthProvider, isExpoGo, useAuth } from '../lib/app';
 import { sessionIdFromNotification } from '../lib/push';
 import { useTheme } from '../lib/theme';
-import { sessionStorageAdapter } from '../lib/uncage';
 
-/** Effects that need the hub: session persistence, resume on foreground, notification taps. */
-function HubEffects({ userId }: { userId: string }): null {
-  const storage = useMemo(() => sessionStorageAdapter(secureStore, userId), [userId]);
-  usePersistSession(storage);
-
-  // A backgrounded app loses its event stream; resume it (after the last event) on return.
-  const reconnect = useReconnect();
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active') reconnect();
-    });
-    return () => sub.remove();
-  }, [reconnect]);
-
-  // A tapped push notification (`data.sessionId`) opens its chat. Development builds only.
+/** A tapped push notification (`data.sessionId`) opens its chat. Development builds only. */
+function NotificationTaps(): null {
   const router = useRouter();
   useEffect(() => {
     if (isExpoGo) return;
@@ -56,14 +44,14 @@ function HubEffects({ userId }: { userId: string }): null {
 }
 
 function Navigation(): JSX.Element {
-  const { loading, auth, client, siteUrl } = useAuth();
+  const { loading, signed, siteUrl } = useAuth();
   const t = useTheme();
   if (!siteUrl) {
     return (
       <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, backgroundColor: t.bg }}>
         <Text style={{ color: t.text, fontSize: 17, fontWeight: '700', marginBottom: 8 }}>No website configured</Text>
         <Text style={{ color: t.muted, textAlign: 'center' }}>
-          Start Expo with EXPO_PUBLIC_HUB_URL set to the connected-demo URL, e.g. EXPO_PUBLIC_HUB_URL=http://192.168.1.20:3200 pnpm start
+          Start Expo with EXPO_PUBLIC_HUB_URL set to the website URL, e.g. EXPO_PUBLIC_HUB_URL=http://192.168.1.20:3200 pnpm start
         </Text>
       </View>
     );
@@ -75,7 +63,6 @@ function Navigation(): JSX.Element {
       </View>
     );
   }
-  const signedIn = auth !== undefined && client !== undefined;
   const stack = (
     <Stack
       screenOptions={{
@@ -84,20 +71,19 @@ function Navigation(): JSX.Element {
         contentStyle: { backgroundColor: t.bg },
       }}
     >
-      <Stack.Protected guard={!signedIn}>
+      <Stack.Protected guard={!signed}>
         <Stack.Screen name="(auth)/sign-in" options={{ title: 'Sign in' }} />
       </Stack.Protected>
-      <Stack.Protected guard={signedIn}>
+      <Stack.Protected guard={!!signed}>
         <Stack.Screen name="index" options={{ title: 'Uncage' }} />
         <Stack.Screen name="chat/[id]" options={{ title: 'Chat' }} />
-        <Stack.Screen name="device" options={{ title: 'Approve computer', presentation: 'modal' }} />
       </Stack.Protected>
     </Stack>
   );
-  if (!signedIn) return stack;
+  if (!signed) return stack;
   return (
-    <UncageProvider key={auth.user.id} client={client}>
-      <HubEffects userId={auth.user.id} />
+    <UncageProvider key={signed.auth.tokenId} client={signed.client} adapters={signed.adapters}>
+      <NotificationTaps />
       {stack}
     </UncageProvider>
   );

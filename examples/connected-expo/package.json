@@ -2,7 +2,7 @@
   "name": "connected-expo",
   "version": "0.0.0",
   "private": true,
-  "description": "Uncage example: a React Native (Expo) companion app for connected-demo — chat with your own computer's agent, approve tools, attach photos, get push notifications, approve new computers from the CLI's QR code",
+  "description": "Uncage example (preview, not verified on a device): a React Native (Expo) companion app for a site running @uncage/hub 1.0 \u2014 computers, chats, approvals, photos, push; bearer app tokens and the @uncage/react/native adapters",
   "main": "expo-router/entry",
   "engines": {
     "node": ">=22.18"

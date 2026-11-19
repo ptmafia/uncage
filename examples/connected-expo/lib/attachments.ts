@@ -1,9 +1,8 @@
 /**
- * Photos from expo-image-picker into the composer. `useAttachments().add()` (from @uncage/react)
- * validates and uploads `Blob & { name }` like a browser `File`. The picker copies the photo into
- * the app's cache and hands over a `file://` URI; the global fetch (expo/fetch in SDK 58+) reads it
- * into a Blob, which is then named. expo/fetch does not read `content://` URIs: copy such files to
- * a file first. The upload sends the Blob as the request body.
+ * Photos from expo-image-picker into the composer. `useComposer().addFiles()` (with
+ * `nativeFiles()` from `@uncage/react/native`) uploads `{ uri, name, type }`; the client reads the
+ * `file://` copy the picker made in the app's cache with the global fetch. expo/fetch does not read
+ * `content://` URIs: copy such files to the cache first.
  */
 
 /** The fields of an `ImagePickerAsset` used here. */
@@ -22,8 +21,9 @@ const EXT_BY_MIME: Record<string, string> = {
 };
 
 /**
- * A file name with an extension that matches the image type (the hub classifies by both). The
- * picker may give no name (iOS) or an extension that no longer fits after conversion to JPEG.
+ * A file name with an extension that matches the image type (the hub and runtime classify by
+ * both). The picker may give no name (iOS) or an extension that no longer fits after conversion to
+ * JPEG.
  */
 export function pickedFileName(asset: PickedAsset, index = 0, now: number = Date.now()): string {
   const mime = asset.mimeType?.toLowerCase().split(';')[0]?.trim();
@@ -33,11 +33,7 @@ export function pickedFileName(asset: PickedAsset, index = 0, now: number = Date
   return `${base || 'photo'}.${ext && /^[a-z0-9]{1,5}$/.test(ext) ? ext : 'jpg'}`;
 }
 
-/** Reads a picked asset into a named Blob for `useAttachments().add()`. */
-export async function assetToFile(asset: PickedAsset, fetchImpl: typeof fetch, index = 0): Promise<Blob & { name: string }> {
-  const res = await fetchImpl(asset.uri);
-  const blob = await res.blob();
-  Object.defineProperty(blob, 'name', { value: pickedFileName(asset, index), enumerable: true });
-  // The store needs only `name`, `size` and `type`: React Native has no File, a named Blob does.
-  return blob as Blob & { name: string };
+/** A picked asset as the `{ uri, name, type }` reference `addFiles` takes. */
+export function assetToRef(asset: PickedAsset, index = 0, now: number = Date.now()): { uri: string; name: string; type: string } {
+  return { uri: asset.uri, name: pickedFileName(asset, index, now), type: asset.mimeType?.split(';')[0]?.trim() ?? '' };
 }

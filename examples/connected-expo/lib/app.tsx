@@ -1,26 +1,27 @@
 /**
  * Wires lib/uncage.ts and lib/push.ts to the real platform: SecureStore, `expo/fetch`, the global
- * fetch, expo-notifications. `AuthProvider` holds the sign-in and the hub client.
+ * fetch, AppState, expo-notifications. `AuthProvider` holds the sign-in (the app token pair), the
+ * hub client and the store adapters of the signed-in user.
  */
-import type { UncageClient } from '@uncage/client';
+import type { StoreAdapters, UncageClient } from '@uncage/react';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import * as Device from 'expo-device';
 import { fetch as expoFetch } from 'expo/fetch';
 import * as SecureStore from 'expo-secure-store';
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
-import { Platform } from 'react-native';
-import { registerForPush, sendPushToken, type PushRegistration } from './push';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type JSX, type ReactNode } from 'react';
+import { AppState, Platform } from 'react-native';
+import { ensurePushRegistered, signOutDevice, type PushRegistration } from './push';
 import {
-  clearAuth,
+  appAdapters,
   createAppClient,
+  createTokenSource,
   loadAuth,
-  needsRenewal,
   normalizeSiteUrl,
-  requestAppToken,
   saveAuth,
-  SiteError,
+  signIn as siteSignIn,
   type KeyValueStore,
   type StoredAuth,
+  type TokenSource,
 } from './uncage';
 
 /** `EXPO_PUBLIC_*` variables are inlined into the bundle at build time (set when starting Expo). */
@@ -45,14 +46,23 @@ const projectId = (): string | undefined => {
   return extra?.eas?.projectId || Constants.easConfig?.projectId || undefined;
 };
 
+/** The signed-in user's hub link: one per device login. */
+interface Signed {
+  auth: StoredAuth;
+  tokens: TokenSource;
+  client: UncageClient;
+  adapters: StoreAdapters;
+}
+
 interface AuthContextValue {
   siteUrl: string | undefined;
   loading: boolean;
-  auth?: StoredAuth;
-  client?: UncageClient;
+  signed?: Signed;
   push?: PushRegistration;
   signIn(username: string): Promise<void>;
   signOut(): Promise<void>;
+  /** A current access token (for image requests with headers). */
+  accessToken(): Promise<string | undefined>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -67,109 +77,89 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   const [loading, setLoading] = useState(true);
   const [auth, setAuth] = useState<StoredAuth | undefined>();
   const [push, setPush] = useState<PushRegistration | undefined>();
-  const tokenRef = useRef<string | undefined>(undefined);
-  tokenRef.current = auth?.token;
 
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
-      let saved = await loadAuth(secureStore);
-      if (saved && SITE_URL && needsRenewal(saved)) {
-        try {
-          saved = await requestAppToken(SITE_URL, plainFetch, { token: saved.token });
-          await saveAuth(secureStore, saved);
-        } catch (err) {
-          // Revoked or invalid: sign in again. Offline: keep the old token (still valid).
-          if (err instanceof SiteError && err.status === 401) {
-            await clearAuth(secureStore).catch(() => undefined);
-            saved = undefined;
-          }
-        }
-      }
-      if (!cancelled) {
-        setAuth(saved);
-        setLoading(false);
-      }
-    })();
+    void loadAuth(secureStore).then((saved) => {
+      if (cancelled) return;
+      setAuth(saved);
+      setLoading(false);
+    });
     return () => {
       cancelled = true;
     };
   }, []);
 
-  // Register for push once signed in (development builds on a real device only).
-  const userId = auth?.user.id;
+  // One token source, client and store per device login (tokenId): a refresh keeps them.
+  const tokenId = auth?.tokenId;
+  const signed = useMemo<Signed | undefined>(() => {
+    if (!auth || !SITE_URL) return undefined;
+    const tokens = createTokenSource({
+      siteUrl: SITE_URL,
+      fetch: plainFetch,
+      store: secureStore,
+      initial: auth,
+      onSignedOut: () => setAuth(undefined),
+    });
+    const client = createAppClient({ siteUrl: SITE_URL, getToken: () => tokens.accessToken(), streamFetch, plainFetch });
+    return { auth, tokens, client, adapters: appAdapters({ appState: AppState, store: secureStore, userId: auth.user.id }) };
+    // Keyed by the device login on purpose: a token refresh must not make a new client and store.
+  }, [tokenId]);
+
+  // Register for push once per device login (development builds on a real device only).
   useEffect(() => {
-    if (!userId || !SITE_URL || !tokenRef.current) return;
+    if (!signed || !SITE_URL) return;
     let cancelled = false;
     setPush(undefined);
     const env = { isDevice: Device.isDevice, isExpoGo, platform: Platform.OS, projectId: projectId() };
     void (async () => {
       const result = env.isExpoGo
         ? ({ status: 'unsupported', reason: 'expo-go' } as const)
-        : await registerForPush({
+        : await ensurePushRegistered({
             notifications: await import('expo-notifications'),
             env,
-            siteUrl: SITE_URL,
-            token: tokenRef.current ?? '',
+            siteUrl: SITE_URL!,
+            tokenId: signed.auth.tokenId,
+            accessToken: () => signed.tokens.accessToken(),
             fetch: plainFetch,
+            store: secureStore,
           });
       if (!cancelled) setPush(result);
     })();
     return () => {
       cancelled = true;
     };
-  }, [userId]);
+  }, [signed]);
 
   const signIn = useCallback(async (username: string) => {
     if (!SITE_URL) throw new Error('EXPO_PUBLIC_HUB_URL is not set.');
-    const next = await requestAppToken(SITE_URL, plainFetch, { username: username.trim().toLowerCase() });
+    const device = [Device.manufacturer, Device.modelName].filter(Boolean).join(' ') || Platform.OS;
+    const next = await siteSignIn(SITE_URL, plainFetch, username.trim().toLowerCase(), device);
     await saveAuth(secureStore, next);
     setAuth(next);
   }, []);
 
   const signOut = useCallback(async () => {
-    const token = tokenRef.current;
-    if (SITE_URL && token && push?.status === 'registered') {
-      await sendPushToken(plainFetch, SITE_URL, token, push.token, 'DELETE').catch(() => undefined);
+    if (SITE_URL && signed) {
+      await signOutDevice({ siteUrl: SITE_URL, fetch: plainFetch, store: secureStore, accessToken: () => signed.tokens.accessToken() });
     }
-    await clearAuth(secureStore).catch(() => undefined);
     setPush(undefined);
     setAuth(undefined);
-  }, [push]);
+  }, [signed]);
 
-  const client = useMemo(
-    () =>
-      userId && SITE_URL
-        ? createAppClient({ siteUrl: SITE_URL, getToken: () => tokenRef.current, streamFetch, plainFetch })
-        : undefined,
-    [userId],
-  );
+  const accessToken = useCallback(async () => signed?.tokens.accessToken(), [signed]);
 
   const value = useMemo<AuthContextValue>(
     () => ({
       siteUrl: SITE_URL,
       loading,
-      ...(auth ? { auth } : {}),
-      ...(client ? { client } : {}),
+      ...(signed ? { signed } : {}),
       ...(push ? { push } : {}),
       signIn,
       signOut,
+      accessToken,
     }),
-    [loading, auth, client, push, signIn, signOut],
+    [loading, signed, push, signIn, signOut, accessToken],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
-
-/**
- * A `/device?code=` link that arrived while signed out (see app/+native-intent.tsx): the sign-in
- * screen opens it after signing in.
- */
-let pendingDeviceCode: string | undefined;
-export const setPendingDeviceCode = (code: string | undefined): void => {
-  pendingDeviceCode = code;
-};
-export const takePendingDeviceCode = (): string | undefined => {
-  const code = pendingDeviceCode;
-  pendingDeviceCode = undefined;
-  return code;
-};

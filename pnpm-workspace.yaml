@@ -9,3 +9,5 @@ packages:
   - 'packages/client'
   - 'packages/react'
   - 'packages/react-ui'
+  - 'examples/connected-expo'
+  - 'examples/connected-extension'
