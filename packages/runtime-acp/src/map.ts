@@ -228,7 +228,7 @@ export function createAcpMapper(o: { newId: () => string; siteTools?: ReadonlySe
         },
       ];
     }
-    return output !== undefined ? [{ type: 'tool.updated', toolId: u.toolCallId, output }] : [];
+    return output !== undefined ? [{ type: 'tool.updated', toolId: u.toolCallId, output, replace: true }] : [];
   }
 
   /** A tool call or update: starts the tool when unknown, then applies the rest as an update. */
@@ -271,7 +271,7 @@ export function createAcpMapper(o: { newId: () => string; siteTools?: ReadonlySe
             return [...closeMessage(), { type: 'tool.started', toolId: plan.id, name: 'Plan', kind: 'other', title: 'Plan' }];
           }
           plan.output = output;
-          return [...closeMessage(), { type: 'tool.updated', toolId: plan.id, output }];
+          return [...closeMessage(), { type: 'tool.updated', toolId: plan.id, output, replace: true }];
         }
         case 'usage_update':
           usage = { used: u.used, size: u.size, ...(u.cost != null && { cost: u.cost }) };

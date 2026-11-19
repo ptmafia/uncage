@@ -224,8 +224,10 @@ function reduce(s: SessionState, e: HubEvent): SessionState {
       return addItem(s, withSpilled(tool, p));
     }
     case 'tool.updated': {
-      const { toolId, output } = p as { toolId: string; output?: string };
-      return patchItem<ToolItem>(s, 'tool', toolId, (t) => withSpilled(output === undefined ? t : { ...t, output: (t.output ?? '') + output }, p));
+      const { toolId, output, replace } = p as { toolId: string; output?: string; replace?: boolean };
+      return patchItem<ToolItem>(s, 'tool', toolId, (t) =>
+        withSpilled(output === undefined ? t : { ...t, output: replace === true ? output : (t.output ?? '') + output }, p),
+      );
     }
     case 'tool.completed': {
       const { toolId, output, durationMs } = p as { toolId: string; output?: string; durationMs?: number };

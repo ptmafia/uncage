@@ -124,6 +124,15 @@ describe('applyEvent: every 1.0 event type', () => {
     expect(item<ToolItem>(s, 'tool', 't1')).toMatchObject({ status: 'completed', output: 'final', durationMs: 3 });
   });
 
+  it('tool.updated with replace: cumulative (ACP-style) output renders once', () => {
+    let s = run(fresh(), [queued(1), ev(2, 'tool.started', { toolId: 't1', name: 'Edit' }, 'run_1')]);
+    s = run(s, [
+      ev(3, 'tool.updated', { toolId: 't1', output: 'a', replace: true }, 'run_1'),
+      ev(4, 'tool.updated', { toolId: 't1', output: 'ab', replace: true }, 'run_1'),
+    ]);
+    expect(item<ToolItem>(s, 'tool', 't1').output).toBe('ab');
+  });
+
   it('tool.failed: failed or declined', () => {
     const s = run(fresh(), [
       ev(1, 'tool.started', { toolId: 't1', name: 'Bash' }),

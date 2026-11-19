@@ -221,6 +221,7 @@ describe('RuntimeHost', () => {
       yield { type: 'message.completed', messageId: 'a', text: 'a0a1', ...ext };
       yield { type: 'tool.started', toolId: 't1', name: 'Bash', kind: 'shell', title: 'ls', input: { cmd: 'ls' } };
       yield { type: 'tool.updated', toolId: 't1', output: 'partial' };
+      yield { type: 'tool.updated', toolId: 't1', output: 'partial2', replace: true };
       yield { type: 'tool.completed', toolId: 't1', output: 'done', durationMs: 5, ...ext };
       yield { type: 'tool.failed', toolId: 't2', error: 'nope', declined: true };
       yield { type: 'warning', code: 'slow', message: 'careful', ...ext };
@@ -240,6 +241,7 @@ describe('RuntimeHost', () => {
       ['message.completed', { messageId: 'a', text: 'a0a1', extensions: { native: 'x' } }],
       ['tool.started', { toolId: 't1', name: 'Bash', kind: 'shell', title: 'ls', input: { cmd: 'ls' } }],
       ['tool.updated', { toolId: 't1', output: 'partial' }],
+      ['tool.updated', { toolId: 't1', output: 'partial2', replace: true }],
       ['tool.completed', { toolId: 't1', output: 'done', durationMs: 5, extensions: { native: 'x' } }],
       ['tool.failed', { toolId: 't2', error: 'nope', declined: true }],
       ['system.warning', { code: 'slow', message: 'careful', extensions: { native: 'x' } }],

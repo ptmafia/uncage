@@ -43,7 +43,11 @@ export type RuntimeEvent =
   | ({ type: 'message.delta'; messageId: string; text: string } & Ext)
   | ({ type: 'message.completed'; messageId: string; text: string } & Ext)
   | ({ type: 'tool.started'; toolId: string; name: string; kind: ToolKind; title?: string; input?: unknown } & Ext)
-  | ({ type: 'tool.updated'; toolId: string; output?: string } & Ext)
+  /**
+   * `output` is an incremental chunk appended to the tool's output so far; with `replace: true` it is
+   * the whole output so far and replaces it (cumulative adapters such as ACP).
+   */
+  | ({ type: 'tool.updated'; toolId: string; output?: string; replace?: boolean } & Ext)
   | ({ type: 'tool.completed'; toolId: string; output?: string; durationMs?: number } & Ext)
   | ({ type: 'tool.failed'; toolId: string; error: string; declined?: boolean } & Ext)
   | ({ type: 'session.ref'; ref: string } & Ext)
@@ -73,7 +77,7 @@ const RuntimeEventSchemas = {
     input: z.unknown().optional(),
     ...ext,
   }),
-  'tool.updated': z.looseObject({ type: z.literal('tool.updated'), toolId: z.string(), output: z.string().optional(), ...ext }),
+  'tool.updated': z.looseObject({ type: z.literal('tool.updated'), toolId: z.string(), output: z.string().optional(), replace: z.boolean().optional(), ...ext }),
   'tool.completed': z.looseObject({
     type: z.literal('tool.completed'),
     toolId: z.string(),

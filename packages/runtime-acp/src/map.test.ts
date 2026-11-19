@@ -54,7 +54,7 @@ describe('createAcpMapper', () => {
     const m = mapper();
     m.update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Edit a', kind: 'edit' });
     expect(m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'in_progress', content: [{ type: 'diff', path: '/w/a', oldText: 'x\n', newText: 'y\n' }] })).toEqual([
-      { type: 'tool.updated', toolId: 't1', output: '/w/a\n-x\n+y' },
+      { type: 'tool.updated', toolId: 't1', output: '/w/a\n-x\n+y', replace: true },
     ]);
     expect(m.update({ sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' })).toEqual([{ type: 'tool.completed', toolId: 't1', output: '/w/a\n-x\n+y' }]);
     // A finished tool never reports again.
@@ -87,7 +87,7 @@ describe('createAcpMapper', () => {
     const m = mapper();
     const plan = (status: 'pending' | 'completed'): SessionUpdate => ({ sessionUpdate: 'plan', entries: [{ content: 'read', priority: 'high', status }] });
     expect(m.update(plan('pending'))).toEqual([{ type: 'tool.started', toolId: 'plan_id1', name: 'Plan', kind: 'other', title: 'Plan' }]);
-    expect(m.update(plan('completed'))).toEqual([{ type: 'tool.updated', toolId: 'plan_id1', output: '- [x] read' }]);
+    expect(m.update(plan('completed'))).toEqual([{ type: 'tool.updated', toolId: 'plan_id1', output: '- [x] read', replace: true }]);
     expect(m.update(chunk('ok'))[0]).toEqual({ type: 'tool.completed', toolId: 'plan_id1', output: '- [x] read' });
     m.flush();
     expect(m.update(plan('pending'))[0]).toMatchObject({ type: 'tool.started', toolId: 'plan_id3' });

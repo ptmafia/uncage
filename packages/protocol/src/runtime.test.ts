@@ -21,6 +21,7 @@ const samples: RuntimeEvent[] = [
   { type: 'message.completed', messageId: 'm1', text: 'Hello' },
   { type: 'tool.started', toolId: 't1', name: 'Bash', kind: 'shell', title: 'ls', input: { command: 'ls' } },
   { type: 'tool.updated', toolId: 't1', output: 'a' },
+  { type: 'tool.updated', toolId: 't1', output: 'ab', replace: true },
   { type: 'tool.completed', toolId: 't1', output: 'a\nb', durationMs: 12 },
   { type: 'tool.failed', toolId: 't2', error: 'denied', declined: true },
   { type: 'session.ref', ref: 'native-1' },

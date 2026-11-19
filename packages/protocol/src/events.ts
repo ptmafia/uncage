@@ -98,7 +98,8 @@ export const EventPayloadSchemas: Record<EventType, z.ZodType> = {
     title: z.string().optional(),
     input: z.unknown().optional(),
   }),
-  'tool.updated': z.looseObject({ toolId: z.string(), output: z.string().optional() }),
+  // `output` is appended to the tool's output so far; `replace: true` makes it replace the whole output.
+  'tool.updated': z.looseObject({ toolId: z.string(), output: z.string().optional(), replace: z.boolean().optional() }),
   'tool.completed': z.looseObject({
     toolId: z.string(),
     output: z.string().optional(),
