@@ -199,3 +199,46 @@ describe('machineAuth', () => {
     await store.close();
   });
 });
+
+describe('trustedOrigins (extension panels)', () => {
+  const EXT = 'chrome-extension://bocaoaanfikfdhmnhipmjpkcepaioapj';
+  const user = { publicUrl: 'https://site.test', getUser: async () => ({ id: 'u1' }) };
+  const post = (hub: ReturnType<typeof createHub>, path: string, origin: string, headers: Record<string, string> = { 'content-type': 'application/json' }) =>
+    hub.handle(new Request(`https://site.test/uncage${path}`, { method: 'POST', headers: { ...headers, origin }, body: '{}' }));
+  const upload = { 'x-uncage-upload': '1', 'content-type': 'text/plain', 'x-uncage-filename': 'a.txt' };
+
+  it('a listed origin passes the CSRF guard on browser, upload and pairing POSTs; another origin is refused', async () => {
+    const store = await pgliteHubStore({});
+    const hub = createHub({ ...user, store, trustedOrigins: [EXT] });
+    // Past the guard: the route itself answers (404 for a missing run / session, 200 for a ticket).
+    expect((await post(hub, '/api/runs/r1/cancel', EXT))?.status).toBe(404);
+    expect((await post(hub, '/api/sessions/s1/files', EXT, upload))?.status).toBe(404);
+    expect((await post(hub, '/api/pair/tickets', EXT))?.status).toBe(200);
+    expect((await post(hub, '/api/runs/r1/cancel', 'https://site.test'))?.status).toBe(404);
+    for (const origin of ['chrome-extension://otherextensionidotherextensio', 'https://evil.test', 'null']) {
+      expect((await post(hub, '/api/runs/r1/cancel', origin))?.status, origin).toBe(403);
+      expect((await post(hub, '/api/sessions/s1/files', origin, upload))?.status, origin).toBe(403);
+    }
+    await hub.close();
+    await store.close();
+  });
+
+  it('by default only the site origin passes', async () => {
+    const store = await pgliteHubStore({});
+    const hub = createHub({ ...user, store });
+    expect((await post(hub, '/api/runs/r1/cancel', EXT))?.status).toBe(403);
+    expect((await post(hub, '/api/sessions/s1/files', EXT, upload))?.status).toBe(403);
+    expect((await post(hub, '/api/runs/r1/cancel', 'https://site.test'))?.status).toBe(404);
+    await hub.close();
+    await store.close();
+  });
+
+  it('accepts only exact origins: no wildcards, paths or plain http off localhost', () => {
+    for (const bad of ['*', 'chrome-extension://*', 'https://*.site.test', 'https://a.test/path', 'https://a.test/', 'http://evil.test', 'null', 'not a url', 'file:///x']) {
+      expect(() => createHub({ ...user, store: shared, bus: 'poll', trustedOrigins: [bad] }), bad).toThrow(/trustedOrigins/);
+    }
+    for (const ok of [EXT, 'moz-extension://0b3c5d1e-aaaa-bbbb-cccc-111122223333', 'https://app.example.com', 'http://localhost:5173', 'http://127.0.0.1:8080']) {
+      expect(() => createHub({ ...user, store: shared, bus: 'poll', trustedOrigins: [ok] }), ok).not.toThrow();
+    }
+  });
+});

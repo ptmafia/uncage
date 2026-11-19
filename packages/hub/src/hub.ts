@@ -5,7 +5,7 @@ import { createAgentChannel, type AgentChannel } from './agent-channel.js';
 import type { Attention } from './attention.js';
 import { createAgentCore, type AgentCore, type ServedManifest } from './agent-core.js';
 import { UNAUTHORIZED, bearerToken } from './auth.js';
-import { browserAuth, registerBrowserRoutes, uploadCsrfRefusal } from './browser-api.js';
+import { browserAuth, csrfRefusal, registerBrowserRoutes, trustedOriginSet, uploadCsrfRefusal } from './browser-api.js';
 import { registerFileRoutes } from './files.js';
 import { memoryBus, pollBus, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse } from './http/errors.js';
@@ -25,6 +25,13 @@ export type HubOptions = HubAttentionOptions & {
    * browser POSTs must also be `content-type: application/json`.
    */
   publicUrl: string;
+  /**
+   * Extra exact origins allowed past the CSRF guard besides `publicUrl`'s, e.g. your browser
+   * extension's side panel (`chrome-extension://<id>`), which sends the site's cookie with its own
+   * `Origin`. Exact origins only (extension origins, `https://…`, or `http://` on localhost); a
+   * wildcard, path or other scheme throws. Adds no CORS headers. Default: none.
+   */
+  trustedOrigins?: string[];
   basePath?: string;
   store: HubStore;
   bus?: Bus | 'poll';
@@ -166,6 +173,7 @@ export function createHub(opts: HubOptions): Hub {
   const { blobs, maxFileBytes } = fileOptions(opts);
   const served = servedManifest(opts);
   const publicOrigin = new URL(opts.publicUrl).origin;
+  const trustedOrigins = trustedOriginSet(opts.trustedOrigins);
   const hubUrl = `${publicOrigin}${basePath}`;
   const pairPageUrl = opts.pairPageUrl ?? `${publicOrigin}${basePath}/pair`;
   const pairPageOrigin = new URL(pairPageUrl).origin;
@@ -275,20 +283,21 @@ export function createHub(opts: HubOptions): Hub {
   registerPairingRoutes(
     router,
     { store, publicOrigin, hubUrl, served, clientIp, disconnectUrl, notify, now },
-    browserAuth(publicOrigin, opts.getUser),
+    browserAuth(publicOrigin, opts.getUser, csrfRefusal, trustedOrigins),
   );
   registerFileRoutes(
     router,
     { store, blobs, external: blobs !== store.blobs, maxFileBytes, now, logger },
     {
-      upload: browserAuth(publicOrigin, opts.getUser, uploadCsrfRefusal),
-      browser: browserAuth(publicOrigin, opts.getUser),
+      upload: browserAuth(publicOrigin, opts.getUser, uploadCsrfRefusal, trustedOrigins),
+      browser: browserAuth(publicOrigin, opts.getUser, csrfRefusal, trustedOrigins),
       agent: agentAuth(agentCore),
     },
   );
   registerBrowserRoutes(router, {
     store,
     publicOrigin,
+    trustedOrigins,
     bus,
     getUser: opts.getUser,
     tools: opts.tools ?? [],

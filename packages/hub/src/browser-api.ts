@@ -39,6 +39,8 @@ export type BrowserApiDeps = {
   store: HubStore;
   /** Origin of the site's `publicUrl`; a browser POST with another `Origin` is refused (CSRF). */
   publicOrigin: string;
+  /** Extra exact origins allowed past the CSRF guard (`createHub({ trustedOrigins })`). */
+  trustedOrigins?: ReadonlySet<string>;
   bus: Bus;
   getUser: (req: Request) => Promise<HubUser | null>;
   tools: SiteTool[];
@@ -174,18 +176,58 @@ export async function ownSession(t: HubTx, userId: string, sessionId: string): P
   return s;
 }
 
+/** No extra origins: only the site's own passes the CSRF guard. */
+const NO_ORIGINS: ReadonlySet<string> = new Set();
+
+const EXTENSION_ORIGIN = /^(chrome-extension|moz-extension|safari-web-extension):\/\/[A-Za-z0-9-]+$/;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * Validates `createHub({ trustedOrigins })`: exact origins only, as a browser sends them in `Origin`
+ * (`chrome-extension://<id>`, `moz-extension://<uuid>`, `safari-web-extension://<uuid>`, `https://host[:port]`,
+ * or `http://` on localhost). No wildcards, paths or trailing slashes: a typo throws at startup
+ * instead of silently trusting more (or nothing).
+ */
+export function trustedOriginSet(list: readonly string[] | undefined): ReadonlySet<string> {
+  if (!list || list.length === 0) return NO_ORIGINS;
+  const out = new Set<string>();
+  for (const raw of list) {
+    const bad = (why: string) => new Error(`createHub: trustedOrigins entry ${JSON.stringify(raw)} ${why}`);
+    if (typeof raw !== 'string' || raw.includes('*')) throw bad('must be an exact origin (no wildcards)');
+    if (EXTENSION_ORIGIN.test(raw)) {
+      out.add(raw);
+      continue;
+    }
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw bad('is not an origin such as chrome-extension://<id> or https://app.example.com');
+    }
+    const https = url.protocol === 'https:';
+    const loopback = url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname);
+    if (!https && !loopback) throw bad('must be https://, a browser extension origin, or http:// on localhost');
+    if (url.origin !== raw) throw bad(`must be exactly ${url.origin} (no path, query or trailing slash)`);
+    out.add(raw);
+  }
+  return out;
+}
+
+/** An `Origin` header that may act: absent (not a browser, or same-origin GET-like), the site's own, or a trusted one. */
+const originAllowed = (origin: string | null, publicOrigin: string, trusted: ReadonlySet<string>): boolean =>
+  origin === null || origin === publicOrigin || trusted.has(origin);
+
 /**
  * Cross-site request forgery guard for browser POSTs (they act with the user's cookies):
  * the body must be declared `application/json`, which a cross-site form cannot send without a CORS
- * preflight, and an `Origin` header, when present, must be the site's own.
+ * preflight, and an `Origin` header, when present, must be the site's own or one of `trustedOrigins`.
  */
-export function csrfRefusal(req: Request, publicOrigin: string): Response | null {
+export function csrfRefusal(req: Request, publicOrigin: string, trusted: ReadonlySet<string> = NO_ORIGINS): Response | null {
   const mediaType = (req.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
   if (mediaType !== 'application/json') {
     return errorResponse(415, { code: 'invalid_request', message: 'Content-Type must be application/json' });
   }
-  const origin = req.headers.get('origin');
-  if (origin !== null && origin !== publicOrigin) {
+  if (!originAllowed(req.headers.get('origin'), publicOrigin, trusted)) {
     return errorResponse(403, { code: 'unauthorized', message: 'Cross-origin request refused' });
   }
   return null;
@@ -194,31 +236,32 @@ export function csrfRefusal(req: Request, publicOrigin: string): Response | null
 /**
  * CSRF guard for raw-body uploads (`POST /api/sessions/:id/files`): the body is the file, so instead of
  * a JSON content type the request must carry `x-uncage-upload: 1` (a custom header a cross-site form
- * cannot send without a CORS preflight); an `Origin`, when present, must be the site's own.
+ * cannot send without a CORS preflight); an `Origin`, when present, must be the site's own or trusted.
  */
-export function uploadCsrfRefusal(req: Request, publicOrigin: string): Response | null {
+export function uploadCsrfRefusal(req: Request, publicOrigin: string, trusted: ReadonlySet<string> = NO_ORIGINS): Response | null {
   if (req.headers.get('x-uncage-upload') !== '1') {
     return errorResponse(415, { code: 'invalid_request', message: 'Uploads must send the header x-uncage-upload: 1' });
   }
-  const origin = req.headers.get('origin');
-  if (origin !== null && origin !== publicOrigin) {
+  if (!originAllowed(req.headers.get('origin'), publicOrigin, trusted)) {
     return errorResponse(403, { code: 'unauthorized', message: 'Cross-origin request refused' });
   }
   return null;
 }
 
 /**
- * The browser route wrapper: POSTs pass `refusal` (default `csrfRefusal`), every route needs
- * `getUser`. The handler gets the user's id and the user (with `label` when the site gave one).
+ * The browser route wrapper: POSTs pass `refusal` (default `csrfRefusal`) with the trusted origins,
+ * every route needs `getUser`. The handler gets the user's id and the user (with `label` when the
+ * site gave one).
  */
 export function browserAuth(
   publicOrigin: string,
   getUser: (req: Request) => Promise<HubUser | null>,
-  refusal: (req: Request, publicOrigin: string) => Response | null = csrfRefusal,
+  refusal: (req: Request, publicOrigin: string, trusted: ReadonlySet<string>) => Response | null = csrfRefusal,
+  trusted: ReadonlySet<string> = NO_ORIGINS,
 ): BrowserAuth {
   return (fn) => async (ctx) => {
     if (ctx.req.method === 'POST') {
-      const refused = refusal(ctx.req, publicOrigin);
+      const refused = refusal(ctx.req, publicOrigin, trusted);
       if (refused) return refused;
     }
     const user = await getUser(ctx.req);
@@ -262,7 +305,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
   const tools = deps.tools.map(toolDescriptor);
   const nowIso = () => deps.now().toISOString();
 
-  const authed = browserAuth(deps.publicOrigin, deps.getUser);
+  const authed = browserAuth(deps.publicOrigin, deps.getUser, csrfRefusal, deps.trustedOrigins);
 
   router.add(
     'GET',

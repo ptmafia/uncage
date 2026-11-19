@@ -100,6 +100,14 @@ Request and response bodies are exported as Zod schemas and types from `@uncage/
 must be `content-type: application/json` (uploads: `x-uncage-upload: 1` instead), and a present
 `Origin` must be the origin of `publicUrl`.
 
+A browser extension's side panel that uses the site's cookie sends its own `Origin`
+(`chrome-extension://<id>`). Allow it explicitly with `createHub({ trustedOrigins:
+['chrome-extension://<id>'] })`: exact origins only (`chrome-extension://`, `moz-extension://`,
+`safari-web-extension://`, `https://host[:port]`, or `http://` on localhost); a wildcard, path or
+trailing slash throws at `createHub`. List every id you ship (store and development builds). It adds
+no CORS headers (extensions with host permissions need none). Native apps send no `Origin` and need
+nothing here.
+
 A run's permission defaults to the lower of `write` and the manifest's `maxPermission`; an explicit
 permission above `maxPermission` is refused 403 `grant_denied`. This is a precheck only: the agent
 checks every run against the grant its user confirmed on that computer. `GET /api/site` answers
