@@ -48,7 +48,8 @@
   "peerDependencies": {
     "@electric-sql/pglite": ">=0.5",
     "pg": ">=8",
-    "ws": ">=8"
+    "ws": ">=8",
+    "ioredis": ">=5"
   },
   "peerDependenciesMeta": {
     "@electric-sql/pglite": {
@@ -59,14 +60,18 @@
     },
     "ws": {
       "optional": true
+    },
+    "ioredis": {
+      "optional": true
     }
   },
   "devDependencies": {
-    "@types/pg": "^8.23.1",
-    "esbuild": "^0.28.2",
-    "pg": "^8.23.1",
     "@electric-sql/pglite": "^0.5.15",
+    "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.1",
+    "esbuild": "^0.28.2",
+    "ioredis": "^6.1.0",
+    "pg": "^8.23.1",
     "ws": "^8.18.3"
   },
   "license": "MIT",

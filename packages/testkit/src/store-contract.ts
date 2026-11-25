@@ -884,6 +884,81 @@ export function hubStoreContract(make: StoreFactory): void {
       await store.tx((t) => t.insertMachine(m2));
       expect(await store.tx((t) => t.getMachine('m2'))).toEqual(m2);
     });
+    it('stale pending files: only pending ones created before the cutoff, oldest first, at most limit; deleteFile drops the row and its attachments', async () => {
+      await seed();
+      await store.tx(async (t) => {
+        await t.insertFile(fileFixture({ id: 'old2', createdAt: iso(20) }));
+        await t.insertFile(fileFixture({ id: 'old1', createdAt: iso(10) }));
+        await t.insertFile(fileFixture({ id: 'ready', createdAt: iso(5), state: 'ready' }));
+        await t.insertFile(fileFixture({ id: 'new', createdAt: iso(5000) }));
+        await t.attachRunFiles('r1', ['old1']);
+      });
+      expect((await store.tx((t) => t.listStalePendingFiles(iso(1000), 10))).map((f) => f.id)).toEqual(['old1', 'old2']);
+      expect((await store.tx((t) => t.listStalePendingFiles(iso(1000), 1))).map((f) => f.id)).toEqual(['old1']);
+      expect(await store.tx((t) => t.deleteFile('old1'))).toBe(true);
+      expect(await store.tx((t) => t.deleteFile('old1'))).toBe(false);
+      expect(await store.tx((t) => t.getFile('old1'))).toBeNull();
+      expect(await store.tx((t) => t.fileAttachedOnMachine('old1', 'm1'))).toBe(false);
+      expect((await store.tx((t) => t.listStalePendingFiles(iso(1000), 10))).map((f) => f.id)).toEqual(['old2']);
+    });
+    it('blob orphans: recorded, refreshed by a later record, listed when due, locked only while still due', async () => {
+      const a = 'a'.repeat(64);
+      const b = 'b'.repeat(64);
+      await store.tx((t) => t.markBlobOrphans([b, a, a], iso(0)));
+      await store.tx((t) => t.markBlobOrphans([b], iso(10)));
+      expect(await store.tx((t) => t.dueBlobOrphans(iso(5), 10))).toEqual([a]);
+      expect(await store.tx((t) => t.dueBlobOrphans(iso(50), 10))).toEqual([a, b]);
+      expect(await store.tx((t) => t.dueBlobOrphans(iso(50), 1))).toEqual([a]);
+      expect(await store.tx((t) => t.lockBlobOrphan(b, iso(5)))).toBe(false);
+      expect(await store.tx((t) => t.lockBlobOrphan(a, iso(5)))).toBe(true);
+      await store.tx((t) => t.deleteBlobOrphan(a));
+      expect(await store.tx((t) => t.lockBlobOrphan(a, iso(5)))).toBe(false);
+      expect(await store.tx((t) => t.dueBlobOrphans(iso(50), 10))).toEqual([b]);
+      await store.tx((t) => t.markBlobOrphans([], iso(0)));
+    });
+    it('a blob orphan record waits for a sweep holding the row, then records the hash again', async () => {
+      const a = 'a'.repeat(64);
+      await store.tx((t) => t.markBlobOrphans([a], iso(0)));
+      let locked!: () => void;
+      const lockSeen = new Promise<void>((r) => (locked = r));
+      const sweep = store.tx(async (t) => {
+        expect(await t.lockBlobOrphan(a, iso(5))).toBe(true);
+        locked();
+        await new Promise((r) => setTimeout(r, 300));
+        await t.deleteBlobOrphan(a);
+      });
+      await lockSeen;
+      // An upload of the same bytes records the hash before it writes them: it must land after the sweep.
+      await store.tx((t) => t.markBlobOrphans([a], iso(100)));
+      await sweep;
+      expect(await store.tx((t) => t.dueBlobOrphans(iso(50), 10))).toEqual([]);
+      expect(await store.tx((t) => t.dueBlobOrphans(iso(200), 10))).toEqual([a]);
+    });
+    it('push tickets: due ones are taken once per retry window, oldest first; delete ends them; a re-put keeps the first', async () => {
+      const tk = (id: string, sentAt = iso(0)) => ({ id, token: `ExponentPushToken[${id}]`, sentAt });
+      await store.tx((t) => t.putPushTickets([tk('t2'), tk('t1')], iso(100)));
+      await store.tx((t) => t.putPushTickets([tk('t3')], iso(200)));
+      await store.tx((t) => t.putPushTickets([tk('t1', iso(9))], iso(999)));
+      expect(await store.tx((t) => t.takeDuePushTickets(iso(50), 10))).toEqual([]);
+      const first = await store.tx((t) => t.takeDuePushTickets(iso(150), 10, iso(1000)));
+      expect(first.map((x) => x.id).sort()).toEqual(['t1', 't2']);
+      expect(first.find((x) => x.id === 't1')).toEqual(tk('t1'));
+      // Taken: not again before the retry time; t3 is due now.
+      expect((await store.tx((t) => t.takeDuePushTickets(iso(500), 10, iso(1000)))).map((x) => x.id)).toEqual(['t3']);
+      await store.tx((t) => t.deletePushTickets(['t2', 't3']));
+      await store.tx((t) => t.deletePushTickets([]));
+      expect((await store.tx((t) => t.takeDuePushTickets(iso(1000), 10))).map((x) => x.id)).toEqual(['t1']);
+      // Default retry: 5 minutes after `now`.
+      expect(await store.tx((t) => t.takeDuePushTickets(iso(1000 + 299_000), 10))).toEqual([]);
+      expect((await store.tx((t) => t.takeDuePushTickets(iso(1000 + 300_000), 1))).map((x) => x.id)).toEqual(['t1']);
+    });
+    it('concurrent push ticket takes never hand the same ticket to two takers', async () => {
+      await store.tx((t) => t.putPushTickets(Array.from({ length: 30 }, (_, i) => ({ id: `t${i}`, token: 'x', sentAt: iso(0) })), iso(0)));
+      const takes = await Promise.all(Array.from({ length: 5 }, () => store.tx((t) => t.takeDuePushTickets(iso(10), 8))));
+      const ids = takes.flat().map((x) => x.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids.length).toBe(30);
+    });
     it('purge uses text comparison: expired codes and tickets go, live ones stay; offsets normalise to Z', async () => {
       const code = (codeHash: string, expiresAt: string) => ({ codeHash, userId: 'u1', challenge: 'c', callback: 'http://127.0.0.1:1/cb', expiresAt });
       // 2026-11-16T00:00Z + 120 s, written with a +09:00 offset: stored as Z.

@@ -8,8 +8,8 @@ import { hubStoreContract, type StoreFactory } from './store-contract.js';
 
 /**
  * Contracts and kernel scenarios against a real Postgres. Run only when `UNCAGE_PG_URL` is set, e.g.
- * `docker run --rm -d -p 55432:5432 -e POSTGRES_PASSWORD=pg postgres:16-alpine` then
- * `UNCAGE_PG_URL=postgres://postgres:pg@localhost:55432/postgres pnpm --filter @uncage/testkit test`.
+ * `docker run --rm -d --name uncage-p6-pg -p 127.0.0.1:55433:5432 -e POSTGRES_PASSWORD=pg postgres:16-alpine` then
+ * `UNCAGE_PG_URL=postgres://postgres:pg@127.0.0.1:55433/postgres pnpm --filter @uncage/testkit test`.
  * Each test gets its own table prefix (and bus channel) and drops its tables afterwards.
  */
 const url = process.env.UNCAGE_PG_URL;

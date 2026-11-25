@@ -126,4 +126,33 @@ describe('app tokens', () => {
     expect(await tokens.verify(req(n.accessToken))).toBeNull();
     expect(await tokens.refresh(n.refreshToken)).toBeNull();
   });
+
+  it('revoke scoped to a user: another user’s tokenId is a no-op', async () => {
+    const revoked: unknown[] = [];
+    const { tokens } = setup({ onRevoke: async (r) => void revoked.push(r) });
+    const mine = await tokens.issue('u1');
+    const theirs = await tokens.issue('u2');
+    await tokens.revoke(theirs.tokenId, { userId: 'u1' });
+    expect(await tokens.verify(req(theirs.accessToken))).toEqual({ id: 'u2', tokenId: theirs.tokenId });
+    expect(revoked).toEqual([]);
+    await tokens.revoke(mine.tokenId, { userId: 'u1' });
+    expect(await tokens.verify(req(mine.accessToken))).toBeNull();
+    expect(revoked).toEqual([{ tokenId: mine.tokenId, userId: 'u1' }]);
+  });
+
+  it('revoke by refresh token ends the family, even with an expired access token or a rotated refresh token', async () => {
+    const { tokens, advance } = setup();
+    const t = await tokens.issue('u1');
+    const n = (await tokens.refresh(t.refreshToken))!;
+    advance(3_600_000); // the access token has expired: sign-out offline-then-online
+    expect(await tokens.revokeByRefreshToken('urt_unknown')).toBe(false);
+    expect(await tokens.revokeByRefreshToken('garbage')).toBe(false);
+    expect(await tokens.revokeByRefreshToken(n.refreshToken)).toBe(true);
+    expect(await tokens.refresh(n.refreshToken)).toBeNull();
+    // An older (rotated) refresh token of a live family ends it too.
+    const u = await tokens.issue('u1');
+    const u2 = (await tokens.refresh(u.refreshToken))!;
+    expect(await tokens.revokeByRefreshToken(u.refreshToken)).toBe(true);
+    expect(await tokens.verify(req(u2.accessToken))).toBeNull();
+  });
 });

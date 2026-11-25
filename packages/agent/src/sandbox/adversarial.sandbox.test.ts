@@ -34,6 +34,24 @@ import { plantSentinels, type SandboxSentinels } from './sentinels.js';
 const enabled = process.env.UNCAGE_SANDBOX_TESTS === '1' && (process.platform === 'darwin' || process.platform === 'linux');
 
 const KINDS: readonly SandboxKind[] = ['seatbelt', 'bwrap', 'landlock', 'weak'];
+
+/**
+ * In CI (`CI=true`) with the kind forced (`UNCAGE_SANDBOX_KIND`), a kind that cannot run is a failure,
+ * not a skip: the job exists to prove that kind, so it must not go green without running it.
+ */
+export function forcedKindNotRunError(notRun: string | null, env: Record<string, string | undefined>): Error | null {
+  if (!notRun || env.UNCAGE_SANDBOX_KIND === undefined || env.CI !== 'true') return null;
+  return new Error(`UNCAGE_SANDBOX_KIND=${env.UNCAGE_SANDBOX_KIND} was forced in CI but cannot run here: ${notRun}`);
+}
+
+describe('forced sandbox kind in CI', () => {
+  it('a forced kind that cannot run fails under CI=true and is skipped elsewhere', () => {
+    expect(forcedKindNotRunError('bwrap missing', { UNCAGE_SANDBOX_KIND: 'bwrap', CI: 'true' })?.message).toMatch(/forced in CI but cannot run here: bwrap missing/);
+    expect(forcedKindNotRunError('bwrap missing', { UNCAGE_SANDBOX_KIND: 'bwrap' })).toBeNull();
+    expect(forcedKindNotRunError('bwrap missing', { CI: 'true' })).toBeNull();
+    expect(forcedKindNotRunError(null, { UNCAGE_SANDBOX_KIND: 'bwrap', CI: 'true' })).toBeNull();
+  });
+});
 const META: RuntimeMeta = { id: 'probe', displayName: 'Probe', stateEnv: 'PROBE_HOME', credentialEnv: ['PROBE_KEY'], requiredEnv: [], modelHosts: [] };
 const MANIFEST: CapabilityManifest = { version: 1, files: 'workspace', network: { allow: [] }, shell: 'workspace', tools: [], skills: [], maxPermission: 'write' };
 const PROBE = readFileSync(new URL('./probe.mjs', import.meta.url), 'utf8');
@@ -116,6 +134,8 @@ describe.skipIf(!enabled)('adversarial.sandbox: spec §12.2 against the real OS 
     const forced = process.env.UNCAGE_SANDBOX_KIND;
     kind = forced !== undefined && (KINDS as readonly string[]).includes(forced) ? (forced as SandboxKind) : await detectSandbox();
     notRun = await notRunReason(kind);
+    const ciFailure = forcedKindNotRunError(notRun, process.env);
+    if (ciFailure) throw ciFailure;
     console.log(`[adversarial] kind=${kind} ${notRun ? `NOT RUN: ${notRun}` : 'running'} (${process.platform} ${process.arch}, node ${process.version})`);
 
     // The allowed upstream (echo) and a local service the run must not reach directly.

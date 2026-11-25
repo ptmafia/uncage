@@ -28,8 +28,33 @@ const res = (await hub.handle(request)) ?? new Response('Not found', { status: 4
 
 Several nodes share one Postgres through `postgresHubStore({ pool })` (any `pg.Pool`). A shared
 store needs a shared wake-up bus: `postgresBus({ pool, listen })` (LISTEN/NOTIFY on a dedicated
-connection), or `bus: 'poll'` to rely on polling alone. `createHub` refuses a shared store without
-one.
+connection), `await redisBus({ url })` from `@uncage/hub/node` (Redis pub/sub; `ioredis` is an
+optional peer), or `bus: 'poll'` to rely on polling alone. `createHub` refuses a shared store without
+one. Every bus carries only wake-up hints (`{ k: "<kind>:<id>", s: seq }` on Redis channel
+`uncage:hints`), never log data; a lost hint only delays readers until their next poll.
+
+```ts
+import { redisBus } from '@uncage/hub/node';
+const bus = await redisBus({ url: process.env.REDIS_URL! }); // or { client, subscriber } (two ioredis connections you own)
+const hub = createHub({ ...opts, store: await postgresHubStore({ pool }), bus });
+// shutdown: await hub.close(); await bus.close();
+```
+
+## Sweep
+
+`hub.sweep({ graceMs?, now? })` removes, once older than `graceMs` (default 24 h), files whose upload
+never completed (still `pending`) with their chunks, and, with an external `blobs` store (S3), blobs
+no file or chunk names any more; it resolves `{ pendingFiles, orphanBlobs }`. It is safe on several
+nodes at once. `toNodeHandler` runs it every hour on an unref'd timer that stops when the hub closes
+(`sweepIntervalMs`, or `false` to run it yourself). On serverless, call it from a cron route:
+
+```ts
+// e.g. app/api/cron/uncage-sweep/route.ts, scheduled hourly (check your cron secret first)
+export async function GET(req: Request) {
+  if (req.headers.get('authorization') !== `Bearer ${process.env.CRON_SECRET}`) return new Response(null, { status: 401 });
+  return Response.json(await (await getHub()).sweep());
+}
+```
 
 ## Node
 
@@ -109,7 +134,7 @@ no CORS headers (extensions with host permissions need none). Native apps send n
 nothing here.
 
 A run's permission defaults to the lower of `write` and the manifest's `maxPermission`; an explicit
-permission above `maxPermission` is refused 403 `grant_denied`. This is a precheck only: the agent
+permission above `maxPermission` is refused 403 `policy_denied`. This is a precheck only: the agent
 checks every run against the grant its user confirmed on that computer. `GET /api/site` answers
 `{ origin, manifest, manifestHash }` so a composer can cap its permission tiers.
 
@@ -146,20 +171,26 @@ merged settings are at most 16 KiB of JSON (413 `invalid_request` otherwise; cle
 Bytes live in a content-addressed `BlobStore`: by default a `bytea` table in the hub's database,
 written in the same transaction as the file row. `createHub({ blobs: createS3BlobStore(...) })` (from
 `@uncage/hub/s3`) keeps them in S3/R2/MinIO instead: bytes are written before the metadata
-transaction (an orphan after a failed one is harmless). Blobs are shared by hash across files and
+transaction (each hash is recorded as an orphan candidate first, so bytes of a failed transaction are
+swept too). Blobs are shared by hash across files and
 users. In the default table a blob is deleted (a replaced chunk, the chunks after `complete`, the
 bytes of a lost idempotent-upload race) only when no file or chunk still names its hash, checked
 under the blob's row lock: a put of the same bytes locks that row too, so a concurrent upload of
 identical bytes is never left pointing at deleted bytes. An external store cannot be locked that way,
-so the hub never deletes from it: unused chunk blobs stay there until a grace-period sweep (phase 6).
+so the hub never deletes from it inline: unused blobs are recorded and `hub.sweep()` deletes them after
+the grace period, re-checking references under a lock on their record (an upload of the same bytes
+records the hash before writing them, so it is never left pointing at deleted bytes).
+
+`DELETE /api/files/:id` (the owner, 204) deletes a file and lets go of its bytes the same way; an
+agent can no longer download it.
 
 Limits you own today:
 
-- **Quota and rate limits.** The hub has no per-user file quota and no file delete route yet. Rate
-  limit or quota `POST /api/sessions/:id/files` and the `/agent/files` routes at your edge. Files and
-  their bytes are kept until phase 6 adds deletion and a sweep of pending agent files.
+- **Quota and rate limits.** The hub has no per-user file quota. Rate limit or quota
+  `POST /api/sessions/:id/files` and the `/agent/files` routes at your edge. Files are kept until
+  deleted (`DELETE /api/files/:id`); pending uploads go with the sweep.
 - **Memory.** A browser upload is buffered whole (up to `maxFileBytes`), and `complete` holds the
-  chunks plus their concatenation (about twice that). On Cloudflare Workers (128 MB per isolate) set
+  chunks plus their concatenation (about twice that; Web Crypto has no incremental SHA-256). On Cloudflare Workers (128 MB per isolate) set
   `maxFileBytes` to 8 MiB or less.
 
 ## Capabilities, pairing and revoke
@@ -248,6 +279,7 @@ const pusher = createExpoPusher({
   tokensFor: (userId) => db.pushTokens(userId),
   removeToken: (t) => db.removePushToken(t),
   accessToken: process.env.EXPO_ACCESS_TOKEN, // optional
+  store, // the hub's store: tickets survive a restart and any node may poll
 });
 createHub({ ...opts, onAttention: pusher.send });
 // every few minutes (cron): removes tokens Expo reports DeviceNotRegistered
@@ -258,9 +290,13 @@ Store push tokens unique by token: when a device registers a token another user 
 has, move it (upsert by token). The token belongs to the device, so a sign-out that never reached
 your site would otherwise send the previous user's attentions to whoever signs in next.
 
-Pending receipt tickets live in the pusher's process memory (capped at 10 000, lost on restart), so call
-`pollReceipts` from the same instance that sends. `onError` reports Expo failures other than
-`DeviceNotRegistered`. A rotated pair's previous access token stays valid until it expires (15 min);
+With `store` (the hub's `HubStore`), tickets waiting for their receipts are stored in the hub's
+database (`<prefix>push_receipts`): a restart or another node still fetches them and removes
+`DeviceNotRegistered` tokens, and nodes polling at once never ask for one ticket twice. Without it they
+live in the pusher's process memory (capped at 10 000, lost on restart), so call `pollReceipts` from
+the same instance that sends. A receipt that is not ready is asked for again 5 minutes later, until
+Expo forgets it (24 h). `onError` reports Expo failures other than `DeviceNotRegistered`; a throwing
+`onError` never stops the other batches or receipts. A rotated pair's previous access token stays valid until it expires (15 min);
 `revoke` ends the whole device login at once, and `AppTokenStore.rotate` must be atomic.
 
 Messages say "Uncage" / "Needs your attention" (or "Run finished" / "Run failed") with
@@ -279,8 +315,14 @@ import { createAppTokens, memoryAppTokenStore } from '@uncage/hub/app-tokens';
 const tokens = createAppTokens({ store: memoryAppTokenStore(), onRevoke: ({ tokenId }) => unbindPush(tokenId) });
 createHub({ ...opts, getUser: async (req) => (await cookieUser(req)) ?? (await tokens.verify(req)) });
 // your sign-in route: const pair = await tokens.issue(user.id, { name: 'Pixel' });
-// POST /token/refresh: await tokens.refresh(body.refreshToken); POST /token/revoke: await tokens.revoke(tokenId)
+// POST /token/refresh: await tokens.refresh(body.refreshToken)
+// POST /token/revoke: with a valid access token, await tokens.revoke(user.tokenId, { userId: user.id });
+//   with only { refreshToken } (the access token expired offline), await tokens.revokeByRefreshToken(body.refreshToken)
 ```
+
+`revoke(tokenId, { userId })` touches only that user's login (`AppTokenStore.revokeFamily` gets the
+user and must honour it); `revokeByRefreshToken` ends the login a refresh token belongs to, rotated or
+expired included, so a sign-out still works when the access token has expired.
 
 Implement `AppTokenStore` on your database for production; `memoryAppTokenStore` is for tests and a
 single process.
@@ -290,7 +332,8 @@ single process.
 - `@uncage/hub`: `createHub`, `postgresHubStore`, `memoryBus`, `pollBus`, `postgresBus`,
   `defineTool`, store types. Web-standard only (checked at build).
 - `@uncage/hub/s3`, `@uncage/hub/push-expo`, `@uncage/hub/app-tokens`: Web-standard only (checked at build).
-- `@uncage/hub/node`: `toNodeHandler`, `attachWebSocket`, `pgliteHubStore`, `pglitePool`,
-  `pgliteListen`. `ws`, `@electric-sql/pglite` and `pg` are optional peers, loaded only when used.
+- `@uncage/hub/node`: `toNodeHandler`, `attachWebSocket`, `redisBus`, `startSweeping`,
+  `pgliteHubStore`, `pglitePool`, `pgliteListen`. `ws`, `ioredis`, `@electric-sql/pglite` and `pg` are
+  optional peers, loaded only when used.
 
 MIT licensed. Docs: https://uncage-dev.vercel.app/docs/

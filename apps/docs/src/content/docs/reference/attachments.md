@@ -83,11 +83,11 @@ export const hub = createHub({
 });
 ```
 
-`@uncage/hub/s3` uses only `fetch` and Web Crypto, so it runs on Workers too. File metadata stays in the database; blobs are written before the metadata transaction (an orphan after a failure is harmless). The credentials need `s3:ListBucket`, because `has` relies on it.
+`@uncage/hub/s3` uses only `fetch` and Web Crypto, so it runs on Workers too. File metadata stays in the database; blobs are written before the metadata transaction, each hash recorded first as an orphan candidate, so the bytes of a failed transaction are swept too. The credentials need `s3:ListBucket`, because `has` relies on it.
 
-Blobs are shared by hash across files and users. In the default table a blob is deleted only when no file or chunk still names it, checked under the blob's row lock, which an upload of the same bytes also takes: a concurrent upload of identical bytes never ends up pointing at deleted bytes. A bucket cannot be locked that way, so the hub never deletes from S3 or R2 itself; unused chunk blobs stay until a grace-period sweep arrives (phase 6).
+Blobs are shared by hash across files and users. In the default table a blob is deleted only when no file or chunk still names it, checked under the blob's row lock, which an upload of the same bytes also takes: a concurrent upload of identical bytes never ends up pointing at deleted bytes. A bucket cannot be locked that way, so the hub never deletes from S3 or R2 inline: unused blobs are recorded, and `hub.sweep()` deletes them after a grace period (default 24 h) when no file or chunk names them, re-checked under a lock on their record. The same sweep removes files whose upload never completed. `toNodeHandler` runs it every hour; on serverless, call `await hub.sweep()` from an hourly cron route.
 
 ## Limits you own
 
-- The hub has no per-user file quota and no route to delete a file yet. Rate limit or quota `POST /api/sessions/:id/files` and the `/agent/files` routes at your edge. Files are kept until phase 6 adds deletion.
+- The hub has no per-user file quota. Rate limit or quota `POST /api/sessions/:id/files` and the `/agent/files` routes at your edge. Files are kept until their owner deletes them (`DELETE /api/files/:id`, 204).
 - An upload is held in memory whole, and completing an agent file holds its chunks plus the joined bytes (about twice the file). On Cloudflare Workers (128 MB per isolate) set `maxFileBytes` to 8 MiB or less.

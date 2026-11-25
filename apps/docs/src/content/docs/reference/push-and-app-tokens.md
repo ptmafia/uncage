@@ -28,6 +28,7 @@ export const pusher = createExpoPusher({
   tokensFor: (userId) => db.pushTokens(userId),
   removeToken: (token) => db.removePushToken(token),
   accessToken: process.env.EXPO_ACCESS_TOKEN, // optional
+  store, // tickets survive a restart; any node may poll receipts
 });
 
 export const hub = createHub({
@@ -41,7 +42,7 @@ export const hub = createHub({
 export const checkReceipts = (): Promise<void> => pusher.pollReceipts();
 ```
 
-What the notification says, by default: title **Uncage**, body **Needs your attention** (approval), **Run finished** or **Run failed**, and `data: { deepLink, sessionId, kind }`. The Android `channelId` is `uncage` (option `channelId`). `collapseId` and `tag` are the session id, so a session keeps one notification instead of a stack. Messages go out in batches of 100. Receipts are fetched after `receiptDelayMs` (default 15 minutes); a ticket's receipt state is kept in the process (up to 10 000), so call `pollReceipts` from the instance that sends. `onError` sees every Expo failure other than `DeviceNotRegistered`.
+What the notification says, by default: title **Uncage**, body **Needs your attention** (approval), **Run finished** or **Run failed**, and `data: { deepLink, sessionId, kind }`. The Android `channelId` is `uncage` (option `channelId`). `collapseId` and `tag` are the session id, so a session keeps one notification instead of a stack. Messages go out in batches of 100. Receipts are fetched after `receiptDelayMs` (default 15 minutes); pass `store` (the hub's store) and tickets are kept in the database, so a restart or any node still fetches their receipts and removes `DeviceNotRegistered` tokens; without it they are kept in the process (up to 10 000), so call `pollReceipts` from the instance that sends. `onError` sees every Expo failure other than `DeviceNotRegistered`; a throwing `onError` never stops the other batches.
 
 ## App tokens
 
@@ -83,7 +84,7 @@ Native requests carry no `Origin`, so the hub's cross-site check lets them throu
 | --- | --- | --- |
 | `POST /api/app/sign-in` | Your own credentials, plus `device?` (a name) | `200 { accessToken, refreshToken, tokenId, expiresAt, user }` from `tokens.issue(user.id, { name: device })` |
 | `POST /api/app/token/refresh` | `{ refreshToken }` | `200` with a new pair from `tokens.refresh`; `401` when revoked, expired or reused (the app signs out) |
-| `POST /api/app/token/revoke` | `Authorization: Bearer <access>` | `204`; `tokens.revoke(tokenId)` |
+| `POST /api/app/token/revoke` | `Authorization: Bearer <access>`, or `{ refreshToken }` when the access token has expired | `204`; `tokens.revoke(tokenId, { userId })`, or `tokens.revokeByRefreshToken(refreshToken)` |
 | `POST /api/app/push-tokens` | Bearer; `{ token: 'ExponentPushToken[…]', platform: 'ios' \| 'android' }` | `204`; **upsert by token**: store it for this user and the login's `tokenId`, moving it away from any other user or login that had it |
 | `DELETE /api/app/push-tokens/:token` | Bearer; the token URI-encoded in the path | `204`; remove it |
 

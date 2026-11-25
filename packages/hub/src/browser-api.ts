@@ -121,6 +121,9 @@ function parseWait(raw: string | null): number | null {
   return n;
 }
 
+/** The session settings a runtime reads (`updateSettings` keeps only these). */
+const SETTINGS_KEYS = ['model', 'effort'] as const;
+
 /** The parts of a runtime's capabilities the settings route checks; anything unreadable is ignored (I5). */
 const SettingsCapsSchema = z.looseObject({
   models: z.array(z.looseObject({ id: z.string() })).optional().catch(undefined),
@@ -412,7 +415,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
       const { maxPermission } = (await deps.served()).manifest;
       if (body.permission !== undefined && !permissionWithin(body.permission, maxPermission)) {
         throw new HubHttpError(403, {
-          code: 'grant_denied',
+          code: 'policy_denied',
           message: `Permission ${body.permission} exceeds this site's maximum (${maxPermission})`,
         });
       }
@@ -507,8 +510,12 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         if (!machine || machine.revokedAt) throw notFound('Session');
         const current = (await t.getSession(found.id))!;
         checkSettings(machine, current.runtime, body.settings);
-        const settings: Record<string, unknown> = { ...current.settings };
-        for (const [k, v] of Object.entries(body.settings)) {
+        // Only the keys runtimes read are kept: anything else (from a newer client, or a hand-made
+        // request) is dropped, never stored or replayed to the agent (I5: tolerated, not an error).
+        const settings: Record<string, unknown> = {};
+        for (const k of SETTINGS_KEYS) if (current.settings[k] !== undefined) settings[k] = current.settings[k];
+        for (const k of SETTINGS_KEYS) {
+          const v = body.settings[k];
           if (v === null) delete settings[k];
           else if (v !== undefined) settings[k] = v;
         }

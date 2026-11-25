@@ -7,6 +7,7 @@ import type { HubLogger } from './logger.js';
 import type { BrowserAuth } from './pairing.js';
 import { sha256Hex, type BlobStore } from './store/blob.js';
 import type { FileRecord, HubStore, HubTx, MachineRecord } from './store/types.js';
+import { releaseBlobs } from './sweep.js';
 import { mediaTypeOf, safeFileName } from './text.js';
 
 export type FileRoutesDeps = {
@@ -89,29 +90,42 @@ function fileResponse(f: FileRecord, bytes: Uint8Array, inline: boolean): Respon
 
 /**
  * Registers the file routes. Browser (signed in): `POST /api/sessions/:id/files` (raw body upload,
- * `x-uncage-upload: 1`, `x-uncage-filename`, optional `idempotency-key`) and `GET /api/files/:id`.
- * Agent (machine token): `POST /agent/files`, `PUT /agent/files/:id/chunks/:index`,
+ * `x-uncage-upload: 1`, `x-uncage-filename`, optional `idempotency-key`), `GET /api/files/:id` and
+ * `DELETE /api/files/:id` (204; the file is gone for the agent too). Agent (machine token): `POST /agent/files`, `PUT /agent/files/:id/chunks/:index`,
  * `POST /agent/files/:id/complete`, `GET /agent/files/:id`. Agents on the WebSocket transport use these
  * HTTP routes for file bytes too.
  *
  * Blobs are shared by content hash: one is deleted only when no file or chunk row names it, checked
  * under the blob's row lock in the transaction that dropped the last reference (an external store's
- * blobs are not deleted inline).
+ * blobs are not deleted inline: `Hub.sweep` deletes them after a grace period, as it does files whose
+ * upload never completed).
+ *
+ * Memory: a browser upload is read whole (at most `maxFileBytes`), and `complete` holds the chunks plus
+ * their concatenation (about twice the file) while it hashes them: Web Crypto has no incremental
+ * SHA-256. Keep `maxFileBytes` within what one request may hold (Workers: at most 8 MiB).
  */
 export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: FileRoutesAuth): void {
   const { store, blobs, external, maxFileBytes, logger } = deps;
   const nowIso = () => deps.now().toISOString();
 
   /**
-   * Inside a tx: deletes the blobs of `shas` that no file or chunk row names any more. Each is locked and
-   * re-checked first (`HubTx.dropBlobIfUnreferenced`), so a concurrent upload of the same bytes is never
-   * robbed of them. An external store (S3) cannot be locked that way, so its blobs are never deleted
-   * inline: an unused one stays as an orphan until a sweep removes it (a grace-period GC, phase 6).
-   * Sorted, so two transactions lock shared blobs in the same order.
+   * Inside a tx: lets go of `shas` a dropped row named. The store's own blob table deletes the ones no file
+   * or chunk row names any more, each locked and re-checked first (`HubTx.dropBlobIfUnreferenced`), so a
+   * concurrent upload of the same bytes is never robbed of them. An external store (S3) cannot be locked
+   * that way: its hashes are recorded as orphan candidates and `Hub.sweep` deletes the unused ones after
+   * a grace period.
    */
-  const dropUnreferenced = async (t: HubTx, shas: string[]): Promise<void> => {
-    if (external) return;
-    for (const sha of [...new Set(shas)].sort()) await t.dropBlobIfUnreferenced(sha);
+  const dropUnreferenced = (t: HubTx, shas: string[]): Promise<void> => releaseBlobs(t, shas, external, nowIso());
+
+  /**
+   * Writes bytes to an external store, before the metadata transaction. The hash is recorded as an orphan
+   * candidate first, so bytes whose transaction then fails (or never runs) are swept too, and a sweep
+   * deleting the same bytes meanwhile serializes with this record (see `sweepStore`).
+   */
+  const putExternal = async (bytes: Uint8Array): Promise<{ sha256: string; bytes: number }> => {
+    const sha = await sha256Hex(bytes);
+    await store.tx((t) => t.markBlobOrphans([sha], nowIso()));
+    return blobs.put(bytes);
   };
 
   /** The bytes of a stored file; a missing blob is logged and answered as a missing file. */
@@ -149,7 +163,7 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
         return json(200, { file: fileView(replay) } satisfies UploadFileResponse);
       }
       const bytes = await readBytes(req, maxFileBytes, tooLarge(maxFileBytes));
-      const pre = external ? await blobs.put(bytes) : null;
+      const pre = external ? await putExternal(bytes) : null;
       const at = nowIso();
       const id = randomId('file_');
       const out = await store.tx(async (t) => {
@@ -196,6 +210,25 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
       if (!f) throw notFound();
       if (f.state !== 'ready') throw new HubHttpError(409, { code: 'invalid_request', message: `File ${f.id} is still uploading` });
       return fileResponse(f, await readFile(f), url.searchParams.get('inline') === '1');
+    }),
+  );
+
+  router.add(
+    'DELETE',
+    '/api/files/:id',
+    auth.browser(async ({ params }, userId) => {
+      const deleted = await store.tx(async (t) => {
+        const file = await t.getFile(params.id!);
+        if (!file || file.userId !== userId) return false;
+        const session = await t.getSession(file.sessionId);
+        if (!session || session.userId !== userId) return false;
+        const shas = [file.sha256, ...(await t.deleteFileChunks(file.id))];
+        await t.deleteFile(file.id);
+        await dropUnreferenced(t, shas);
+        return true;
+      });
+      if (!deleted) throw notFound();
+      return new Response(null, { status: 204 });
     }),
   );
 
@@ -278,7 +311,7 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
       const bytes = await readBytes(req, FILE_CHUNK_BYTES, () =>
         new HubHttpError(413, { code: 'invalid_request', message: `A chunk is at most ${FILE_CHUNK_BYTES} bytes` }),
       );
-      const pre = external ? await blobs.put(bytes) : null;
+      const pre = external ? await putExternal(bytes) : null;
       await store.tx(async (t) => {
         const cur = await t.getFile(f.id);
         if (!cur || cur.state !== 'pending') return;
@@ -323,12 +356,13 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
         at += p.byteLength;
       }
       if ((await sha256Hex(all)) !== f.sha256) throw invalid('The uploaded bytes do not match the announced SHA-256');
-      if (external) await blobs.put(all);
+      if (external) await putExternal(all);
       const out = await store.tx(async (t) => {
         const cur = await t.getFile(f.id);
         if (!cur || cur.state !== 'pending') return cur ?? f;
         if (!external) await t.blobs.put(all);
-        await t.markFileReady(f.id);
+        // A sweep may have removed the file meanwhile (it was pending past the grace period).
+        if (!(await t.markFileReady(f.id))) return (await t.getFile(f.id)) ?? cur;
         await dropUnreferenced(t, await t.deleteFileChunks(f.id));
         return { ...cur, state: 'ready' as const };
       });

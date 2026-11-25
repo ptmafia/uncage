@@ -137,6 +137,15 @@ export type PairCodeRecord = {
   expiresAt: string;
 };
 
+/** An Expo push ticket whose receipt is still to be fetched (stored so a restart keeps checking it). */
+export type PushTicketRecord = {
+  /** Expo's ticket id. */
+  id: string;
+  /** The push token the message went to (removed when its receipt says `DeviceNotRegistered`). */
+  token: string;
+  sentAt: string;
+};
+
 export type TicketTake = { userId: string } | { error: 'ticket_expired' | 'ticket_used' };
 export type SessionPatch = Partial<Pick<SessionRecord, 'title' | 'status' | 'settings'>>;
 
@@ -279,6 +288,42 @@ export interface HubTx {
    * committed row names are never deleted. Not for an external `blobs` override.
    */
   dropBlobIfUnreferenced(sha256: string): Promise<boolean>;
+  /** Pending files (an upload never completed) created before `before`, oldest first, at most `limit`. */
+  listStalePendingFiles(before: string, limit: number): Promise<FileRecord[]>;
+  /**
+   * Deletes the file row and its run attachments (not its chunk rows: `deleteFileChunks` first).
+   * Returns whether the file existed.
+   */
+  deleteFile(id: string): Promise<boolean>;
+
+  /*
+   * External blob stores (S3) are never deleted inline: each hash that may have lost its last
+   * reference, or was written ahead of a metadata transaction, is recorded here, and `Hub.sweep`
+   * deletes it after a grace period when nothing names it.
+   */
+
+  /** Records the hashes as orphan candidates at `at` (an existing candidate is refreshed to `at`). */
+  markBlobOrphans(shas: string[], at: string): Promise<void>;
+  /** Candidates recorded before `before`, oldest first, at most `limit`. */
+  dueBlobOrphans(before: string, limit: number): Promise<string[]>;
+  /**
+   * Locks the candidate row (`FOR UPDATE`, held until the tx ends) when it is still older than
+   * `before`; false when it is gone or was refreshed. A concurrent `markBlobOrphans` of the same hash
+   * waits for the lock, so bytes re-uploaded meanwhile are recorded again after the sweep's delete.
+   */
+  lockBlobOrphan(sha256: string, before: string): Promise<boolean>;
+  deleteBlobOrphan(sha256: string): Promise<void>;
+
+  /** Stores Expo push tickets whose receipts are due at `dueAt` (an existing id is left unchanged). */
+  putPushTickets(tickets: PushTicketRecord[], dueAt: string): Promise<void>;
+  /**
+   * Takes up to `limit` tickets due at `now` (oldest due first) and moves their due time to `retryAt`
+   * (default `now` + 5 min), so a concurrent taker on another node gets other tickets and a ticket whose
+   * receipt is not ready yet is taken again later. Delete a ticket once its receipt is handled.
+   */
+  takeDuePushTickets(now: string, limit: number, retryAt?: string): Promise<PushTicketRecord[]>;
+  deletePushTickets(ids: string[]): Promise<void>;
+
   /** Records that the run was started with these files (re-attaching is a no-op). */
   attachRunFiles(runId: string, fileIds: string[]): Promise<void>;
   /** True when the file is attached to a run of a session on this machine. */

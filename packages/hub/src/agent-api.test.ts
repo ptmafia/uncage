@@ -86,6 +86,28 @@ describe('POST /agent/hello limits', () => {
     expect([m!.name.length, m!.os.length, m!.agentVersion.length]).toEqual([128, 128, 256]);
   });
 
+  it('stores runtime text fields without control or bidi characters, at most 256 characters', async () => {
+    const r = await call('POST', '/agent/hello', {
+      ...helloBody(),
+      runtimes: [
+        {
+          id: 'claude',
+          available: false,
+          displayName: 'Cla\u202Eude\u0007 Code',
+          version: '2.1\n',
+          reason: 'x'.repeat(10 * 1024),
+          hint: '\u2066run\u2069 npm i\u0000',
+        },
+      ],
+    });
+    expect(r.status).toBe(200);
+    const rt = (await store.tx((t) => t.getMachine('m1')))!.runtimes![0]!;
+    expect(rt.displayName).toBe('Claude Code');
+    expect(rt.version).toBe('2.1');
+    expect(rt.reason).toBe('x'.repeat(256));
+    expect(rt.hint).toBe('run npm i');
+  });
+
   it('refuses a body over 64 KiB with 413', async () => {
     const r = await call('POST', '/agent/hello', { ...helloBody(), runtimes: [{ blob: 'x'.repeat(64 * 1024) }] });
     expect(r.status).toBe(413);

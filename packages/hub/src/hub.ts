@@ -1,4 +1,4 @@
-import { CapabilityManifestSchema, DEFAULT_MANIFEST, MAX_FILE_BYTES_DEFAULT, manifestHash, type CapabilityManifest } from '@uncage/protocol';
+import { CapabilityManifestSchema, DEFAULT_MANIFEST, MAX_FILE_BYTES_DEFAULT, SSE_HEARTBEAT_MS, manifestHash, type CapabilityManifest } from '@uncage/protocol';
 import { z } from 'zod';
 import { agentAuth, registerAgentRoutes } from './agent-api.js';
 import { createAgentChannel, type AgentChannel } from './agent-channel.js';
@@ -15,10 +15,12 @@ import { silentLogger, type HubLogger } from './logger.js';
 import { discoveryResponse, registerPairingRoutes, type HubUser, type MachineConnectedEvent } from './pairing.js';
 import type { BlobStore } from './store/blob.js';
 import type { HubStore } from './store/types.js';
+import { SWEEP_GRACE_MS, sweepStore, type SweepOptions, type SweepResult } from './sweep.js';
 import { createToolRunner, type SiteTool } from './tools.js';
 
 export type { HubUser, MachineConnectedEvent } from './pairing.js';
 export type { Attention } from './attention.js';
+export type { SweepOptions, SweepResult } from './sweep.js';
 
 export type HubOptions = HubAttentionOptions & {
   /**
@@ -123,6 +125,16 @@ export type Hub = {
   agentChannel(req: Request): Promise<AgentChannel | Response>;
   /** Resolves when all background work started so far (site tool calls, connection notices) has settled. */
   idle(): Promise<void>;
+  /**
+   * Removes what interrupted uploads and dropped references left behind, once older than `graceMs`
+   * (default 24 h): files still `pending` (their upload never completed) with their chunks, and, with an
+   * external `blobs` store (S3), blobs no file or chunk names any more (the store's own blob table
+   * deletes those inline). Safe to run on several nodes at once. The Node adapter (`toNodeHandler`) runs
+   * it every hour; on serverless call it from a cron route. Resolves zeros once `close()` has begun.
+   */
+  sweep(o?: SweepOptions): Promise<SweepResult>;
+  /** Aborted when `close()` begins (adapters stop their timers on it). */
+  readonly closing: AbortSignal;
   /**
    * Ends open long-polls, SSE streams and agent channels (`1001`), waits (up to 5 s in all) for agent
    * operations in flight (hello, reports) and then for background work, then stops the hub's own bus.
@@ -317,7 +329,7 @@ export function createHub(opts: HubOptions): Hub {
     longPollMs,
     streamMaxMs,
     pollIntervalMs,
-    heartbeatMs: 15_000,
+    heartbeatMs: SSE_HEARTBEAT_MS,
     closeSignal: closing.signal,
     now,
     logger,
@@ -362,6 +374,13 @@ export function createHub(opts: HubOptions): Hub {
       track(channel.closed);
       return channel;
     },
+    async sweep(o = {}) {
+      if (closing.signal.aborted) return { pendingFiles: 0, orphanBlobs: 0 };
+      const graceMs = o.graceMs ?? SWEEP_GRACE_MS;
+      if (!Number.isFinite(graceMs) || graceMs < 0) throw new Error(`hub.sweep: graceMs must be a non-negative number, got ${String(graceMs)}`);
+      return track(sweepStore({ store, blobs, external: blobs !== store.blobs, logger }, { graceMs, now: o.now ?? now() }));
+    },
+    closing: closing.signal,
     async idle() {
       await Promise.allSettled([...background]);
       await toolRunner.idle();

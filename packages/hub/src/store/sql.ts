@@ -20,6 +20,8 @@ export type Tables = {
   files: string;
   fileChunks: string;
   runFiles: string;
+  blobOrphans: string;
+  pushReceipts: string;
 };
 
 export function tableNames(prefix: string): Tables {
@@ -41,6 +43,8 @@ export function tableNames(prefix: string): Tables {
     files: `${prefix}files`,
     fileChunks: `${prefix}file_chunks`,
     runFiles: `${prefix}run_files`,
+    blobOrphans: `${prefix}blob_orphans`,
+    pushReceipts: `${prefix}push_receipts`,
   };
 }
 
@@ -228,7 +232,32 @@ export function migrations(t: Tables): string[][] {
       // is not shown online before then. Existing rows keep their value.
       `ALTER TABLE ${t.machines} ALTER COLUMN last_seen_at DROP NOT NULL`,
     ],
+    [
+      // Phase 6 (additive): hashes of external (S3) blobs that may be unused, deleted by `Hub.sweep`
+      // after a grace period; Expo push tickets whose receipts are still to be fetched; the sweep's
+      // lookup of uploads that never completed.
+      `CREATE TABLE ${t.blobOrphans} (
+        sha256 text PRIMARY KEY,
+        created_at text NOT NULL
+      )`,
+      `CREATE INDEX ${t.blobOrphans}_created_idx ON ${t.blobOrphans} (created_at)`,
+      `CREATE TABLE ${t.pushReceipts} (
+        ticket_id text PRIMARY KEY,
+        token text NOT NULL,
+        sent_at text NOT NULL,
+        due_at text NOT NULL
+      )`,
+      `CREATE INDEX ${t.pushReceipts}_due_idx ON ${t.pushReceipts} (due_at)`,
+      `CREATE INDEX ${t.files}_pending_idx ON ${t.files} (created_at) WHERE state = 'pending'`,
+      // Expiries are compared as text, so every stored one must be UTC `...Z`: rewrite any legacy value
+      // written with an offset (e.g. `+00:00`), which would otherwise be purged or refused late.
+      ...[t.pairCodes, t.tickets].map(
+        (table) =>
+          `UPDATE ${table} SET expires_at = to_char(expires_at::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+           WHERE expires_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2}(:?[0-9]{2})?$'`,
+      ),
+    ],
   ];
 }
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;

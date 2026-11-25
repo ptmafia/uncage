@@ -614,16 +614,26 @@ describe('phase 5 browser routes', () => {
     expect((start.args as { settings: unknown }).settings).toEqual({ model: 'opus' });
   });
 
-  it('merged settings stay bounded: keys added request by request cannot grow past 16 KiB', async () => {
-    const big = 'x'.repeat(6 * 1024);
-    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { a: big } } })).status).toBe(200);
-    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { b: big } } })).status).toBe(200);
-    const over = await call('POST', '/api/sessions/s1/settings', { body: { settings: { c: big } } });
+  it('merged settings stay bounded: values added request by request cannot grow past 16 KiB', async () => {
+    const big = 'x'.repeat(9 * 1024);
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: big } } })).status).toBe(200);
+    const over = await call('POST', '/api/sessions/s1/settings', { body: { settings: { effort: big } } });
     expect([over.status, over.json.code]).toEqual([413, 'invalid_request']);
     // Nothing of the refused request was stored or sent; clearing a key makes room again.
-    expect(Object.keys((await store.tx((t) => t.getSession('s1')))!.settings).sort()).toEqual(['a', 'b']);
-    expect((await commands()).filter((c) => c.op === 'updateSettings')).toHaveLength(2);
-    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { a: null, c: big } } })).status).toBe(200);
+    expect(Object.keys((await store.tx((t) => t.getSession('s1')))!.settings)).toEqual(['model']);
+    expect((await commands()).filter((c) => c.op === 'updateSettings')).toHaveLength(1);
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: null, effort: big } } })).status).toBe(200);
+  });
+
+  it('settings keys other than model and effort are dropped: never stored, never sent to the agent', async () => {
+    const r = await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: 'opus', apiKey: 'sk-x', nested: { a: 1 } } } });
+    expect(r.status).toBe(200);
+    expect(r.json.session?.settings).toEqual({ model: 'opus' });
+    expect((await store.tx((t) => t.getSession('s1')))!.settings).toEqual({ model: 'opus' });
+    expect((await commands()).at(-1)!.args).toEqual({ sessionId: 's1', settings: { model: 'opus' } });
+    // A key stored by an older hub is dropped at the next update too.
+    await store.tx((t) => t.updateSession('s1', { settings: { model: 'opus', legacy: 'x' } }));
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { effort: 'high' } } })).json.session?.settings).toEqual({ model: 'opus', effort: 'high' });
   });
 
   it('settings are accepted without stored capabilities or with a non-authoritative list', async () => {

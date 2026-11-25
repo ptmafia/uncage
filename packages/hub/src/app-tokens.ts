@@ -33,8 +33,11 @@ export interface AppTokenStore {
    * lands before (rotate returns false) or after (it revokes the new row too).
    */
   rotate(oldId: string, next: AppTokenRecord, at: string): Promise<boolean>;
-  /** Revokes every row of the family; returns the user when something was still active, else null. */
-  revokeFamily(tokenId: string, at: string): Promise<{ userId: string } | null>;
+  /**
+   * Revokes every row of the family; returns the user when something was still active, else null.
+   * With `userId`, only a family of that user is touched (another user's tokenId changes nothing).
+   */
+  revokeFamily(tokenId: string, at: string, userId?: string): Promise<{ userId: string } | null>;
 }
 
 export type IssuedAppToken = { accessToken: string; refreshToken: string; tokenId: string; expiresAt: string };
@@ -59,7 +62,16 @@ export type AppTokens = {
    * previous access token stays valid until its own expiry (default 15 min); revoke() kills it at once.
    */
   refresh(refreshToken: string): Promise<IssuedAppToken | null>;
-  revoke(tokenId: string): Promise<void>;
+  /**
+   * Ends a device login. Pass the signed-in user (`{ userId }`, from `verify`) when the tokenId comes
+   * from a request: a tokenId of another user is then a no-op.
+   */
+  revoke(tokenId: string, opts?: { userId?: string }): Promise<void>;
+  /**
+   * Ends the device login a refresh token belongs to (rotated or expired included): sign-out for an app
+   * whose access token has already expired. Returns whether the token was known.
+   */
+  revokeByRefreshToken(refreshToken: string): Promise<boolean>;
 };
 
 const ACCESS_PREFIX = 'uat_';
@@ -106,8 +118,8 @@ export function createAppTokens(opts: AppTokensOptions): AppTokens {
     return { record, issued: { accessToken, refreshToken, tokenId, expiresAt } };
   }
 
-  async function revokeFamily(tokenId: string): Promise<void> {
-    const hit = await store.revokeFamily(tokenId, now().toISOString());
+  async function revokeFamily(tokenId: string, userId?: string): Promise<void> {
+    const hit = await store.revokeFamily(tokenId, now().toISOString(), userId);
     if (hit) await opts.onRevoke?.({ tokenId, userId: hit.userId });
   }
 
@@ -143,7 +155,15 @@ export function createAppTokens(opts: AppTokensOptions): AppTokens {
       return issued;
     },
 
-    revoke: revokeFamily,
+    revoke: (tokenId, o) => revokeFamily(tokenId, o?.userId),
+
+    async revokeByRefreshToken(refreshToken) {
+      if (!refreshToken.startsWith(REFRESH_PREFIX)) return false;
+      const r = await store.getByRefreshHash(await sha256Hex(refreshToken));
+      if (!r) return false;
+      await revokeFamily(r.tokenId, r.userId);
+      return true;
+    },
   };
 }
 
@@ -168,7 +188,8 @@ export function memoryAppTokenStore(): AppTokenStore & { dump(): AppTokenRecord[
       rows.set(next.id, { ...next });
       return true;
     },
-    async revokeFamily(tokenId, at) {
+    async revokeFamily(tokenId, at, owner) {
+      if (owner !== undefined && [...rows.values()].some((r) => r.tokenId === tokenId && r.userId !== owner)) return null;
       let userId: string | null = null;
       for (const r of rows.values()) {
         if (r.tokenId !== tokenId || r.revokedAt) continue;

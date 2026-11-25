@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { checkWebEntry } from '../scripts/web-entry-check.mjs';
+import { WEB_ENTRIES, checkWebEntry } from '../scripts/web-entry-check.mjs';
 
 async function offences(code: string): Promise<string[]> {
   const dir = await mkdtemp(join(tmpdir(), 'web-entry-'));
@@ -26,6 +28,7 @@ describe('web-entry check', () => {
     ['pg import', 'import "pg";', /pg/],
     ['pglite import', 'import "@electric-sql/pglite";', /pglite/],
     ['ws import', 'import "ws";', /ws/],
+    ['ioredis import', 'import "ioredis";', /ioredis/],
   ])('fails on %s', async (_n, code, re) => {
     const found = await offences(code);
     expect(found.length).toBeGreaterThan(0);
@@ -34,11 +37,31 @@ describe('web-entry check', () => {
 });
 
 describe('web-entry check on the built hub entries', () => {
-  it('lists the s3 subpath next to the root entry', async () => {
-    const src = await readFile(new URL('../scripts/check-web-entry.mjs', import.meta.url), 'utf8');
-    expect(src).toContain("'dist/index.js'");
-    expect(src).toContain("'dist/s3.js'");
-    expect(src).toContain("'dist/push-expo.js'");
-    expect(src).toContain("'dist/app-tokens.js'");
+  it('checks the built file of every package.json export outside ./node', async () => {
+    const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')) as {
+      exports: Record<string, { import: string }>;
+    };
+    const web = Object.entries(pkg.exports)
+      .filter(([sub]) => sub !== './node' && !sub.startsWith('./node/'))
+      .map(([, e]) => e.import.replace(/^\.\//, ''));
+    expect([...WEB_ENTRIES].sort()).toEqual(web.sort());
+  });
+
+  it('check-web-entry.mjs exits 1 on an entry that breaks the rule and 0 on a clean one', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'web-entry-cli-'));
+    const bad = join(dir, 'bad.js');
+    const good = join(dir, 'good.js');
+    await writeFile(bad, 'import Redis from "ioredis"; export const x = [Redis, Buffer.from("a")];');
+    await writeFile(good, 'export const x = new TextEncoder().encode("a");');
+    const script = fileURLToPath(new URL('../scripts/check-web-entry.mjs', import.meta.url));
+    const run = (file: string) =>
+      new Promise<{ code: number | null; stderr: string }>((r) => {
+        const child = execFile(process.execPath, [script, file], (_e, _out, stderr) => r({ code: child.exitCode, stderr }));
+      });
+    const failed = await run(bad);
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toMatch(/forbidden package ioredis/);
+    expect(failed.stderr).toMatch(/Buffer/);
+    expect((await run(good)).code).toBe(0);
   });
 });

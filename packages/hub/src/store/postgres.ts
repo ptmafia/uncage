@@ -89,6 +89,8 @@ const toFile = (r: Row): FileRecord => ({
 
 /** ISO-8601 in UTC (`Z`): stored expiry timestamps are compared as text, so they must all share one form. */
 const utcIso = (s: string): string => new Date(s).toISOString();
+/** A push ticket taken for its receipt is due again this long after, unless it is deleted. */
+const PUSH_RETRY_MS = 5 * 60_000;
 /** Rows that expired more than a day before `expiresAt` (UTC ISO) are purged. */
 const purgeBefore = (expiresAt: string): string => new Date(Date.parse(expiresAt) - 86_400_000).toISOString();
 
@@ -597,6 +599,66 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
       const { rows } = await c.query(`DELETE FROM ${t.blobs} WHERE sha256 = $1 RETURNING 1`, [sha256]);
       return rows.length > 0;
     },
+    listStalePendingFiles: (before, limit) =>
+      all(
+        `SELECT * FROM ${t.files} WHERE state = 'pending' AND created_at < $1 ORDER BY created_at, id LIMIT $2`,
+        [before, limit],
+        toFile,
+      ),
+    async deleteFile(id) {
+      await c.query(`DELETE FROM ${t.runFiles} WHERE file_id = $1`, [id]);
+      const { rows } = await c.query(`DELETE FROM ${t.files} WHERE id = $1 RETURNING id`, [id]);
+      return rows.length > 0;
+    },
+
+    async markBlobOrphans(shas, at) {
+      // Sorted: two transactions recording shared hashes lock their rows in the same order.
+      for (const sha of [...new Set(shas)].sort()) {
+        await c.query(
+          `INSERT INTO ${t.blobOrphans} (sha256, created_at) VALUES ($1, $2)
+           ON CONFLICT (sha256) DO UPDATE SET created_at = EXCLUDED.created_at`,
+          [sha, at],
+        );
+      }
+    },
+    async dueBlobOrphans(before, limit) {
+      const { rows } = await c.query<{ sha256: unknown }>(
+        `SELECT sha256 FROM ${t.blobOrphans} WHERE created_at < $1 ORDER BY created_at, sha256 LIMIT $2`,
+        [before, limit],
+      );
+      return rows.map((r) => String(r.sha256));
+    },
+    async lockBlobOrphan(sha256, before) {
+      const { rows } = await c.query(`SELECT 1 FROM ${t.blobOrphans} WHERE sha256 = $1 AND created_at < $2 FOR UPDATE`, [sha256, before]);
+      return rows.length > 0;
+    },
+    async deleteBlobOrphan(sha256) {
+      await c.query(`DELETE FROM ${t.blobOrphans} WHERE sha256 = $1`, [sha256]);
+    },
+
+    async putPushTickets(tickets, dueAt) {
+      for (const tk of tickets) {
+        await c.query(
+          `INSERT INTO ${t.pushReceipts} (ticket_id, token, sent_at, due_at) VALUES ($1, $2, $3, $4) ON CONFLICT (ticket_id) DO NOTHING`,
+          [tk.id, tk.token, tk.sentAt, dueAt],
+        );
+      }
+    },
+    takeDuePushTickets: (now, limit, retryAt) =>
+      all(
+        `UPDATE ${t.pushReceipts} SET due_at = $3
+         WHERE ticket_id IN (
+           SELECT ticket_id FROM ${t.pushReceipts} WHERE due_at <= $1 ORDER BY due_at, ticket_id LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         RETURNING ticket_id, token, sent_at`,
+        [now, limit, retryAt ?? new Date(Date.parse(now) + PUSH_RETRY_MS).toISOString()],
+        (r) => ({ id: String(r.ticket_id), token: String(r.token), sentAt: String(r.sent_at) }),
+      ),
+    async deletePushTickets(ids) {
+      if (ids.length === 0) return;
+      await c.query(`DELETE FROM ${t.pushReceipts} WHERE ticket_id = ANY($1::text[])`, [ids]);
+    },
+
     async attachRunFiles(runId, fileIds) {
       for (const fileId of fileIds) {
         await c.query(`INSERT INTO ${t.runFiles} (run_id, file_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [runId, fileId]);

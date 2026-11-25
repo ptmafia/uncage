@@ -95,7 +95,14 @@ function helloRuntimes(raw: unknown[]): RuntimeView[] {
   const out: RuntimeView[] = [];
   for (const r of raw.slice(0, MAX_HELLO_RUNTIMES)) {
     const parsed = RuntimeViewSchema.safeParse(r);
-    if (parsed.success) out.push(parsed.data as RuntimeView);
+    if (!parsed.success) continue;
+    const view: Record<string, unknown> = { ...parsed.data };
+    // Shown to the user as is: no control or bidi characters, bounded.
+    for (const k of ['id', 'displayName', 'version', 'login', 'reason', 'hint', 'isolation']) {
+      const v = view[k];
+      if (typeof v === 'string') view[k] = displayText(v, MAX_HELLO_FIELD_CHARS);
+    }
+    out.push(view as RuntimeView);
   }
   return out;
 }

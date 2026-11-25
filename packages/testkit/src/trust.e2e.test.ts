@@ -119,12 +119,12 @@ describe('trust end to end', () => {
     ]);
   });
 
-  it('startRun above maxPermission is refused grant_denied', async () => {
+  it('startRun above maxPermission is refused: policy_denied by the hub, grant_denied by the agent', async () => {
     const { h, rt } = await harness({ ...BASE, maxPermission: 'write' });
     const sessionId = await h.browser.createSession('fake');
     // The hub's precheck (display only) refuses it first.
     const refused = await h.browser.startRun({ sessionId, prompt: 'go', permission: 'grant' }).catch((e: unknown) => e);
-    expect(refused).toMatchObject({ status: 403, body: { code: 'grant_denied' } });
+    expect(refused).toMatchObject({ status: 403, body: { code: 'policy_denied' } });
     // A hub that skips the precheck (compromised or buggy) still cannot widen the run: the agent decides (I4).
     await h.hub.store.tx((t) =>
       t.appendCommand(h.machineId, {

@@ -337,29 +337,29 @@ describe('agent files', () => {
   });
 });
 
-describe('external blob store', () => {
-  /** A BlobStore outside the database (like S3): it must never be called inside a transaction. */
-  function externalBlobs(): BlobStore & { map: Map<string, Uint8Array> } {
-    const map = new Map<string, Uint8Array>();
-    return {
-      map,
-      async put(bytes) {
-        const sha256 = await sha256Hex(bytes);
-        map.set(sha256, Uint8Array.from(bytes));
-        return { sha256, bytes: bytes.byteLength };
-      },
-      async get(s) {
-        return map.get(s) ?? null;
-      },
-      async has(s) {
-        return map.has(s);
-      },
-      async delete(s) {
-        map.delete(s);
-      },
-    };
-  }
+/** A BlobStore outside the database (like S3): it must never be called inside a transaction. */
+function externalBlobs(): BlobStore & { map: Map<string, Uint8Array> } {
+  const map = new Map<string, Uint8Array>();
+  return {
+    map,
+    async put(bytes) {
+      const sha256 = await sha256Hex(bytes);
+      map.set(sha256, Uint8Array.from(bytes));
+      return { sha256, bytes: bytes.byteLength };
+    },
+    async get(s) {
+      return map.get(s) ?? null;
+    },
+    async has(s) {
+      return map.has(s);
+    },
+    async delete(s) {
+      map.delete(s);
+    },
+  };
+}
 
+describe('external blob store', () => {
   it('uploads, chunks and downloads go through the override; its blobs are never deleted inline', async () => {
     const blobs = externalBlobs();
     await reset({ blobs });
@@ -402,5 +402,174 @@ describe('external blob store', () => {
     expect(await store.blobs.has(sha(chunk))).toBe(true);
     expect(await store.blobs.has(sha(new Uint8Array([4])))).toBe(false);
     expect((await browserGet(`/api/files/${up.json.file!.id}`)).status).toBe(200);
+  });
+});
+
+describe('sweep', () => {
+  const HOUR = 3_600_000;
+  const at = (ms: number) => new Date(NOW.getTime() + ms);
+  /** Announces agent file `id` (2 chunks) and uploads chunk 0 only: an upload that never completes. */
+  const unfinished = async (id: string, fill: number) => {
+    const bytes = new Uint8Array(FILE_CHUNK_BYTES + 2).fill(fill);
+    const c = await agentJson('POST', '/agent/files', { fileId: id, sessionId: 's1', name: `${id}.bin`, mediaType: 'text/plain', bytes: bytes.length, sha256: sha(bytes), chunks: 2 });
+    expect(c.status).toBe(201);
+    expect((await agent('PUT', `/agent/files/${id}/chunks/0`, bytes.subarray(0, FILE_CHUNK_BYTES))).status).toBe(204);
+    return { bytes, chunk0: sha(bytes.subarray(0, FILE_CHUNK_BYTES)) };
+  };
+
+  it('sweep removes pending files older than grace and keeps newer', async () => {
+    const old = await unfinished('fold', 1);
+    // A pending file created 20 h later than the first.
+    await store.tx((t) =>
+      t.insertFile({
+        id: 'fnew', sessionId: 's1', userId: 'u1', runId: null, machineId: 'm1', name: 'n', mediaType: 'text/plain', bytes: 1,
+        sha256: 'b'.repeat(64), state: 'pending', origin: 'agent', chunks: 1, idempotencyKey: null, createdAt: at(20 * HOUR).toISOString(),
+      }),
+    );
+    const done = (await upload('s1', enc('ready file'), { name: 'r.txt' })).json.file!;
+    expect(await hub.sweep({ now: at(23 * HOUR) })).toEqual({ pendingFiles: 0, orphanBlobs: 0 });
+    expect(await store.tx((t) => t.getFile('fold'))).not.toBeNull();
+    expect(await hub.sweep({ now: at(25 * HOUR) })).toEqual({ pendingFiles: 1, orphanBlobs: 0 });
+    expect(await store.tx((t) => t.getFile('fold'))).toBeNull();
+    expect(await store.tx((t) => t.fileChunks('fold'))).toEqual([]);
+    expect(await store.blobs.has(old.chunk0)).toBe(false);
+    expect(await store.tx((t) => t.getFile('fnew'))).not.toBeNull();
+    expect((await store.tx((t) => t.getFile(done.id)))?.state).toBe('ready');
+    // A shorter grace is honoured; the swept file can no longer be completed.
+    expect(await hub.sweep({ now: at(25 * HOUR), graceMs: 4 * HOUR })).toEqual({ pendingFiles: 1, orphanBlobs: 0 });
+    expect((await agentJson('POST', '/agent/files/fold/complete')).status).toBe(404);
+    await expect(hub.sweep({ graceMs: -1 })).rejects.toThrow(/graceMs/);
+  });
+
+  it('a chunk blob still used by another file survives the sweep of a pending file', async () => {
+    const old = await unfinished('fold', 2);
+    await upload('s1', new Uint8Array(FILE_CHUNK_BYTES).fill(2), { name: 'same.bin' });
+    expect((await hub.sweep({ now: at(25 * HOUR) })).pendingFiles).toBe(1);
+    expect(await store.blobs.has(old.chunk0)).toBe(true);
+  });
+
+  it('sweep deletes an orphan S3 blob only when unreferenced after grace', async () => {
+    const blobs = externalBlobs();
+    await reset({ blobs });
+    const hello = (await upload('s1', enc('hello'), { name: 'h.txt' })).json.file!;
+    const bytes = new Uint8Array(FILE_CHUNK_BYTES + 3).fill(9);
+    const parts = [bytes.subarray(0, FILE_CHUNK_BYTES), bytes.subarray(FILE_CHUNK_BYTES)];
+    await agentJson('POST', '/agent/files', { fileId: 'fx', sessionId: 's1', name: 'x', mediaType: 'text/plain', bytes: bytes.length, sha256: sha(bytes), chunks: 2 });
+    await agent('PUT', '/agent/files/fx/chunks/0', parts[0]);
+    await agent('PUT', '/agent/files/fx/chunks/1', parts[1]);
+    expect((await agentJson('POST', '/agent/files/fx/complete')).status).toBe(200);
+    const all = [sha(enc('hello')), sha(bytes), sha(parts[0]!), sha(parts[1]!)];
+    expect([...blobs.map.keys()].sort()).toEqual([...all].sort());
+    // Every external write was recorded as a candidate before it happened.
+    expect((await store.tx((t) => t.dueBlobOrphans(at(1).toISOString(), 100))).sort()).toEqual([...all].sort());
+
+    // Within the grace period nothing goes.
+    expect(await hub.sweep({ now: at(23 * HOUR) })).toEqual({ pendingFiles: 0, orphanBlobs: 0 });
+    expect(blobs.map.size).toBe(4);
+    // After it: the two chunk blobs nothing names are deleted; the files' blobs are kept and their
+    // candidates dropped.
+    expect(await hub.sweep({ now: at(25 * HOUR) })).toEqual({ pendingFiles: 0, orphanBlobs: 2 });
+    expect([...blobs.map.keys()].sort()).toEqual([sha(enc('hello')), sha(bytes)].sort());
+    expect(await store.tx((t) => t.dueBlobOrphans(at(100 * HOUR).toISOString(), 100))).toEqual([]);
+
+    // Deleting a file makes its blob a candidate: deleted by the first sweep past the grace period.
+    const del = await hub.handle(new Request(`${SITE}/uncage/api/files/${hello.id}`, { method: 'DELETE', headers: { 'x-user': 'u1' } }));
+    expect(del!.status).toBe(204);
+    expect(blobs.map.has(sha(enc('hello')))).toBe(true);
+    expect(await hub.sweep({ now: at(1 * HOUR) })).toEqual({ pendingFiles: 0, orphanBlobs: 0 });
+    expect(await hub.sweep({ now: at(25 * HOUR) })).toEqual({ pendingFiles: 0, orphanBlobs: 1 });
+    expect(blobs.map.has(sha(enc('hello')))).toBe(false);
+    expect(blobs.map.has(sha(bytes))).toBe(true);
+  });
+
+  it('a pending file swept with an external store leaves its chunk blobs to the orphan sweep', async () => {
+    const blobs = externalBlobs();
+    await reset({ blobs });
+    const old = await unfinished('fold', 3);
+    expect(blobs.map.has(old.chunk0)).toBe(true);
+    // The file goes now; its chunk blob is recorded at the sweep's time and deleted a grace period later.
+    expect(await hub.sweep({ now: at(25 * HOUR) })).toEqual({ pendingFiles: 1, orphanBlobs: 0 });
+    expect(blobs.map.has(old.chunk0)).toBe(true);
+    expect(await hub.sweep({ now: at(50 * HOUR) })).toEqual({ pendingFiles: 0, orphanBlobs: 1 });
+    expect(blobs.map.has(old.chunk0)).toBe(false);
+  });
+
+  it('a failed external delete is logged and retried by the next sweep', async () => {
+    const blobs = externalBlobs();
+    const warnings: string[] = [];
+    await reset({ blobs, logger: { warn: (m) => warnings.push(m) } });
+    await unfinished('fold', 4);
+    await hub.sweep({ now: at(25 * HOUR) });
+    const del = blobs.delete;
+    blobs.delete = async () => {
+      throw new Error('S3 delete failed: 500');
+    };
+    expect(await hub.sweep({ now: at(50 * HOUR) })).toEqual({ pendingFiles: 0, orphanBlobs: 0 });
+    expect(warnings).toContain('uncage hub: sweep could not delete an unused blob');
+    blobs.delete = del;
+    expect(await hub.sweep({ now: at(50 * HOUR) })).toEqual({ pendingFiles: 0, orphanBlobs: 1 });
+  });
+
+  it('a closed hub sweeps nothing', async () => {
+    await unfinished('fold', 5);
+    await hub.close();
+    expect(hub.closing.aborted).toBe(true);
+    expect(await hub.sweep({ now: at(25 * HOUR) })).toEqual({ pendingFiles: 0, orphanBlobs: 0 });
+    expect(await store.tx((t) => t.getFile('fold'))).not.toBeNull();
+  });
+});
+
+describe('file delete and edge cases', () => {
+  it('DELETE /api/files/:id: the owner only; the bytes go when nothing else names them', async () => {
+    const f = (await upload('s1', enc('to delete'), { name: 'd.txt' })).json.file!;
+    const twin = (await upload('s2', enc('shared'), { name: 'a.txt' })).json.file!;
+    const twin2 = (await upload('s1', enc('shared'), { name: 'b.txt' })).json.file!;
+    const del = async (id: string, user = 'u1') =>
+      (await hub.handle(new Request(`${SITE}/uncage/api/files/${id}`, { method: 'DELETE', headers: { 'x-user': user } })))!.status;
+    expect(await del(f.id, 'u2')).toBe(404);
+    expect(await (hub.handle(new Request(`${SITE}/uncage/api/files/${f.id}`, { method: 'DELETE' }))).then((r) => r!.status)).toBe(401);
+    expect(await del(f.id)).toBe(204);
+    expect(await del(f.id)).toBe(404);
+    expect((await browserGet(`/api/files/${f.id}`)).status).toBe(404);
+    expect(await store.blobs.has(f.sha256)).toBe(false);
+    expect(await del(twin.id)).toBe(204);
+    expect(await store.blobs.has(twin2.sha256)).toBe(true);
+    expect((await browserGet(`/api/files/${twin2.id}`)).status).toBe(200);
+  });
+
+  it('svg is never served inline, even when asked', async () => {
+    const f = (await upload('s1', enc('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'), { name: 'x.svg', type: 'image/svg+xml' })).json.file!;
+    const res = await browserGet(`/api/files/${f.id}?inline=1`);
+    expect(res.headers.get('content-disposition')).toMatch(/^attachment;/);
+    expect(res.headers.get('content-security-policy')).toBe('sandbox');
+    const png = (await upload('s1', new Uint8Array([137, 80]), { name: 'p.png', type: 'image/png' })).json.file!;
+    expect((await browserGet(`/api/files/${png.id}?inline=1`)).headers.get('content-disposition')).toMatch(/^inline;/);
+  });
+
+  it('a malformed x-uncage-filename is 400', async () => {
+    const r = await upload('s1', enc('x'), { headers: { 'x-uncage-filename': '%E0%A4%A' } });
+    expect([r.status, r.json.code]).toEqual([400, 'invalid_request']);
+  });
+
+  it('a chunk sent after complete changes nothing', async () => {
+    const one = enc('abc');
+    await agentJson('POST', '/agent/files', { fileId: 'fc', sessionId: 's1', name: 'c', mediaType: 'text/plain', bytes: 3, sha256: sha(one), chunks: 1 });
+    await agent('PUT', '/agent/files/fc/chunks/0', one);
+    expect((await agentJson('POST', '/agent/files/fc/complete')).status).toBe(200);
+    expect((await agent('PUT', '/agent/files/fc/chunks/0', enc('zzz'))).status).toBe(204);
+    expect(await store.tx((t) => t.fileChunks('fc'))).toEqual([]);
+    expect(await store.blobs.has(sha(enc('zzz')))).toBe(false);
+    const f = await store.tx((t) => t.getFile('fc'));
+    expect(f?.sha256).toBe(sha(one));
+  });
+
+  it('a startRun replay with other attachments is 409', async () => {
+    const a = (await upload('s1', enc('a'), { name: 'a.txt' })).json.file!;
+    const b = (await upload('s1', enc('b'), { name: 'b.txt' })).json.file!;
+    expect((await browserPost('/api/sessions/s1/runs', { prompt: 'p', idempotencyKey: 'k1', attachments: [a.id] })).status).toBe(202);
+    const other = await browserPost('/api/sessions/s1/runs', { prompt: 'p', idempotencyKey: 'k1', attachments: [b.id] });
+    expect([other.status, other.json.code]).toEqual([409, 'invalid_request']);
+    const none = await browserPost('/api/sessions/s1/runs', { prompt: 'p', idempotencyKey: 'k1' });
+    expect(none.status).toBe(409);
   });
 });

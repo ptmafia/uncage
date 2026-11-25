@@ -475,13 +475,13 @@ describe('manifest delivery and grant state', () => {
     expect((r.json.commands as Command[]).map((c) => c.op)).toEqual(['grantUpdate']);
   });
 
-  it('default run permission is capped by maxPermission; an explicit one above it is grant_denied', async () => {
+  it('default run permission is capped by maxPermission; an explicit one above it is policy_denied', async () => {
     const out = await paired();
     await store.tx((t) =>
       t.insertSession({ id: 's1', userId: 'u1', machineId: out.machineId, runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: new Date(T0).toISOString() }),
     );
     const denied = await send('POST', '/api/sessions/s1/runs', { user: 'u1', body: { prompt: 'hi', permission: 'write', idempotencyKey: 'k0' } });
-    expect([denied.status, denied.json.code]).toEqual([403, 'grant_denied']);
+    expect([denied.status, denied.json.code]).toEqual([403, 'policy_denied']);
     expect((await send('POST', '/api/sessions/s1/runs', { user: 'u1', body: { prompt: 'hi', idempotencyKey: 'k1' } })).status).toBe(202);
     const start = (await commandsOf(out.machineId)).find((c) => c.op === 'startRun')!;
     expect((start.args as { permission: string }).permission).toBe('read');

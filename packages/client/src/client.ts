@@ -133,8 +133,11 @@ const BACKOFF_BASE_MS = 500;
 const BACKOFF_MAX_MS = 30_000;
 /** No response headers within this → the attempt fails (a fetch that buffers the whole stream). */
 const CONNECT_TIMEOUT_MS = 15_000;
-/** No byte on an open stream within this (the hub pings every 15 s) → dropped. */
-const STREAM_IDLE_MS = 45_000;
+/**
+ * No byte on an open stream within this (the hub pings every 15 s) → dropped. Kept equal to
+ * `SSE_IDLE_TIMEOUT_MS` of @uncage/protocol (a test checks it; importing it would pull protocol code into the bundle). @internal
+ */
+export const STREAM_IDLE_MS = 45_000;
 /** A long-poll unanswered this long after its `wait` → dropped. */
 const POLL_GRACE_MS = 20_000;
 /** A stream that ends sooner than this with nothing new, or an empty poll answered sooner, is paced. */

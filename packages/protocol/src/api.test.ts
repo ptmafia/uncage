@@ -17,6 +17,8 @@ import {
   StartRunResponseSchema,
   UpdateSettingsRequestSchema,
   UpdateSettingsResponseSchema,
+  SSE_HEARTBEAT_MS,
+  SSE_IDLE_TIMEOUT_MS,
 } from './api.js';
 
 const AT = '2026-11-16T00:00:00.000Z';
@@ -129,5 +131,12 @@ describe('phase 5 additions', () => {
   it('UpdateSettingsRequest accepts null to clear model', () => {
     expect(UpdateSettingsRequestSchema.safeParse({ settings: { model: null, effort: 'high', other: 1 } }).success).toBe(true);
     expect(UpdateSettingsResponseSchema.safeParse({ session }).success).toBe(true);
+  });
+});
+
+describe('SSE timing', () => {
+  it('the client watchdog is at least twice the hub heartbeat', () => {
+    expect(SSE_HEARTBEAT_MS).toBeGreaterThan(0);
+    expect(SSE_HEARTBEAT_MS).toBeLessThanOrEqual(SSE_IDLE_TIMEOUT_MS / 2);
   });
 });

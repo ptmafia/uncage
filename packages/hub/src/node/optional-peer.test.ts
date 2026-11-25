@@ -36,3 +36,20 @@ describe('@uncage/hub/node without the optional ws peer', () => {
     await expect(node.attachWebSocket(hub, createServer())).rejects.toThrow(/"ws"/);
   });
 });
+
+describe('@uncage/hub/node without the optional ioredis peer', () => {
+  afterEach(() => {
+    vi.doUnmock('ioredis');
+    vi.resetModules();
+  });
+
+  it('loads; only redisBus({ url }) fails, with the install hint', async () => {
+    vi.resetModules();
+    vi.doMock('ioredis', () => {
+      throw new Error("Cannot find package 'ioredis'");
+    });
+    const node = await import('./index.js');
+    expect(typeof node.redisBus).toBe('function');
+    await expect(node.redisBus({ url: 'redis://127.0.0.1:1' })).rejects.toThrow(/optional peer dependency "ioredis" \(>=5\): install it/);
+  });
+});

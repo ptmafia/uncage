@@ -16,6 +16,14 @@ import { ProtocolRangeSchema, VersionSchema, type ProtocolRange, type ProtocolVe
 const Seq = z.number().int().nonnegative();
 
 /** Most reports the hub accepts in one POST or frame. */
+/** The hub writes an SSE comment at least this often on an open event stream. */
+export const SSE_HEARTBEAT_MS = 15_000;
+/**
+ * A client drops an event stream that sent no byte for this long. At least twice the heartbeat, so one
+ * late or lost heartbeat never drops a healthy stream.
+ */
+export const SSE_IDLE_TIMEOUT_MS = 45_000;
+
 export const MAX_REPORTS = 1000;
 /** Largest report body (bytes) the hub accepts. */
 export const MAX_REPORTS_BODY_BYTES = 4 * 1024 * 1024;

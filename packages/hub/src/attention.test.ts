@@ -95,4 +95,34 @@ describe('onAttention', () => {
     expect(warnings.join()).toContain('onAttention failed');
     expect(await store.tx((t) => t.getReportCursor('m1'))).toBe(1);
   });
+
+  it('a run failure reported over the WebSocket channel fires one attention', async () => {
+    const seen: Attention[] = [];
+    await setup({ onAttention: (a) => void seen.push(a) });
+    const ch = await hub.agentChannel(new Request('https://site.test/uncage/agent/ws', { headers: { authorization: 'Bearer tok' } }));
+    if (ch instanceof Response) throw new Error(`expected a channel, got ${ch.status}`);
+    const V = [1, 0];
+    const send = async (f: unknown) => JSON.parse((await ch.receive(JSON.stringify(f)))!) as Record<string, unknown>;
+    expect((await send({ v: V, t: 'hello', id: 'h1', protocol: { min: [1, 0], max: [1, 0] }, agentVersion: '1', name: 'n', os: 'o', runtimes: [] })).t).toBe('welcome');
+    const failed = { seq: 1, at: AT, kind: 'event', sessionId: 's1', type: 'run.failed', runId: 'r1', payload: { runId: 'r1', error: { code: 'internal', message: 'boom' } } };
+    expect(await send({ v: V, t: 'reports', id: 'r1', from: 0, reports: [failed] })).toMatchObject({ t: 'ack', cursor: 1 });
+    // The same report again (a resend after a reconnect) fires nothing more.
+    await send({ v: V, t: 'reports', id: 'r2', from: 0, reports: [failed] });
+    await hub.idle();
+    expect(seen).toEqual([{ kind: 'run.failed', userId: 'u1', sessionId: 's1', runId: 'r1', deepLink: '/sessions/s1' }]);
+  });
+
+  it('a startRun the agent refused (failQueuedRun) fires one run.failed attention', async () => {
+    const seen: Attention[] = [];
+    await setup({ onAttention: (a) => void seen.push(a) });
+    await store.tx(async (t) => {
+      await t.insertRun({ id: 'rq', sessionId: 's1', state: 'queued', createdAt: AT, tools: [] });
+      await t.appendCommand('m1', { id: 'sr1', op: 'startRun', args: { sessionId: 's1', runId: 'rq' }, at: AT });
+    });
+    const refused = { kind: 'commandResult', commandId: 'sr1', ok: false, error: { code: 'grant_denied', message: 'no' } };
+    await report(refused);
+    await report(refused);
+    expect(seen).toEqual([{ kind: 'run.failed', userId: 'u1', sessionId: 's1', runId: 'rq', deepLink: '/sessions/s1' }]);
+    expect((await store.tx((t) => t.getRun('rq')))?.state).toBe('failed');
+  });
 });

@@ -2,7 +2,7 @@
  * Web-entry analysis, importable for tests. `checkWebEntry(entry)` bundles `entry` the way a
  * workerd/browser bundler would and returns the list of offences (empty = Web-standard only):
  * `node:` imports and bare built-ins, `Buffer` / `process` / `require` globals (bare or via
- * `globalThis.`), and any import of `pg`, `@electric-sql/pglite` or `ws`.
+ * `globalThis.`), and any import of `pg`, `@electric-sql/pglite`, `ws` or `ioredis`.
  */
 import { builtinModules } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -12,8 +12,11 @@ import { build } from 'esbuild';
 const pkgDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const builtins = new Set(builtinModules.flatMap((m) => [m, `node:${m}`]));
 const isBuiltin = (p) => p.startsWith('node:') || builtins.has(p) || builtins.has(p.split('/')[0]);
-const FORBIDDEN = ['pg', '@electric-sql/pglite', 'ws'];
+const FORBIDDEN = ['pg', '@electric-sql/pglite', 'ws', 'ioredis'];
 const isForbidden = (p) => FORBIDDEN.some((f) => p === f || p.startsWith(`${f}/`));
+
+/** Built files of every entry outside `/node` (a test checks this against package.json `exports`); add new subpaths here. */
+export const WEB_ENTRIES = ['dist/index.js', 'dist/s3.js', 'dist/push-expo.js', 'dist/app-tokens.js'];
 
 const NODE_GLOBALS = ['Buffer', 'process', 'require'];
 const marker = (g) => `__uncage_node_global_${g}__`;

@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import type { Hub } from '../hub.js';
 import { silentLogger, type HubLogger } from '../logger.js';
 import { nodeRequestHeaders, nodeRequestUrl } from './request.js';
+import { startSweeping } from './sweeper.js';
 
 /** A Node (`node:http`, Express, Connect) request handler. */
 export type NodeHandler = (req: IncomingMessage, res: ServerResponse, next?: () => void) => void;
@@ -103,6 +104,11 @@ function preParsedBody(req: IncomingMessage): string | Uint8Array<ArrayBuffer> |
 export type NodeHandlerOptions = {
   /** Receives unexpected failures (answered 500, or the response is destroyed). Default: the hub's logger. */
   logger?: HubLogger;
+  /**
+   * How often to run `hub.sweep()` (pending uploads and unused S3 blobs past their grace period) on an
+   * unref'd timer that stops when the hub closes. Default 1 h; `false` turns it off (sweep yourself).
+   */
+  sweepIntervalMs?: number | false;
 };
 
 /**
@@ -112,13 +118,17 @@ export type NodeHandlerOptions = {
  * 404; its request body is left unread for the next handler. Paths under `basePath` are the hub's (an
  * unknown one answers the hub's 404), except the site pages the hub leaves alone (`handle` returns
  * null: they go to `next()` too). `/.well-known/uncage` is offered to the hub as well. Mount it before body parsers: a body a parser already
- * consumed is rebuilt from `req.body` as a fallback (parsed JSON is re-serialized).
+ * consumed is rebuilt from `req.body` as a fallback (parsed JSON is re-serialized). It also runs
+ * `hub.sweep()` hourly (option `sweepIntervalMs`).
  */
 export function toNodeHandler(
-  hub: Pick<Hub, 'handle' | 'basePath'> & Partial<Pick<Hub, 'logger'>>,
+  hub: Pick<Hub, 'handle' | 'basePath'> & Partial<Pick<Hub, 'logger' | 'sweep' | 'closing'>>,
   opts: NodeHandlerOptions = {},
 ): NodeHandler {
   const logger = opts.logger ?? hub.logger ?? silentLogger;
+  if (opts.sweepIntervalMs !== false && hub.sweep && hub.closing) {
+    startSweeping({ sweep: hub.sweep.bind(hub), closing: hub.closing }, { logger, ...(opts.sweepIntervalMs !== undefined ? { intervalMs: opts.sweepIntervalMs } : {}) });
+  }
   return (req, res, next) => {
     void handle(hub, req, res, logger, next);
   };
