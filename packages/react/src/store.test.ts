@@ -113,6 +113,22 @@ describe('composer', () => {
     expect(c).toMatchObject({ draft: '', attachments: [], sending: false, permission: 'read' });
   });
 
+  it('send caps the permission at the site maximum, as the composer shows it', async () => {
+    const f = fakeClient(); // the site allows at most `write`
+    const store = createUncageStore(f.client);
+    // Picked before the site's limits were known.
+    store.actions.setPermission('ses_1', 'grant');
+    store.actions.setDraft('ses_1', 'go');
+    await store.actions.loadSite();
+    expect(await store.actions.send('ses_1')).toBe(true);
+    expect(f.client.startRun).toHaveBeenCalledWith('ses_1', { prompt: 'go', permission: 'write' });
+    // Within the cap the choice goes as picked.
+    store.actions.setPermission('ses_1', 'read');
+    store.actions.setDraft('ses_1', 'again');
+    expect(await store.actions.send('ses_1')).toBe(true);
+    expect(f.client.startRun).toHaveBeenLastCalledWith('ses_1', { prompt: 'again', permission: 'read' });
+  });
+
   it('a failed upload blocks send until it is removed', async () => {
     const f = fakeClient();
     f.client.uploadFile.mockRejectedValueOnce(new UncageClientError({ code: 'file_too_large', message: 'too big', status: 413, terminal: true }));

@@ -8,10 +8,16 @@ import {
   type Subscription,
   type UncageClient,
 } from '@uncage/client';
-import { MAX_RUN_ATTACHMENTS } from '@uncage/protocol';
+import { MAX_RUN_ATTACHMENTS, RUN_PERMISSIONS } from '@uncage/protocol';
 import { alwaysVisible, memoryStorage, passthroughFiles, type StoreAdapters, type Uploadable } from './adapters.js';
 import { activeRun, applyEvent, emptySessionState, markApproval } from './apply-event.js';
 import { EMPTY_COMPOSER, type ComposerAttachment, type ComposerState, type SessionState, type StoreState } from './state.js';
+
+/** `p` capped at the site's `max` tier (unchanged while the site is not loaded yet). */
+function capPermission(p: RunPermission | undefined, max: RunPermission | undefined): RunPermission | undefined {
+  if (p === undefined || max === undefined) return p;
+  return RUN_PERMISSIONS.indexOf(p) > RUN_PERMISSIONS.indexOf(max) ? max : p;
+}
 
 /** Storage key of the last selected session id. */
 export const LAST_SESSION_KEY = 'uncage:lastSession';
@@ -477,7 +483,8 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
         );
       }
       const ids = atts.map((a) => a.file!.id);
-      const permission = composerOf(sessionId).permission;
+      // Capped at the site's maximum, the tier the composer shows (one picked before `/site` loaded may be above it).
+      const permission = capPermission(composerOf(sessionId).permission, state.site?.manifest.maxPermission);
       try {
         await client.startRun(sessionId, {
           prompt,
