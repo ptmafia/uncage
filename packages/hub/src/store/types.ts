@@ -272,6 +272,13 @@ export interface HubTx {
   deleteFileChunks(fileId: string): Promise<string[]>;
   /** True while a file (any state) or a file chunk names this hash: its blob must not be deleted. */
   blobReferenced(sha256: string): Promise<boolean>;
+  /**
+   * Deletes the default-table blob `sha256` when no file or chunk row names it; returns whether it was
+   * deleted. Locks the blob row first (`FOR UPDATE`) and checks references after the lock, so it
+   * serializes with a concurrent `HubTx.blobs.put` of the same bytes (which locks the row too): bytes a
+   * committed row names are never deleted. Not for an external `blobs` override.
+   */
+  dropBlobIfUnreferenced(sha256: string): Promise<boolean>;
   /** Records that the run was started with these files (re-attaching is a no-op). */
   attachRunFiles(runId: string, fileIds: string[]): Promise<void>;
   /** True when the file is attached to a run of a session on this machine. */

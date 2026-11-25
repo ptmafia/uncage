@@ -145,8 +145,21 @@ Without a report the hub accepts and the agent decides.
 Bytes live in a content-addressed `BlobStore`: by default a `bytea` table in the hub's database,
 written in the same transaction as the file row. `createHub({ blobs: createS3BlobStore(...) })` (from
 `@uncage/hub/s3`) keeps them in S3/R2/MinIO instead: bytes are written before the metadata
-transaction (an orphan after a failed one is harmless) and chunk blobs are deleted after
-`complete`. A blob is deleted only when no file or chunk still names its hash.
+transaction (an orphan after a failed one is harmless). Blobs are shared by hash across files and
+users. In the default table a blob is deleted (a replaced chunk, the chunks after `complete`, the
+bytes of a lost idempotent-upload race) only when no file or chunk still names its hash, checked
+under the blob's row lock: a put of the same bytes locks that row too, so a concurrent upload of
+identical bytes is never left pointing at deleted bytes. An external store cannot be locked that way,
+so the hub never deletes from it: unused chunk blobs stay there until a grace-period sweep (phase 6).
+
+Limits you own today:
+
+- **Quota and rate limits.** The hub has no per-user file quota and no file delete route yet. Rate
+  limit or quota `POST /api/sessions/:id/files` and the `/agent/files` routes at your edge. Files and
+  their bytes are kept until phase 6 adds deletion and a sweep of pending agent files.
+- **Memory.** A browser upload is buffered whole (up to `maxFileBytes`), and `complete` holds the
+  chunks plus their concatenation (about twice that). On Cloudflare Workers (128 MB per isolate) set
+  `maxFileBytes` to 8 MiB or less.
 
 ## Capabilities, pairing and revoke
 
@@ -239,6 +252,10 @@ createHub({ ...opts, onAttention: pusher.send });
 // every few minutes (cron): removes tokens Expo reports DeviceNotRegistered
 await pusher.pollReceipts();
 ```
+
+Store push tokens unique by token: when a device registers a token another user or login already
+has, move it (upsert by token). The token belongs to the device, so a sign-out that never reached
+your site would otherwise send the previous user's attentions to whoever signs in next.
 
 Pending receipt tickets live in the pusher's process memory (capped at 10 000, lost on restart), so call
 `pollReceipts` from the same instance that sends. `onError` reports Expo failures other than

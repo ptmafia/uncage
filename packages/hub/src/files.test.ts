@@ -360,7 +360,7 @@ describe('external blob store', () => {
     };
   }
 
-  it('uploads, chunks and downloads go through the override; chunk blobs are deleted after complete', async () => {
+  it('uploads, chunks and downloads go through the override; its blobs are never deleted inline', async () => {
     const blobs = externalBlobs();
     await reset({ blobs });
     const up = await upload('s1', enc('hello'), { name: 'h.txt' });
@@ -375,7 +375,19 @@ describe('external blob store', () => {
     await agent('PUT', '/agent/files/fx/chunks/0', bytes.subarray(0, FILE_CHUNK_BYTES));
     await agent('PUT', '/agent/files/fx/chunks/1', bytes.subarray(FILE_CHUNK_BYTES));
     expect((await agentJson('POST', '/agent/files/fx/complete')).status).toBe(200);
-    expect([...blobs.map.keys()].sort()).toEqual([sha(enc('hello')), sha(bytes)].sort());
+    // An external store cannot be locked against a concurrent upload of the same bytes, so the hub never
+    // deletes from it inline: the chunk blobs stay (orphans for a later sweep) and no byte can be lost.
+    expect([...blobs.map.keys()].sort()).toEqual(
+      [sha(enc('hello')), sha(bytes), sha(bytes.subarray(0, FILE_CHUNK_BYTES)), sha(bytes.subarray(FILE_CHUNK_BYTES))].sort(),
+    );
+    let deletes = 0;
+    blobs.delete = async () => void deletes++;
+    // A replaced chunk and a lost idempotent-upload race do not delete either.
+    await agentJson('POST', '/agent/files', { fileId: 'fz', sessionId: 's1', name: 'z', mediaType: 'text/plain', bytes: 3, sha256: sha(enc('abc')), chunks: 1 });
+    await agent('PUT', '/agent/files/fz/chunks/0', enc('xyz'));
+    await agent('PUT', '/agent/files/fz/chunks/0', enc('abc'));
+    expect((await agentJson('POST', '/agent/files/fz/complete')).status).toBe(200);
+    expect(deletes).toBe(0);
   });
 
   it('a chunk blob shared with another file is kept', async () => {

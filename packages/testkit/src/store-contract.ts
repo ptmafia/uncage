@@ -804,6 +804,60 @@ export function hubStoreContract(make: StoreFactory): void {
       expect(await store.tx((t) => t.blobReferenced(a))).toBe(false);
       expect(await store.tx((t) => t.deleteFileChunks('f1'))).toEqual([]);
     });
+    it('dropBlobIfUnreferenced deletes only a blob nothing names', async () => {
+      await seed();
+      const kept = await store.blobs.put(bytes('kept'));
+      const loose = await store.blobs.put(bytes('loose'));
+      await store.tx((t) => t.insertFile(fileFixture({ sha256: kept.sha256 })));
+      expect(await store.tx((t) => t.dropBlobIfUnreferenced(kept.sha256))).toBe(false);
+      expect(await store.blobs.has(kept.sha256)).toBe(true);
+      expect(await store.tx((t) => t.dropBlobIfUnreferenced(loose.sha256))).toBe(true);
+      expect(await store.blobs.has(loose.sha256)).toBe(false);
+      // Already gone: nothing to do.
+      expect(await store.tx((t) => t.dropBlobIfUnreferenced(loose.sha256))).toBe(false);
+    });
+    it('a blob put in an open transaction is never dropped as unreferenced before that transaction commits', async () => {
+      // Two requests share bytes by hash: B re-puts existing bytes (a no-op for the content) and then
+      // records a file naming them; A, meanwhile, drops the blob's last other reference. A must wait for
+      // B and then see B's row: the bytes must survive.
+      await seed();
+      const data = bytes('the same bytes in two uploads');
+      const { sha256 } = await store.blobs.put(data);
+      let putDone!: () => void;
+      const putSeen = new Promise<void>((r) => (putDone = r));
+      const b = store.tx(async (t) => {
+        await t.blobs.put(data);
+        putDone();
+        await new Promise((r) => setTimeout(r, 300));
+        await t.insertFile(fileFixture({ sha256, bytes: data.byteLength }));
+      });
+      await putSeen;
+      const a = store.tx((t) => t.dropBlobIfUnreferenced(sha256));
+      await b;
+      expect(await a).toBe(false);
+      expect(await store.blobs.has(sha256)).toBe(true);
+    });
+    it('a put that races a delete of the same blob waits for it and stores the bytes again', async () => {
+      await seed();
+      const data = bytes('deleted then uploaded again');
+      const { sha256 } = await store.blobs.put(data);
+      let dropped!: () => void;
+      const dropSeen = new Promise<void>((r) => (dropped = r));
+      const a = store.tx(async (t) => {
+        const gone = await t.dropBlobIfUnreferenced(sha256);
+        dropped();
+        await new Promise((r) => setTimeout(r, 300));
+        return gone;
+      });
+      await dropSeen;
+      const b = store.tx(async (t) => {
+        await t.blobs.put(data);
+        await t.insertFile(fileFixture({ sha256, bytes: data.byteLength }));
+      });
+      expect(await a).toBe(true);
+      await b;
+      expect(Array.from((await store.blobs.get(sha256))!)).toEqual(Array.from(data));
+    });
     it('file state pending to ready is irreversible', async () => {
       await seed();
       await store.tx((t) => t.insertFile(fileFixture()));

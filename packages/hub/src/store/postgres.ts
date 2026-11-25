@@ -583,6 +583,20 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
       );
       return rows.length > 0;
     },
+    async dropBlobIfUnreferenced(sha256) {
+      // Lock first, then check: a concurrent put of the same bytes holds this row lock until it commits
+      // (`ON CONFLICT DO UPDATE` in `sqlBlobStore.put`), and under read committed the reference check
+      // below is a new statement, so it sees the rows that tx committed.
+      const { rows: held } = await c.query(`SELECT 1 FROM ${t.blobs} WHERE sha256 = $1 FOR UPDATE`, [sha256]);
+      if (held.length === 0) return false;
+      const { rows: refs } = await c.query(
+        `SELECT 1 FROM ${t.files} WHERE sha256 = $1 UNION ALL SELECT 1 FROM ${t.fileChunks} WHERE sha256 = $1 LIMIT 1`,
+        [sha256],
+      );
+      if (refs.length > 0) return false;
+      const { rows } = await c.query(`DELETE FROM ${t.blobs} WHERE sha256 = $1 RETURNING 1`, [sha256]);
+      return rows.length > 0;
+    },
     async attachRunFiles(runId, fileIds) {
       for (const fileId of fileIds) {
         await c.query(`INSERT INTO ${t.runFiles} (run_id, file_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, [runId, fileId]);

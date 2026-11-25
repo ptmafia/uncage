@@ -16,7 +16,7 @@ export type FileRoutesDeps = {
   /**
    * True when `blobs` is an override outside the database (e.g. S3): bytes are written before the
    * metadata transaction (content-addressed and idempotent; an orphan after a failed tx is acceptable)
-   * and deleted after it commits. Otherwise every blob write happens on `HubTx.blobs`, inside the tx.
+   * and never deleted inline (no row lock is possible there; unused ones wait for a sweep). Otherwise every blob write happens on `HubTx.blobs`, inside the tx.
    */
   external: boolean;
   maxFileBytes: number;
@@ -95,27 +95,23 @@ function fileResponse(f: FileRecord, bytes: Uint8Array, inline: boolean): Respon
  * HTTP routes for file bytes too.
  *
  * Blobs are shared by content hash: one is deleted only when no file or chunk row names it, checked
- * in the same transaction that dropped the last reference.
+ * under the blob's row lock in the transaction that dropped the last reference (an external store's
+ * blobs are not deleted inline).
  */
 export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: FileRoutesAuth): void {
   const { store, blobs, external, maxFileBytes, logger } = deps;
   const nowIso = () => deps.now().toISOString();
 
-  /** Inside a tx: of `shas`, those no row references any more; deleted here unless the store is external (then the caller deletes them after commit). */
-  const dropUnreferenced = async (t: HubTx, shas: string[]): Promise<string[]> => {
-    const gone: string[] = [];
-    for (const sha of new Set(shas)) {
-      if (await t.blobReferenced(sha)) continue;
-      if (external) gone.push(sha);
-      else await t.blobs.delete(sha);
-    }
-    return gone;
-  };
-  /** After commit: deletes blobs of an external store, logging (not failing) on error. */
-  const deleteAfterCommit = async (shas: string[]): Promise<void> => {
-    for (const sha of shas) {
-      await blobs.delete(sha).catch((e: unknown) => logger.warn('uncage hub: blob delete failed', { sha256: sha, error: String(e) }));
-    }
+  /**
+   * Inside a tx: deletes the blobs of `shas` that no file or chunk row names any more. Each is locked and
+   * re-checked first (`HubTx.dropBlobIfUnreferenced`), so a concurrent upload of the same bytes is never
+   * robbed of them. An external store (S3) cannot be locked that way, so its blobs are never deleted
+   * inline: an unused one stays as an orphan until a sweep removes it (a grace-period GC, phase 6).
+   * Sorted, so two transactions lock shared blobs in the same order.
+   */
+  const dropUnreferenced = async (t: HubTx, shas: string[]): Promise<void> => {
+    if (external) return;
+    for (const sha of [...new Set(shas)].sort()) await t.dropBlobIfUnreferenced(sha);
   };
 
   /** The bytes of a stored file; a missing blob is logged and answered as a missing file. */
@@ -175,13 +171,13 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
           idempotencyKey: key,
           createdAt: at,
         };
-        if ((await t.insertFile(record)) === 'inserted') return { file: record, created: true, gone: [] as string[] };
+        if ((await t.insertFile(record)) === 'inserted') return { file: record, created: true };
         // A concurrent upload with the same key won: answer its file, drop our bytes if nothing uses them.
         const existing = key !== null ? await t.findFileByIdempotencyKey(session.id, key) : null;
         if (!existing) throw new Error(`file insert conflict for ${id}`);
-        return { file: existing, created: false, gone: await dropUnreferenced(t, [put.sha256]) };
+        await dropUnreferenced(t, [put.sha256]);
+        return { file: existing, created: false };
       });
-      await deleteAfterCommit(out.gone);
       return json(out.created ? 201 : 200, { file: fileView(out.file) } satisfies UploadFileResponse);
     }),
   );
@@ -283,16 +279,15 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
         new HubHttpError(413, { code: 'invalid_request', message: `A chunk is at most ${FILE_CHUNK_BYTES} bytes` }),
       );
       const pre = external ? await blobs.put(bytes) : null;
-      const gone = await store.tx(async (t) => {
+      await store.tx(async (t) => {
         const cur = await t.getFile(f.id);
-        if (!cur || cur.state !== 'pending') return [];
+        if (!cur || cur.state !== 'pending') return;
         const put = pre ?? (await t.blobs.put(bytes));
         // A replay of the same chunk changes nothing; a different body replaces it (the old blob goes if unused).
         const prev = (await t.fileChunks(f.id)).find((c) => c.index === index);
         await t.putFileChunk(f.id, index, put.sha256);
-        return prev && prev.sha256 !== put.sha256 ? dropUnreferenced(t, [prev.sha256]) : [];
+        if (prev && prev.sha256 !== put.sha256) await dropUnreferenced(t, [prev.sha256]);
       });
-      await deleteAfterCommit(gone);
       return new Response(null, { status: 204 });
     }),
   );
@@ -331,14 +326,13 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
       if (external) await blobs.put(all);
       const out = await store.tx(async (t) => {
         const cur = await t.getFile(f.id);
-        if (!cur || cur.state !== 'pending') return { file: cur ?? f, gone: [] as string[] };
+        if (!cur || cur.state !== 'pending') return cur ?? f;
         if (!external) await t.blobs.put(all);
         await t.markFileReady(f.id);
-        const chunkShas = await t.deleteFileChunks(f.id);
-        return { file: { ...cur, state: 'ready' }, gone: await dropUnreferenced(t, chunkShas) };
+        await dropUnreferenced(t, await t.deleteFileChunks(f.id));
+        return { ...cur, state: 'ready' as const };
       });
-      await deleteAfterCommit(out.gone);
-      return json(200, { file: fileView(out.file) });
+      return json(200, { file: fileView(out) });
     }),
   );
 

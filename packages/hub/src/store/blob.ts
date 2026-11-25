@@ -34,8 +34,11 @@ export function sqlBlobStore(pool: Pick<SqlPool, 'query'>, t: Tables, now: () =>
   return {
     async put(bytes) {
       const sha256 = await sha256Hex(bytes);
+      // `DO UPDATE` (not `DO NOTHING`) so a put of existing bytes locks the row until its transaction
+      // ends: `HubTx.dropBlobIfUnreferenced` waits for it and then sees the row that names the bytes.
       await pool.query(
-        `INSERT INTO ${t.blobs} (sha256, bytes, size, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (sha256) DO NOTHING`,
+        `INSERT INTO ${t.blobs} (sha256, bytes, size, created_at) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (sha256) DO UPDATE SET sha256 = EXCLUDED.sha256`,
         [sha256, bytes, bytes.byteLength, now().toISOString()],
       );
       return { sha256, bytes: bytes.byteLength };

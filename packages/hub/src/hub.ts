@@ -90,7 +90,7 @@ export type HubOptions = HubAttentionOptions & {
   /**
    * Where file bytes live. Default: the store's own blob table (Postgres `bytea`, written inside the
    * metadata transaction); pass `createS3BlobStore(...)` for S3/R2 (bytes are written before the
-   * metadata transaction and unused chunk blobs deleted after it).
+   * metadata transaction and never deleted inline: unused chunk blobs wait for a sweep).
    */
   blobs?: BlobStore;
   /** Per-file size limit in bytes (uploads over it are refused 413 `file_too_large`). Default 25 MiB (`MAX_FILE_BYTES_DEFAULT`). */
