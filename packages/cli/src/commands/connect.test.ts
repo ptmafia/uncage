@@ -203,6 +203,17 @@ describe('uncage connect', () => {
     expect(opened).toEqual(['after 1 question(s)']);
     expect(notices).toEqual([expect.objectContaining({ ok: true, title: 'Connected to 127.0.0.1' })]);
     expect((await listSites(w.home)).map((s) => s.siteKey)).toEqual([key]);
+
+    // The same link again: "already connected" before any question.
+    const again = fakeTerminal({ tty: true });
+    const io2 = captureIo();
+    expect(await connectCommand(w.deps({ terminal: again, notify: async (n) => void notices.push(n) })).run(['--from-link', '--', link], io2)).toBe(4);
+    expect(again.questions).toEqual([]);
+    expect(io2.stderr.join('\n')).toContain('already connected');
+    // The handler's contract: only the link.
+    for (const extra of [['--ticket', '-'], ['--accept-grant', 'x'], ['--name', 'n'], ['--no-browser']]) {
+      await expect(connectCommand(w.deps()).run(['--from-link', ...extra, '--', link], captureIo())).rejects.toMatchObject({ exitCode: 2 });
+    }
   });
 
   it('--from-link: a cancel connects nothing and holds the domain back; a bad link exits 2', async () => {

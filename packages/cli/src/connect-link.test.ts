@@ -1,7 +1,9 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { siteIdentity } from '@uncage/agent';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { linkConfirmText } from './commands/connect.js';
 import { CANCEL_COOLDOWN_MS, inCooldown, parseConnectLink, recordCancel, relaunchHidden, rotateLog, takeLock } from './connect-link.js';
 
 let dir: string;
@@ -101,5 +103,18 @@ describe('uncage://connect links', () => {
     expect(relaunchHidden({ platform: 'win32', argv: ['node', 'bin.js', 'connect'], env: {}, spawn })).toBe(true);
     expect(relaunchHidden({ platform: 'win32', argv: ['node', 'bin.js', 'connect'], env: { UNCAGE_CONNECT_RELAUNCHED: '1' }, spawn })).toBe(false);
     expect(spawned).toEqual([['node', 'bin.js', 'connect']]);
+  });
+});
+
+describe('IDN sites', () => {
+  it('a Unicode host comes back as punycode and the confirmation warns about it', () => {
+    const parsed = parseConnectLink(link('https://аpple.com'), ['uncage']); // Cyrillic "а"
+    expect(parsed).toEqual({ origin: 'https://xn--pple-43d.com' });
+    if ('error' in parsed) throw new Error(parsed.error);
+    const identity = siteIdentity(parsed.origin, []);
+    expect(identity.warnings).toContain('idn');
+    const text = linkConfirmText(identity);
+    expect(text.title).toBe('Connect this computer to xn--pple-43d.com?');
+    expect(text.warnings.length).toBeGreaterThan(0);
   });
 });

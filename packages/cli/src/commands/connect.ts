@@ -135,7 +135,11 @@ export function connectCommand(d: CommandDeps = {}): Command {
         io.out(CONNECT_HELP);
         return EXIT.ok;
       }
-      if (values['from-link']) return connectFromLink(d, io, positionals);
+      if (values['from-link']) {
+        const other = (['ticket', 'accept-grant', 'name', 'no-browser'] as const).find((k) => values[k] !== undefined);
+        if (other) throw usageError(`--from-link takes only the uncage:// link, not --${other}.\n\n${CONNECT_HELP}`);
+        return connectFromLink(d, io, positionals);
+      }
       if (positionals.length !== 1) throw usageError(`uncage connect takes one site address.\n\n${CONNECT_HELP}`);
       const url = siteUrl(positionals[0]!);
       const acceptHash = parseAcceptHash(values['accept-grant']);
@@ -158,15 +162,18 @@ export function connectCommand(d: CommandDeps = {}): Command {
 type PairInput = { url: string; name: string; acceptHash: string | undefined; ticket?: string; noBrowser: boolean; showIdentity: boolean };
 type PairOutcome = { code: number; origin: string; status: 'connected' | 'pending' | 'declined' };
 
+/** This computer already has that site (listed, or its token is stored). */
+async function isBound(ctx: CliContext, key: string): Promise<boolean> {
+  return (await listSites(ctx.home)).some((s) => s.siteKey === key) || (await ctx.secrets.get(tokenAccount(key))) !== null;
+}
+
 /** Pairs with the site (loopback, or the ticket), asks for the grant, and links the running agent. */
 async function pair(d: CommandDeps, io: Io, ctx: CliContext, o: PairInput): Promise<PairOutcome> {
   const { url, name, ticket } = o;
   const origin = new URL(url).origin;
   const key = siteKeyOf(origin);
   // One account per site per computer (spec §6.5): refuse before anything is opened or asked.
-  if ((await listSites(ctx.home)).some((s) => s.siteKey === key) || (await ctx.secrets.get(tokenAccount(key))) !== null) {
-    throw alreadyBound(origin);
-  }
+  if (await isBound(ctx, key)) throw alreadyBound(origin);
   const platform = d.platform ?? process.platform;
   const env = d.env ?? process.env;
   const sandbox = await sandboxOf(d);
@@ -282,13 +289,26 @@ async function connectFromLink(d: CommandDeps, io: Io, positionals: string[]): P
     io.err(`Not connected: you cancelled ${domain} less than ${CANCEL_COOLDOWN_MS / 1000} s ago. Wait a moment and try again.`);
     return EXIT.error;
   }
+  // Already connected: say so before asking anything.
+  if (await isBound(ctx, key)) {
+    const e = alreadyBound(origin);
+    io.err(e.message);
+    await notify({ ok: false, domain, reason: e.message });
+    return e.exitCode;
+  }
+  // One link flow at a time, from the question until pairing ends.
   const lock = await takeLock(join(state, 'connect.lock'));
   if (!lock) {
     io.err('Not connected: another "uncage connect" is already asking on this computer.');
     return EXIT.error;
   }
-  let answer: ConfirmOutcome;
   try {
+    return await linkFlow();
+  } finally {
+    await lock.release();
+  }
+
+  async function linkFlow(): Promise<number> {
     const term = terminalOf(d);
     const isTTY = term.stdinIsTTY && term.stdoutIsTTY;
     const mode = await pickConfirmMode({ platform, env, isTTY, ...(d.findCommand && { findCommand: d.findCommand }) });
@@ -297,7 +317,7 @@ async function connectFromLink(d: CommandDeps, io: Io, positionals: string[]): P
       await notify({ ok: false, domain, reason: `No dialog could be shown. Run: uncage connect ${origin}` });
       return EXIT.error;
     }
-    answer = await confirmGrant({
+    const answer: ConfirmOutcome = await confirmGrant({
       text: linkConfirmText(identity),
       manifestHash: '',
       mode,
@@ -313,24 +333,22 @@ async function connectFromLink(d: CommandDeps, io: Io, positionals: string[]): P
       },
     });
     if (answer !== 'accepted') await recordCancel(cooldown, domain, now);
-  } finally {
-    await lock.release();
+    if (answer !== 'accepted') {
+      io.err(`Not connected to ${domain} (cancelled).`);
+      return EXIT.error;
+    }
+    const name = d.hostname || hostname();
+    let outcome: PairOutcome;
+    try {
+      if (ctx.secretWarning) io.err(ctx.secretWarning);
+      outcome = await pair(d, io, ctx, { url: origin, name, acceptHash: undefined, noBrowser: false, showIdentity: false });
+    } catch (e) {
+      await notify({ ok: false, domain, reason: errorMessage(e) });
+      throw e;
+    }
+    if (outcome.status === 'connected') await notify({ ok: true, domain });
+    else if (outcome.status === 'pending') await notify({ ok: false, domain, reason: `Its permissions are not accepted yet. Run: uncage sites accept ${origin}` });
+    else await notify({ ok: false, domain, reason: 'You did not allow its permissions.' });
+    return outcome.code;
   }
-  if (answer !== 'accepted') {
-    io.err(`Not connected to ${domain} (cancelled).`);
-    return EXIT.error;
-  }
-  const name = d.hostname || hostname();
-  let outcome: PairOutcome;
-  try {
-    if (ctx.secretWarning) io.err(ctx.secretWarning);
-    outcome = await pair(d, io, ctx, { url: origin, name, acceptHash: undefined, noBrowser: false, showIdentity: false });
-  } catch (e) {
-    await notify({ ok: false, domain, reason: errorMessage(e) });
-    throw e;
-  }
-  if (outcome.status === 'connected') await notify({ ok: true, domain });
-  else if (outcome.status === 'pending') await notify({ ok: false, domain, reason: `Its permissions are not accepted yet. Run: uncage sites accept ${origin}` });
-  else await notify({ ok: false, domain, reason: 'You did not allow its permissions.' });
-  return outcome.code;
 }

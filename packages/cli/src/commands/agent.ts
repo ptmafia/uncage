@@ -33,7 +33,7 @@ export function agentCommand(o: { serviceInstalled?: ServiceCheck } = {}): Comma
     async run(argv: string[], io: Io) {
       const { values, positionals } = parseArgs({
         args: argv,
-        options: { foreground: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+        options: { foreground: { type: 'boolean' }, service: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
         allowPositionals: true,
         strict: false,
       });
@@ -41,7 +41,7 @@ export function agentCommand(o: { serviceInstalled?: ServiceCheck } = {}): Comma
         io.out(AGENT_HELP);
         return 0;
       }
-      const unknown = Object.keys(values).filter((k) => k !== 'foreground' && k !== 'help');
+      const unknown = Object.keys(values).filter((k) => k !== 'foreground' && k !== 'service' && k !== 'help');
       if (positionals.length > 0 || unknown.length > 0) {
         throw usageError(`Unknown argument ${positionals[0] ?? `--${unknown[0]}`}.\n\n${AGENT_HELP}`);
       }
@@ -51,7 +51,8 @@ export function agentCommand(o: { serviceInstalled?: ServiceCheck } = {}): Comma
       }
       // D-17: before any state is opened, become a process with the minimal environment.
       const home = resolveHome();
-      await reexecDaemon({ home, config: await loadConfig(home) });
+      // --service (not in the help): set by the Windows scheduled task, whose launcher logs and restarts the agent.
+      await reexecDaemon({ home, config: await loadConfig(home), service: values.service === true });
       const ctx = await openContext({ home });
       return runDaemon({ ctx, foreground: true });
     },

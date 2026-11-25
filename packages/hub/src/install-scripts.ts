@@ -42,7 +42,8 @@ const INSTALL_SH = String.raw`#!/usr/bin/env bash
 # Uncage installer for macOS and Linux: connects this computer to @@SITE_LABEL@@.
 #
 #   curl -fsSL @@SCRIPT_URL@@ | bash
-#   curl -fsSL @@SCRIPT_URL@@ | UNCAGE_TICKET=<ticket> bash    # a computer without a browser
+#   read -rs UNCAGE_TICKET; export UNCAGE_TICKET; curl -fsSL @@SCRIPT_URL@@ | bash
+#       (a computer without a browser: paste the ticket; it stays out of your shell history)
 #
 # It checks Node.js (22.15 or newer; it tells you how to install it when it is missing), runs
 #   npm install -g @uncage/cli@@@CLI_VERSION@@
@@ -152,7 +153,8 @@ uncage_main "$@"
 const INSTALL_PS1 = String.raw`# Uncage installer for Windows: connects this computer to @@SITE_LABEL@@.
 #
 #   irm @@SCRIPT_URL@@ | iex
-#   $env:UNCAGE_TICKET = '<ticket>'; irm @@SCRIPT_URL@@ | iex     # a computer without a browser
+#   $env:UNCAGE_TICKET = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString 'Ticket')).Password; irm @@SCRIPT_URL@@ | iex
+#       (a computer without a browser: paste the ticket; it stays out of your history)
 #
 # It checks Node.js (22.15 or newer; it tells you how to install it when it is missing), runs
 #   npm install -g @uncage/cli@@@CLI_VERSION@@
@@ -189,9 +191,10 @@ const INSTALL_PS1 = String.raw`# Uncage installer for Windows: connects this com
       Stop-Uncage 'Node.js 22.15 or newer was not found.'
     }
     Write-Host ('Installing ' + $CliSpec + ' with npm...')
-    & npm install -g $CliSpec
+    # npm.cmd and uncage.cmd, never the .ps1 shims: the default execution policy blocks those.
+    & npm.cmd install -g $CliSpec
     if ($LASTEXITCODE -ne 0) { Stop-Uncage ('npm install -g ' + $CliSpec + ' failed (see above).') }
-    $Uncage = (Get-Command uncage -ErrorAction SilentlyContinue)
+    $Uncage = (Get-Command uncage.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
     if (-not $Uncage) { Stop-Uncage ('the uncage command was not found after installing ' + $CliSpec + '. Open a new terminal and run: uncage connect ' + $SiteOrigin) }
 
     if ($env:UNCAGE_TICKET) {
@@ -238,12 +241,15 @@ export function renderInstallScript(kind: InstallScriptKind, o: { origin: string
   const scriptUrl = o.scriptUrl.replace(/[^\x21-\x7e]/g, '');
   const template = kind === 'sh' ? INSTALL_SH : INSTALL_PS1;
   const quote = kind === 'sh' ? shQuote : psQuote;
-  return template
-    .replaceAll(kind === 'sh' ? '@@SITE_ORIGIN_SH@@' : '@@SITE_ORIGIN_PS@@', quote(origin))
-    .replaceAll(kind === 'sh' ? '@@CLI_SPEC_SH@@' : '@@CLI_SPEC_PS@@', quote(spec))
-    .replaceAll('@@CLI_VERSION@@', version)
-    .replaceAll('@@SITE_LABEL@@', label)
-    .replaceAll('@@SCRIPT_URL@@', scriptUrl);
+  const values: Record<string, string> = {
+    [kind === 'sh' ? '@@SITE_ORIGIN_SH@@' : '@@SITE_ORIGIN_PS@@']: quote(origin),
+    [kind === 'sh' ? '@@CLI_SPEC_SH@@' : '@@CLI_SPEC_PS@@']: quote(spec),
+    '@@CLI_VERSION@@': version,
+    '@@SITE_LABEL@@': label,
+    '@@SCRIPT_URL@@': scriptUrl,
+  };
+  // A function replacement: "$'", "$&", "$1" in a value stay literal (one pass, so a value is never re-scanned).
+  return template.replace(/@@[A-Z_]+@@/g, (m) => values[m] ?? m);
 }
 
 /** The HTTP response of an installer: text/plain, never cached (it names the current version). */

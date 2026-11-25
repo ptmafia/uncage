@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { agentLockHolder, defaultExec, type ExecFn } from '@uncage/agent';
 import { resolveHome } from '../context.js';
 import { CliError, EXIT, errorMessage, usageError, type Io } from '../output.js';
-import { agentService, serviceSpec, type AgentService, type ServiceStatus } from '../service/index.js';
+import { agentService, instanceId, serviceNames, serviceSpec, type AgentService, type ServiceStatus } from '../service/index.js';
 import { registerUrlHandler, unregisterUrlHandler, type RegisterResult } from '../service/url-handler.js';
 import type { Command } from './types.js';
 
@@ -24,7 +24,8 @@ The service runs "<node> <this CLI> agent --foreground" with the Node that runs 
 "uncage service install" again after changing Node or reinstalling the CLI (it replaces a unit whose
 paths differ and restarts it). macOS: launchd (~/Library/LaunchAgents/dev.uncage.agent.plist),
 Linux: systemd --user (~/.config/systemd/user/uncage-agent.service), Windows: the scheduled task
-"Uncage Agent", at logon. Logs: ~/.uncage/logs. Restarted when it crashes.
+"Uncage Agent", at logon. Logs: ~/.uncage/logs. Restarted when it crashes. "install" exits 1 when
+the agent has not started within 10 s (see the logs).
 
 With UNCAGE_HOME set, everything is named for that home (dev.uncage.agent.<id>, uncage-<id>://)
 so it never replaces your own install; on macOS its unit stays inside UNCAGE_HOME (it runs until
@@ -48,6 +49,10 @@ export type ServiceCommandDeps = {
   urlHandler?: { register: (spec: Awaited<ReturnType<typeof serviceSpec>>) => Promise<RegisterResult>; unregister: () => Promise<{ removed: boolean }> };
   /** How long start/restart wait to see the agent running (default 5 s). */
   waitMs?: number;
+  /** How long install waits for the service's agent to hold the agent lock (default 10 s). */
+  installWaitMs?: number;
+  /** The pid holding this home's agent lock (default `agentLockHolder`). */
+  lockHolder?: () => Promise<number | null>;
 };
 
 type Env = { env: NodeJS.ProcessEnv; platform: NodeJS.Platform; exec: ExecFn; home: string; osHome: string };
@@ -94,6 +99,24 @@ async function waitRunning(d: ServiceCommandDeps): Promise<ServiceStatus> {
   }
 }
 
+const lockHolderOf = (d: ServiceCommandDeps): (() => Promise<number | null>) => d.lockHolder ?? (() => agentLockHolder(envOf(d).home));
+
+/**
+ * After install: waits (default 10 s) until the service runs and its process holds the agent lock,
+ * i.e. the agent really started. `up: false` with the last status when it did not.
+ */
+async function waitAgentUp(d: ServiceCommandDeps): Promise<{ up: boolean; st: ServiceStatus }> {
+  const until = Date.now() + (d.installWaitMs ?? 10_000);
+  const holder = lockHolderOf(d);
+  for (;;) {
+    const st = await serviceStatus(d);
+    const pid = await holder();
+    if (st.running === true && pid !== null && (st.pid === null || st.pid === pid)) return { up: true, st: { ...st, pid } };
+    if (Date.now() >= until) return { up: false, st };
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
 export function serviceCommand(d: ServiceCommandDeps = {}): Command {
   return {
     name: 'service',
@@ -134,14 +157,17 @@ export function serviceCommand(d: ServiceCommandDeps = {}): Command {
             osHome: e.osHome,
           });
           const before = await svc.status();
-          const holder = await agentLockHolder(e.home);
+          const holder = await lockHolderOf(d)();
           let result;
           try {
             result = await svc.install(spec);
           } catch (err) {
             throw new CliError('service_install_failed', `Could not install the background agent: ${errorMessage(err)}`);
           }
-          const link = await handler.register(spec);
+          // The service is in place: a handler the OS refuses is a note, not a failed install.
+          const link = await handler.register(spec).catch(
+            (err: unknown): RegisterResult => ({ registered: false, scheme: serviceNames(instanceId(e.env, e.osHome)).urlScheme, location: '', notes: [`The uncage:// link handler was not registered: ${errorMessage(err)}`] }),
+          );
           const notes = [...result.notes, ...link.notes];
           if (holder !== null && !before.running) {
             notes.push(`An agent already runs outside the service (pid ${holder}); the service's agent takes over once you stop it.`);
@@ -152,14 +178,20 @@ export function serviceCommand(d: ServiceCommandDeps = {}): Command {
               : result.change === 'replaced'
                 ? `Replaced the background agent's unit (its paths differed) and restarted it: ${result.unitPath}`
                 : `Installed the background agent: ${result.unitPath}. It runs now and at every login.`;
-          const st = await waitRunning(d);
-          print({ action, change: result.change, unitPath: result.unitPath, running: st.running, pid: st.pid, urlHandler: link, notes }, [
+          const { up, st } = await waitAgentUp(d);
+          // An agent started outside the service keeps the lock: the service's agent cannot start yet (noted above).
+          const outside = !up && holder !== null && !before.running;
+          print({ action, change: result.change, unitPath: result.unitPath, running: up, pid: up ? st.pid : null, urlHandler: link, notes, ...(!up && { logsDir: spec.logsDir }) }, [
             head,
-            ...(st.running ? [`It is running${st.pid !== null ? ` (pid ${st.pid})` : ''}.`] : [`It is not running yet; see the logs in ${spec.logsDir}`]),
+            ...(up ? [`It is running (pid ${st.pid}).`] : []),
             link.registered ? `${link.scheme}:// links now open "uncage connect" (${link.location}).` : `${link.scheme}:// links are not handled here.`,
             ...notes,
           ]);
-          return EXIT.ok;
+          if (up || outside) return EXIT.ok;
+          io.err(
+            `The background agent is installed but did not start within ${Math.round((d.installWaitMs ?? 10_000) / 1000)} s. See the logs in ${spec.logsDir}, then: uncage service status`,
+          );
+          return EXIT.error;
         }
         case 'uninstall': {
           const svc = await serviceOf(d);

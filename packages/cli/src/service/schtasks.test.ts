@@ -1,8 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { ExecFn } from '@uncage/agent';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { serviceLauncherFiles } from '../daemon/launcher.js';
 import { agentService, NO_CUSTOM_HOME_TASK } from './index.js';
 import { TASK_NAME, conhostPath, parseTaskCsvStatus, parseTaskXml, schtasksService, taskXml, winQuote, winSplit } from './schtasks.js';
 import type { ServiceSpec } from './types.js';
@@ -31,9 +33,9 @@ describe('schtasks', () => {
     const xml = taskXml(spec, 'DESKTOP\\Jane Doe', 'C:\\Windows\\System32\\conhost.exe');
     const args = /<Arguments>([\s\S]*?)<\/Arguments>/.exec(xml)![1]!;
     expect(args).toBe(
-      '--headless "C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\Jane Doe\\AppData\\Roaming\\npm\\node_modules\\@uncage\\cli\\dist\\bin.js" agent --foreground',
+      '--headless "C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\Jane Doe\\AppData\\Roaming\\npm\\node_modules\\@uncage\\cli\\dist\\bin.js" agent --foreground --service',
     );
-    expect(winSplit(args)).toEqual(['--headless', spec.nodePath, spec.cliEntry, 'agent', '--foreground']);
+    expect(winSplit(args)).toEqual(['--headless', spec.nodePath, spec.cliEntry, 'agent', '--foreground', '--service']);
     expect(xml).toContain('<UserId>DESKTOP\\Jane Doe</UserId>');
     expect(xml).toContain('<LogonTrigger>');
     expect(parseTaskXml(xml)).toEqual(spec);
@@ -72,9 +74,26 @@ describe('schtasks', () => {
     expect(await s.status()).toMatchObject({ installed: true, running: true, pid: 555, unitPath: 'Uncage Agent', spec });
     expect((await s.install(spec)).change).toBe('unchanged');
     expect(await s.uninstall()).toEqual({ removed: true });
-    expect(calls.some((c) => /taskkill/.test(c[0]!) && c.includes('555'))).toBe(true);
+    // Only a node.exe with that pid is ended (a reused pid of another program is left alone).
+    expect(calls.find((c) => /taskkill/.test(c[0]!) && c.includes('PID eq 555'))!.slice(1)).toEqual(['/fi', 'PID eq 555', '/im', 'node.exe', '/t', '/f']);
     expect(await s.uninstall()).toEqual({ removed: false });
     expect(conhostPath(env)).toBe('C:\\Windows\\System32\\conhost.exe');
+  });
+
+  it('stopping the task ends the launcher named by its pid file, as node.exe only', async () => {
+    const calls: string[][] = [];
+    const exec: ExecFn = async (file, args) => {
+      calls.push([file, ...args]);
+      return { stdout: '"HostName","TaskName","Status"\r\n"PC","\\Uncage Agent","Running"\r\n', stderr: '' };
+    };
+    const { pidFile } = serviceLauncherFiles(home);
+    await mkdir(dirname(pidFile), { recursive: true });
+    await writeFile(pidFile, '777');
+    const s = schtasksService({ platform: 'win32', home, osHome: home, env: { SystemRoot: 'C:\\Windows' }, exec, lockHolder: async () => null });
+    expect(await s.stop()).toBe(true);
+    const kills = calls.filter((c) => /taskkill/.test(c[0]!)).map((c) => c.slice(1));
+    expect(kills).toEqual([['/fi', 'PID eq 777', '/im', 'node.exe', '/t', '/f']]);
+    expect(existsSync(pidFile)).toBe(false);
   });
 
   it('a custom UNCAGE_HOME has no Windows task (it could not carry UNCAGE_HOME)', async () => {

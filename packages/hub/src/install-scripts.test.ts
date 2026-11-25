@@ -110,6 +110,40 @@ describe('install scripts', () => {
     await expect(readFile(log, 'utf8')).rejects.toThrow();
   });
 
+  it('replacement patterns in a value stay literal', () => {
+    for (const origin of ["https://a$'b.test", 'https://a$&b.test', 'https://a$1b.test', 'https://a$`b.test', 'https://a$$b.test']) {
+      const s = sh(origin, '1.2.3');
+      expect(s, origin).toContain(`SITE_ORIGIN=${shQuote(origin)}\n`);
+      expect(s, origin).not.toMatch(/@@[A-Z_]+@@/);
+      // The template is unchanged around the value: same line count as for a plain origin.
+      expect(s.split('\n').length, origin).toBe(sh('https://ab.test', '1.2.3').split('\n').length);
+      const ps = renderInstallScript('ps1', { origin, scriptUrl: 'x' });
+      expect(ps, origin).toContain(`$SiteOrigin = ${psQuote(origin)}\n`);
+    }
+  });
+
+  posixOnly('install.sh fails without "Done" when the service does not start', async () => {
+    const { bin, log } = await fakes();
+    await writeFile(join(bin, 'uncage'), `#!/bin/sh\necho "uncage $*" >> '${log}'\ncase "$*" in "service install") exit 1 ;; esac\nexit 0\n`, { mode: 0o755 });
+    const r = await runSh(sh('https://app.example.com', '1.2.3'), { PATH: `${bin}:/usr/bin:/bin`, HOME: dir });
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('uncage service install failed');
+    expect(r.stdout).not.toContain('Done');
+  });
+
+  it('install.ps1 calls npm.cmd and uncage.cmd, never the .ps1 shims', () => {
+    const ps = renderInstallScript('ps1', { origin: 'https://app.example.com', version: '1.2.3', scriptUrl: 'x' });
+    expect(ps).toContain('& npm.cmd install -g $CliSpec');
+    expect(ps).toContain('Get-Command uncage.cmd -CommandType Application');
+    // Every npm / uncage invocation goes through an Application (.cmd), not a bare name PowerShell resolves to npm.ps1 / uncage.ps1.
+    expect(ps).not.toMatch(/&\s+npm\s/);
+    expect(ps).not.toMatch(/&\s+uncage\s/);
+    expect(ps).not.toMatch(/Get-Command\s+(npm|uncage)\s/);
+    expect(ps).not.toMatch(/\.ps1['"]?\s*(connect|service|install)/);
+    // The service step must succeed before "Done".
+    expect(ps.indexOf("Stop-Uncage 'uncage service install failed")).toBeLessThan(ps.indexOf("Write-Host ('Done:"));
+  });
+
   it('install.ps1 substitutes origin and version, pipes the ticket to stdin', () => {
     const ps = renderInstallScript('ps1', { origin: 'https://app.example.com', version: '1.2.3', scriptUrl: 'https://app.example.com/uncage/install.ps1' });
     expect(ps).toContain("$SiteOrigin = 'https://app.example.com'");

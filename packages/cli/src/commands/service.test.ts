@@ -34,6 +34,8 @@ function deps(lc: ReturnType<typeof fakeLaunchctl>, o: Partial<ServiceCommandDep
     execPath: process.execPath,
     argv1: entry,
     waitMs: 0,
+    installWaitMs: 0,
+    lockHolder: async () => (lc.loaded.size > 0 ? 4242 : null),
     urlHandler: {
       register: async () => ((handler.registered = true), { registered: true, scheme: 'uncage-x', location: '/app', notes: [] }),
       unregister: async () => {
@@ -109,6 +111,37 @@ describe('uncage service', () => {
     });
     await expect(run(d, 'install')).rejects.toMatchObject({ code: 'no_service_manager', message: expect.stringContaining('uncage agent --foreground') });
     expect((await run(d, 'uninstall')).code).toBe(0);
+  });
+
+  it('install exits non-zero with the logs folder when the agent does not start', async () => {
+    const lc = fakeLaunchctl();
+    const r = await run(deps(lc, { lockHolder: async () => null }), 'install', '--json');
+    expect(r.code).toBe(1);
+    expect(JSON.parse(r.out)).toMatchObject({ action: 'install', change: 'installed', running: false, pid: null, logsDir: join(home, '.uncage', 'logs') });
+    expect(r.err).toContain(`did not start within 0 s. See the logs in ${join(home, '.uncage', 'logs')}`);
+    await run(deps(lc), 'uninstall');
+    // An agent started outside the service holds the lock (pid 999, not the service's 4242).
+    const other = await run(deps(fakeLaunchctl(), { lockHolder: async () => 999 }), 'install');
+    expect(other.code).toBe(0); // an agent outside the service holds the lock: noted, not a failure
+    expect(other.out).toContain('An agent already runs outside the service (pid 999)');
+  });
+
+  it('a link handler the OS refuses is a note; the service stays installed', async () => {
+    const lc = fakeLaunchctl();
+    const r = await run(
+      deps(lc, {
+        urlHandler: {
+          register: async () => {
+            throw new Error('lsregister: permission denied');
+          },
+          unregister: async () => ({ removed: false }),
+        },
+      }),
+      'install',
+    );
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('The uncage:// link handler was not registered: lsregister: permission denied');
+    expect(lc.loaded.size).toBe(1);
   });
 
   it('refuses unknown actions', async () => {

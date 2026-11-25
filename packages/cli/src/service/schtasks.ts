@@ -3,10 +3,14 @@ import { userInfo } from 'node:os';
 import { join, win32 } from 'node:path';
 import { agentLockHolder } from '@uncage/agent';
 import { systemTool } from '@uncage/protocol/node';
+import { serviceLauncherFiles } from '../daemon/launcher.js';
 import { assertDefinitionValues, sameSpec } from './spec.js';
 import type { AgentService, ServiceDeps, ServiceSpec, ServiceStatus } from './types.js';
 
 export const TASK_NAME = 'Uncage Agent';
+
+/** Appended to the task's command: `uncage agent` runs as the service's launcher (logs, restarts). */
+const SERVICE_FLAG = '--service';
 
 /** `%SystemRoot%\System32\conhost.exe`, resolved (a task's command is not expanded reliably). */
 export function conhostPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -96,14 +100,17 @@ const tag = (text: string, name: string): string | undefined => {
  * The scheduled task, as a UTF-16 XML document for `schtasks /create /xml`: runs at `userId`'s logon
  * (LogonTrigger.UserId), as that user with an interactive token and least privilege (no UAC), one
  * instance, no time limit, restarted every minute when it fails to run (999 times), not stopped on
- * battery, hidden. Exec: `conhost.exe --headless "<node>" "<bin.js>" agent --foreground` (no console
- * window). A task has no environment of its own (the agent inherits the user's); the spec's env and
+ * battery, hidden. Exec: `conhost.exe --headless "<node>" "<bin.js>" agent --foreground --service` (no
+ * console window). `--service`: Node has no `process.execve` on Windows, so that process is a
+ * launcher (`runLauncher`) that starts the agent as a child with the minimal environment, writes its
+ * output to `<logsDir>\agent.log`, and starts it again 10 s after a non-zero exit (Task Scheduler's
+ * RestartOnFailure covers only a task that fails to launch). A task has no environment of its own (the agent inherits the user's); the spec's env and
  * logs folder are kept in `Documentation` so `parseTaskXml` can read the spec back.
  */
 export function taskXml(spec: ServiceSpec, userId: string, conhost: string = conhostPath()): string {
   assertDefinitionValues(spec, 'schtasks');
   if (/[\r\n]/.test(userId)) throw new Error('Cannot install the background agent: the Windows user name contains a line break.');
-  const args = ['--headless', spec.nodePath, spec.cliEntry, ...spec.args];
+  const args = ['--headless', spec.nodePath, spec.cliEntry, ...spec.args, SERVICE_FLAG];
   const doc = JSON.stringify({ uncage: 1, env: spec.env, logsDir: spec.logsDir });
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -168,6 +175,7 @@ export function parseTaskXml(text: string): ServiceSpec | null {
   if (/(^|\\)conhost(\.exe)?$/i.test(command) && argv[0] === '--headless') argv = argv.slice(1);
   else argv = [command, ...argv];
   if (argv.length < 2) return null;
+  if (argv[argv.length - 1] === SERVICE_FLAG) argv = argv.slice(0, -1);
   let doc: { env?: Record<string, string>; logsDir?: string } = {};
   try {
     doc = JSON.parse(tag(t, 'Documentation') ?? '{}') as typeof doc;
@@ -217,10 +225,18 @@ export function schtasksService(d: ServiceDeps): AgentService {
     const text = raw[0] === 0xff && raw[1] === 0xfe ? raw.subarray(2).toString('utf16le') : raw.toString('utf8');
     return parseTaskXml(text);
   };
+  const { pidFile } = serviceLauncherFiles(d.home);
+  // Only a node.exe with that pid (a stale pid file or lock may name a reused pid of another program).
+  const killNode = (pid: number) =>
+    d.exec(tool('taskkill'), ['/fi', `PID eq ${pid}`, '/im', 'node.exe', '/t', '/f']).catch(() => undefined);
   const end = async () => {
     await schtasks('/end', '/tn', TASK_NAME).catch(() => undefined);
+    // Ending the task stops only conhost: end the launcher (and with /t its agent), then any agent left.
+    const launcher = Number.parseInt((await readFile(pidFile, 'utf8').catch(() => '')).trim(), 10);
+    if (Number.isSafeInteger(launcher) && launcher > 0) await killNode(launcher);
     const pid = await holder();
-    if (pid !== null) await d.exec(tool('taskkill'), ['/pid', String(pid), '/t', '/f']).catch(() => undefined);
+    if (pid !== null) await killNode(pid);
+    await rm(pidFile, { force: true });
   };
 
   return {
