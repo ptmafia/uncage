@@ -106,6 +106,11 @@ With no computer on the account, the empty state is **Connect your computer**: t
 server, CI, WSL)?**, which opens the headless ticket flow. The header's computer menu has "Connect
 another computer…" (the same flow in a dialog).
 
+> `uncage connect` is the command of the 1.0 `uncage` CLI, which arrives in phase 6 of the rebuild
+> and is not released yet (the 0.x CLI cannot pair with a 1.0 site). Until then a computer pairs
+> through `connectLoopback` / `connectTicket` in `@uncage/agent`, as
+> [`examples/web-chat/e2e/stack.ts`](../../examples/web-chat/e2e/stack.ts) does.
+
 ```tsx
 import { ConnectHeadless, MachineList, PairPage } from '@uncage/react-ui';
 

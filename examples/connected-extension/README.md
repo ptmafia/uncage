@@ -18,7 +18,7 @@ permission for the site's origin plus `credentials: 'include'` send it, so the h
 the user already signed in on the site. Events arrive over SSE: the side panel is an ordinary
 extension page with a streaming `fetch` (the client falls back to long-poll on its own if a proxy
 buffers the stream). With no computer on the account the panel shows **Connect your computer**:
-pairing always happens on the computer (`uncage connect <site>`).
+pairing always happens on the computer (`uncage connect <site>`, a command of the 1.0 CLI that arrives in phase 6).
 
 ## Trust the extension on the hub
 

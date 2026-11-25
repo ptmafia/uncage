@@ -87,7 +87,7 @@ Read when Expo starts or EAS builds (`app.config.ts`):
 ## Run it
 
 1. Start a site with the routes above and a computer connected to it (`uncage connect <site>` on
-   the computer). With connected-demo (phase 6) on your Mac, start it on all interfaces
+   the computer, once the 1.0 CLI ships in phase 6). With connected-demo (phase 6) on your Mac, start it on all interfaces
    (`HOST=0.0.0.0`) so the phone can reach it.
 2. **Expo Go** (free, no build): chat, computers, approvals, pickers, photos, background and resume.
    No push (Expo Go has no remote push on Android since SDK 53; the app says so). `start:go` opens
