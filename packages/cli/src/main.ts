@@ -1,13 +1,15 @@
 import { activityCommand } from './commands/activity.js';
 import { agentCommand } from './commands/agent.js';
 import { connectCommand } from './commands/connect.js';
+import { doctorCommand } from './commands/doctor.js';
+import { runtimesCommand } from './commands/runtimes.js';
 import { sitesCommand } from './commands/sites.js';
 import type { Command } from './commands/types.js';
 import { versionCommand, versionOutput } from './commands/version.js';
 import { EXIT, processIo, reportError, type Io } from './output.js';
 
 /** Every command, in help order. */
-export const COMMANDS: Command[] = [connectCommand(), agentCommand(), sitesCommand(), activityCommand(), versionCommand];
+export const COMMANDS: Command[] = [connectCommand(), agentCommand(), sitesCommand(), activityCommand(), runtimesCommand(), doctorCommand(), versionCommand];
 
 export function helpText(commands: Command[] = COMMANDS): string {
   const width = Math.max(...commands.map((c) => c.name.length));

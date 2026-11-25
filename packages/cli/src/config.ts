@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { agentDir } from '@uncage/agent';
 import { z } from 'zod';
@@ -86,4 +87,22 @@ export async function loadConfig(home: string): Promise<CliConfig> {
   const parsed = CliConfigSchema.safeParse(raw);
   if (!parsed.success) throw new CliError('config_invalid', formatIssues(file, parsed.error));
   return parsed.data;
+}
+
+/**
+ * Writes `config` (validated) to `<home>/.uncage/config.json` (0600, atomically). Keys left at their
+ * defaults are written too.
+ */
+export async function saveConfig(home: string, config: CliConfig): Promise<void> {
+  const parsed = CliConfigSchema.parse(config);
+  const file = configFile(home);
+  await mkdir(agentDir(home), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 });
+    await rename(tmp, file);
+  } catch (e) {
+    await rm(tmp, { force: true });
+    throw e;
+  }
 }

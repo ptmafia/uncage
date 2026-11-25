@@ -5,7 +5,7 @@ import type { RuntimeMeta } from '@uncage/protocol';
 import type { AcpConfigEntry, CliConfig, ExtraRuntimeConfig } from './config.js';
 
 /** Resolves a bare module specifier from this CLI (its own and its optional dependencies). */
-function resolveFromCli(specifier: string): string {
+export function resolveFromCli(specifier: string): string {
   try {
     return import.meta.resolve(specifier);
   } catch (e) {
