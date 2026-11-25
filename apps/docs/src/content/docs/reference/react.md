@@ -7,7 +7,7 @@ description: "@uncage/react in Uncage 1.0: a headless store and hooks over @unca
 
 `@uncage/react` turns a session's event log into React state: the conversation as ordered items, the composer, approvals and the connection. It has no UI (that is `@uncage/react-ui`) and touches no `window`, `document` or React Native API itself; what differs between platforms comes in through adapters.
 
-```tsx
+```tsx nocheck
 import { UncageProvider, useSession, useComposer, useApprovals } from '@uncage/react';
 import { webAdapters } from '@uncage/react/web';
 

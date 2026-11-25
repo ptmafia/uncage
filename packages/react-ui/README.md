@@ -76,7 +76,7 @@ Restyle with the `--uncage-*` CSS variables; every class uses the `uc-` prefix.
   marked **not exact**. `Full access` asks for confirmation and shows a banner while chosen. The
   tier goes with the next run.
 - **Attach.** "+", drag and drop or paste. Files upload to the session at once (a chip with a
-  spinner, then the size; a red chip and a caption when the hub refused one, e.g. over its 25 MB
+  spinner, then the size; a red chip and a caption when the hub refused one, e.g. over its 25 MiB
   limit). At most 20 per message. An image-only runtime gets `accept="image/*"` and refuses other
   files with a caption; files over the runtime's `maxBytes` are refused before upload. A runtime
   that takes no attachments keeps "+" disabled with the reason ("Claude Code doesn't accept

@@ -517,6 +517,8 @@ Both examples are back in the workspace on the 1.0 client. Until a run on a real
 
 The site routes the Expo app signs in with (`/api/app/sign-in`, `/api/app/token/refresh`, `/api/app/token/revoke`, `/api/app/push-tokens`) are documented in its README as a contract; connected-demo implements them in phase 6. `expo export --platform web` does not apply: the app targets iOS and Android only (`app.json` `platforms`, no `react-native-web`).
 
+**Client transports** (`@uncage/client`, covered by its unit tests and the web-chat e2e, not by a device run): server-sent events over a `fetch` stream (`Accept: text/event-stream`, `Last-Event-ID`) first; JSON long-poll on the same endpoint (`?after=<seq>&wait=25`) when the platform has no streaming response body or SSE fails twice in a row; a stream the hub ends on schedule resumes at once from the cursor; 401/403/404 stop immediately (`failed`); network errors back off 0.5 s to 30 s and stop as `offline` after 10 in a row. React Native needs `fetch` from `expo/fetch` for SSE (without it the client long-polls). The Expo and extension rows above are the only places these transports would run on a device, and none has been run there yet.
+
 ## 1.0 clients (phase 5): browser end to end (`examples/web-chat`)
 
 The reference site (`examples/web-chat`: `@uncage/hub` on PGlite behind a Node server, a Vite + React UI with `@uncage/react-ui`) driven by Playwright in a real Chromium. Every test signs in as a fresh user and pairs a fresh agent home through the real loopback flow (the agent's `openBrowser` opens the pair page in a new tab, the test clicks **Connect this computer**, the grant is accepted by the manifest hash the site serves), then runs `@uncage/agent` with the real grant guard and `sandboxedRunEnvironment`.

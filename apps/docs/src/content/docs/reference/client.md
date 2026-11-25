@@ -7,7 +7,7 @@ description: "@uncage/client in Uncage 1.0: the hub's browser API from a web pag
 
 `@uncage/client` is the only transport your UI needs. It calls the hub's browser API under the hub's mount (`<baseUrl>/api/...`) and follows a session's event log. It uses only Web-standard APIs, so the same package runs in browsers, React Native (Hermes) and browser extensions.
 
-```ts
+```ts nocheck
 import { createUncageClient } from '@uncage/client';
 
 const client = createUncageClient({ baseUrl: '/uncage' }); // createHub({ basePath: '/uncage' })
