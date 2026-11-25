@@ -343,6 +343,16 @@ describe('createAgent: sites at runtime', () => {
     await expect(agent.addSite({ hubUrl: 'https://b.test/uncage', token: 't' })).rejects.toMatchObject({ code: 'stopped' });
   });
 
+  it('addSite replaces a link the hub revoked (a re-pair, review M2)', async () => {
+    const th = await startHub();
+    const { agent } = await agentWith(th, runtime(), [{ ...site, token: 'not-the-token' }]);
+    await agent.start();
+    await expect.poll(() => agent.status()[0]?.state, { timeout: 4000 }).toBe('revoked');
+    await agent.addSite(site);
+    expect(agent.status()).toHaveLength(1);
+    await expect.poll(() => agent.status()[0]?.state, { timeout: 4000 }).toBe('online');
+  });
+
   it('removeSite ends active runs incomplete and stops the link', async () => {
     const th = await startHub();
     const { agent, calls } = await agentWith(th, runtime({ hold: true }), [site]);
@@ -380,5 +390,46 @@ describe('createAgent: one guard from the grant store (review A12)', () => {
     expect(guard.status).toBeTypeOf('function');
     expect(guard.refresh).toBeTypeOf('function');
     expect(await made[0]!.guard.check('a.test', { kind: 'command', op: 'startRun', runtime: 'fake', permission: 'read' })).toMatchObject({ allow: false, code: 'grant_pending' });
+  });
+
+  it('the built guard allows the model hosts each loaded runtime declares (review B6, M3)', async () => {
+    const { GrantStore } = await import('./trust/grant-store.js');
+    const { loadSigningKey } = await import('./trust/signing.js');
+    const { fileSecretStore } = await import('./secrets/file.js');
+    const { manifestHash } = await import('@uncage/protocol');
+    const home = await mkdtemp(join(tmpdir(), 'uncage-agent-'));
+    const store = new GrantStore({ home, key: await loadSigningKey(fileSecretStore(home)) });
+    const manifest = {
+      version: 1 as const,
+      files: 'workspace' as const,
+      network: { allow: ['api.site.test'] },
+      shell: 'workspace' as const,
+      tools: [],
+      skills: [],
+      runtimes: ['modelrt'],
+      maxPermission: 'write' as const,
+    };
+    await store.save('a.test', { siteOrigin: 'https://a.test', manifest, manifestHash: await manifestHash(manifest), acceptedAt: new Date().toISOString() });
+    const base = scriptedRuntime('modelrt', async function* () {});
+    const rt = { ...base, meta: { ...base.meta, modelHosts: ['api.model.test'] } };
+    const agent = createAgent({
+      home,
+      sites: [{ hubUrl: 'https://a.test/uncage', token: 't' }],
+      runtimes: [{ id: 'modelrt', load: async () => rt }],
+      environment: defaultRunEnvironment({ home }),
+      grantStore: store,
+      fetch: async () => new Response('down', { status: 503 }),
+      logger: quiet,
+      link: { backoff: { minMs: 1000, maxMs: 2000 } },
+    });
+    closers.push(() => agent.stop());
+    await agent.start();
+    const ids = { sessionId: 's1', runId: 'r1' };
+    const net = (host: string, runtime = 'modelrt') => made[0]!.guard.check('a.test', { kind: 'runtimeAction', category: 'network', runtime, ...ids, target: { host } }, { origin: 'https://a.test' });
+    expect(await net('api.model.test')).toMatchObject({ allow: true });
+    expect(await net('api.site.test')).toMatchObject({ allow: true });
+    expect(await net('evil.test')).toMatchObject({ allow: false });
+    // Another runtime does not get this one's model hosts.
+    expect(await net('api.model.test', 'other')).toMatchObject({ allow: false });
   });
 });

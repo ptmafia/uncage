@@ -110,13 +110,16 @@ If the agent restarts while runs were active, each one is reported `run.incomple
 `stop()` resolves only after each run's runtime has ended (at most `STOP_WAIT_MS`, 7 s, per run,
 also for a run that already ended and whose backend still lingers) and its scratch dir is removed.
 
-`agent.start()` takes `<home>/.uncage/agent.lock` (`<pid> <process start time>`; one whose process is
-gone, or whose pid now belongs to a process started at another time, is taken over) and releases it
+`agent.start()` takes `<home>/.uncage/agent.lock` (`<pid> <process start time>`, plus on Linux
+`<boot id>/<start ticks>` from `/proc`, which a clock step does not move; one whose process is gone,
+or whose pid now belongs to another process, is taken over; a live pid whose identity cannot be
+compared reliably keeps the lock) and releases it
 on `stop()`. Only while holding it does each site link remove the run scratch dirs a crashed process
 left under `<home>/.uncage/sites/<siteKey>/runs/`, before it accepts any command; when another live
 agent holds the lock, nothing is swept. Taking over a stale lock is serialized by a second exclusive
 file (`agent.lock.takeover`), so of two processes that find the same stale lock exactly one ends up
-holding it. The same lock is exported for other processes that change a home's files:
+holding it. The lock and the guard are written to a temp file and hard-linked into place, so neither
+ever exists without its content. The same lock is exported for other processes that change a home's files:
 `takeAgentLock(home, logger?)` resolves its release, or null when another live agent holds it;
 `agentLockHolder(home)` is the live holder's pid, or null. `start()` also removes the bubblewrap
 socket dirs (`<tmpdir>/uncage-bw-<pid>-*`) of agent processes that are gone (`sweepSocketDirs`).

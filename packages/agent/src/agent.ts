@@ -89,7 +89,8 @@ export type Agent = {
   /**
    * Starts a link for a site connected while the agent runs (another process paired it). Before
    * `start()` the site is only added (started with the others). Rejects with code `already_running`
-   * when a site with its `siteKey` is linked, `stopped` after `stop()`.
+   * when a site with its `siteKey` is linked, `stopped` after `stop()`. A link of that `siteKey` the hub
+   * revoked (or whose token it refused) is replaced: that is a re-pair.
    */
   addSite(site: SiteOptions): Promise<void>;
   /**
@@ -203,7 +204,14 @@ export function createAgent(opts: AgentOptions): Agent {
       return serial(async () => {
         const key = siteKey(site.hubUrl);
         if (phase === 'stopped') throw coded('stopped', 'the agent has stopped');
-        if (links.has(key)) throw coded('already_running', `a link for site "${key}" is already running`);
+        const old = links.get(key);
+        if (old && old.status().state !== 'revoked') throw coded('already_running', `a link for site "${key}" is already running`);
+        // A link the hub revoked (or whose token it refused) has stopped for good: a re-pair replaces it
+        // (review M2).
+        if (old) {
+          await old.stop();
+          links.delete(key);
+        }
         const link = makeLink(site);
         links.set(key, link);
         if (phase === 'started') {

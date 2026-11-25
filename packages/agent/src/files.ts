@@ -273,7 +273,8 @@ export class Spool {
 
   /**
    * Evicts the oldest pending entries (other than `keep`) until `bytes` more fit `maxBytes`, reporting
-   * each through `onEvict`. False when they cannot fit even with every other entry gone.
+   * each through `onEvict` before it is deleted. False when they cannot fit even with every other
+   * entry gone; rejects (keeping the entry) when `onEvict` does.
    */
   private async makeRoom(bytes: number, keep: ReadonlySet<string>): Promise<boolean> {
     let kept = 0;
@@ -287,8 +288,10 @@ export class Spool {
         bytes: e.bytes,
         limit: this.maxBytes,
       });
-      await this.remove(e);
+      // Report first, then delete: a failure or crash between the two leaves an orphan file, never a
+      // report naming a file that is gone (review M1). A failing report keeps the entry.
       await this.opts.onEvict?.(e);
+      await this.remove(e);
     }
     return true;
   }
@@ -345,7 +348,14 @@ export class Spool {
     for (const [field, v] of Object.entries(r.payload)) {
       if (typeof v !== 'string' || !overSpill(v)) continue;
       const data = Buffer.from(v, 'utf8');
-      if (!(await this.makeRoom(data.byteLength, new Set(written.map((w) => w.fileId))))) {
+      let room: boolean;
+      try {
+        room = await this.makeRoom(data.byteLength, new Set(written.map((w) => w.fileId)));
+      } catch (err) {
+        for (const w of written) await this.remove(w).catch(() => {});
+        throw err;
+      }
+      if (!room) {
         for (const w of written) await this.remove(w).catch(() => {});
         throw new Error(`a spilled field of ${data.byteLength} bytes does not fit the spool's ${this.maxBytes} bytes`);
       }

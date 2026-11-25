@@ -264,6 +264,30 @@ describe('spill', () => {
     expect(sent.at(-1)).toMatchObject({ type: 'run.incomplete' });
   });
 
+  it('eviction reports the entry before deleting it, and keeps it when the report fails (review M1)', async () => {
+    const dir = join(await tmp(), 'spool');
+    const size = SPILL_FIELD_BYTES + 1;
+    let fail = true;
+    const presentAtReport: boolean[] = [];
+    const spool: Spool = await Spool.open(dir, undefined, {
+      maxBytes: Math.floor(size * 1.5),
+      onEvict: (e) => {
+        presentAtReport.push(spool.has(e.fileId) && existsSync(join(dir, e.fileId)));
+        if (fail) throw new Error('disk full');
+      },
+    });
+    await spool.spill(event({ toolId: 't0', output: 'a'.repeat(size) }));
+    const [first] = spool.entries();
+    await expect(spool.spill(event({ toolId: 't1', output: 'b'.repeat(size) }))).rejects.toThrow('disk full');
+    // The report failed: the entry it would have unlinked is still there.
+    expect(spool.has(first!.fileId)).toBe(true);
+    expect(await readdir(dir)).toContain(first!.fileId);
+    fail = false;
+    await spool.spill(event({ toolId: 't2', output: 'c'.repeat(size) }));
+    expect(spool.has(first!.fileId)).toBe(false);
+    expect(presentAtReport).toEqual([true, true]);
+  });
+
   it('a single field over maxBytes is not spooled', async () => {
     const spool = await Spool.open(join(await tmp(), 'spool'), undefined, { maxBytes: SPILL_FIELD_BYTES });
     await expect(spool.spill(event({ toolId: 't', output: 'x'.repeat(SPILL_FIELD_BYTES + 1) }))).rejects.toThrow('does not fit');
