@@ -24,7 +24,7 @@ Options:
 export const DEFAULT_LIMIT = 50;
 
 /** The site keys that have (or had) agent state: the registry's, and the directories under ~/.uncage/sites. */
-async function siteKeys(home: string): Promise<string[]> {
+export async function siteKeys(home: string): Promise<string[]> {
   const keys = new Set((await listSites(home)).map((s) => s.siteKey));
   const dirs = await readdir(join(agentDir(home), 'sites'), { withFileTypes: true }).catch(() => []);
   for (const e of dirs) if (e.isDirectory()) keys.add(e.name);

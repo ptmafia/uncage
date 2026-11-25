@@ -177,7 +177,7 @@ async function storeCheck(home: string, env: NodeJS.ProcessEnv, platform: NodeJS
 }
 
 /** The running agent's status: null when none runs; `'silent'` when one holds the lock and does not answer. */
-async function daemonStatus(home: string, control: CommandDeps['control']): Promise<{ holder: number | null; status: DaemonStatus | null; silent: boolean }> {
+export async function daemonStatus(home: string, control: CommandDeps['control']): Promise<{ holder: number | null; status: DaemonStatus | null; silent: boolean }> {
   const holder = await agentLockHolder(home);
   if (holder === null) return { holder, status: null, silent: false };
   try {
