@@ -1,7 +1,7 @@
 /* eslint-disable require-yield -- scripted runtimes that only call host services are still async generators */
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -1758,6 +1758,96 @@ describe('RuntimeHost: attachments', () => {
     await h.start({ attachments: [att()] });
     await h.ended();
     expect(answers).toEqual(['deny']);
+  });
+
+  // Anything that is not exactly the file downloaded for this run goes to the guard (here: denies).
+  const denyOutside: GrantGuard = {
+    check: (_s, action) => (action.kind === 'runtimeAction' ? { allow: false, grantRef: 'g1', code: 'grant_denied', message: 'outside' } : { allow: true, grantRef: 'g1' }),
+  };
+  const elsewhere = async () => {
+    const d = await mkdtemp(join(tmpdir(), 'uncage-elsewhere-'));
+    await writeFile(join(d, '1-notes.txt'), 'not the attachment');
+    return d;
+  };
+
+  it.each<[string, (own: string) => Promise<string>]>([
+    ['an aliased path (/./)', async (own) => `${dirname(own)}/./1-notes.txt`],
+    ['an aliased path (/../)', async (own) => `${dirname(own)}/../attachments/1-notes.txt`],
+    ['a relative path', async () => 'attachments/1-notes.txt'],
+    ['a trailing slash', async (own) => `${own}/`],
+    [
+      'a hard link to another file in its place',
+      async (own) => {
+        const d = await elsewhere();
+        await rm(own);
+        await link(join(d, '1-notes.txt'), own);
+        return own;
+      },
+    ],
+    [
+      'another file renamed over it',
+      async (own) => {
+        await writeFile(`${own}.new`, 'replaced');
+        await rename(`${own}.new`, own);
+        return own;
+      },
+    ],
+    [
+      'its directory replaced by a real directory with the same name',
+      async (own) => {
+        const dir = dirname(own);
+        await rename(dir, `${dir}-was`);
+        await mkdir(dir);
+        await writeFile(own, 'replaced');
+        return own;
+      },
+    ],
+    [
+      'its directory replaced by a symlink',
+      async (own) => {
+        const dir = dirname(own);
+        await rename(dir, `${dir}-was`);
+        await symlink(await elsewhere(), dir);
+        return own;
+      },
+    ],
+  ])('%s is not read without the guard', async (_name, swap) => {
+    const answers: string[] = [];
+    const rt = scripted('fake', async function* (input, ctx) {
+      const path = await swap(input.attachments[0]!.path);
+      answers.push(await ctx.requestApproval({ kind: 'read', title: 'Read notes', path }));
+      yield { type: 'run.ended', outcome: 'completed' };
+    }, takesFiles);
+    const h = await setup([rt], { files, guard: denyOutside });
+    await h.start({ attachments: [att()] });
+    await h.ended();
+    expect(answers).toEqual(['deny']);
+    expect((await h.auditEntries()).filter((a) => a.action === 'approval.auto')).toEqual([]);
+  });
+
+  it("another run's attachment is not read without the guard", async () => {
+    const answers: Record<string, string> = {};
+    let firstPath: string | undefined;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    const rt = scripted('fake', async function* (input, ctx) {
+      if (input.runId === 'r1') {
+        firstPath = input.attachments[0]!.path;
+        answers.r1 = await ctx.requestApproval({ kind: 'read', title: 'Read own', path: firstPath });
+        await held;
+      } else {
+        answers.r2 = await ctx.requestApproval({ kind: 'read', title: 'Read r1', path: firstPath! });
+        release();
+      }
+      yield { type: 'run.ended', outcome: 'completed' };
+    }, takesFiles);
+    const h = await setup([rt], { files, guard: denyOutside });
+    await h.start({ attachments: [att()] });
+    await vi.waitFor(() => expect(answers.r1).toBe('allow'));
+    await h.start({ sessionId: 's2', runId: 'r2', attachments: [att()] });
+    await h.ended('r2');
+    await h.ended('r1');
+    expect(answers).toEqual({ r1: 'allow', r2: 'deny' });
   });
 
   it('unreadable startRun attachments fail the run (never run without them)', async () => {

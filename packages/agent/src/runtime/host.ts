@@ -113,8 +113,8 @@ type ActiveRun = {
   mcp?: { close(): Promise<void> };
   /** Next `chunkIndex` per message id. */
   chunks: Map<string, number>;
-  /** The files attached to this run (in its scratch dir), once downloaded: path → its real path then. */
-  attachmentPaths?: Map<string, string>;
+  /** The files attached to this run (in its scratch dir), once downloaded: path → its real path and inode then. */
+  attachmentPaths?: Map<string, AttachmentStamp>;
   /** An `extensions_dropped` warning was reported for this run. */
   extensionsDropped: boolean;
   /** Resolves when the terminal event is enqueued and the run is removed from state. */
@@ -735,7 +735,7 @@ export class RuntimeHost {
     if (refs.length > 0 && this.files) {
       try {
         attachments = await downloadAttachments(this.files, refs, join(prepared.scratchDir, 'attachments'), caps.attachments.maxBytes, run.ac.signal);
-        run.attachmentPaths = new Map(await Promise.all(attachments.map(async (f): Promise<[string, string]> => [f.path, await realpath(f.path)])));
+        run.attachmentPaths = new Map(await Promise.all(attachments.map(async (f): Promise<[string, AttachmentStamp]> => [f.path, await stampOf(f.path)])));
       } catch (e) {
         run.settle();
         if (run.ended) return;
@@ -981,6 +981,7 @@ export class RuntimeHost {
     // The user attached these files to this very run: reading them needs neither the workspace
     // grant (they live in the run's scratch dir) nor another question.
     if (req.kind === 'read' && req.path !== undefined && (await isOwnAttachment(run, req.path))) {
+      if (run.ended || run.cancelled) throw abortError();
       await this.audit.append({ ...ids, action: 'approval.auto', grantRef: null, decision: 'allow', detail: { kind, attachment: true } });
       return 'allow';
     }
@@ -1180,16 +1181,25 @@ export class RuntimeHost {
   }
 }
 
+/** Where an attachment was when the host downloaded it: its real path and its inode. */
+type AttachmentStamp = { real: string; dev: number; ino: number };
+
+async function stampOf(path: string): Promise<AttachmentStamp> {
+  const st = await lstat(path);
+  return { real: await realpath(path), dev: st.dev, ino: st.ino };
+}
+
 /**
- * Whether `path` is one of the files the host downloaded for `run`, still a regular file (not a
- * symlink the run put in its place) resolving where it did when downloaded (no swapped parent dir).
+ * Whether `path` is one of the files the host downloaded for `run`, still that same file: a regular
+ * file (not a symlink the run put in its place) with one link (not a hard link to something else),
+ * the same inode (not replaced) and resolving where it did when downloaded (no swapped parent dir).
  */
 async function isOwnAttachment(run: ActiveRun, path: string): Promise<boolean> {
-  const real = isAbsolute(path) ? run.attachmentPaths?.get(path) : undefined;
-  if (real === undefined) return false;
+  const was = isAbsolute(path) ? run.attachmentPaths?.get(path) : undefined;
+  if (was === undefined) return false;
   try {
     const st = await lstat(path);
-    return st.isFile() && (await realpath(path)) === real;
+    return st.isFile() && st.nlink === 1 && st.dev === was.dev && st.ino === was.ino && (await realpath(path)) === was.real;
   } catch {
     return false;
   }
