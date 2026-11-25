@@ -1,4 +1,5 @@
-import { readFile, rm, stat } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { link, readFile, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CapabilityManifestSchema, canonicalJson, manifestHash, type CapabilityManifest } from '@uncage/protocol';
 import { z } from 'zod';
@@ -168,6 +169,38 @@ export class GrantStore {
       return;
     }
     await writeFileAtomic(path, `${JSON.stringify({ siteKey, manifest: p.manifest, manifestHash: p.manifestHash }, null, 2)}\n`);
+  }
+
+  /**
+   * Clears the pending manifest only while it is the one with `manifestHash` (review A11): a newer
+   * manifest stored meanwhile (by the link, during a confirmation that can take minutes) survives the
+   * acceptance of the older one. The file is moved aside and checked; one that is not `manifestHash`
+   * is put back unless a newer one has already taken its place. Resolves whether it was cleared.
+   */
+  async clearPending(siteKey: string, manifestHash: string): Promise<boolean> {
+    const path = this.pendingPath(siteKey);
+    const aside = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.clear`;
+    try {
+      await rename(path, aside);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw e;
+    }
+    try {
+      try {
+        const v = JSON.parse(await readFile(aside, 'utf8')) as { manifestHash?: unknown };
+        if (v.manifestHash === manifestHash) return true;
+      } catch {
+        // Unreadable: not the accepted one either; put back as it was.
+      }
+      // Another manifest: put it back, unless an even newer one was stored meanwhile (`link` never replaces).
+      await link(aside, path).catch((e: unknown) => {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      });
+      return false;
+    } finally {
+      await rm(aside, { force: true });
+    }
   }
 
   private invalid(siteKey: string, reason: GrantInvalidReason): null {

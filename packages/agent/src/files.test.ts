@@ -13,7 +13,7 @@ import {
   downloadAttachments,
   utf8Prefix,
 } from './files.js';
-import type { OutgoingReport } from './outbox.js';
+import { Outbox, type OutgoingReport } from './outbox.js';
 import { TransportError } from './transport/types.js';
 
 const sha = (b: Uint8Array | string) => createHash('sha256').update(b).digest('hex');
@@ -229,5 +229,56 @@ describe('spill', () => {
     // Write times in queue order, whatever the (random) ids sort as.
     for (const [i, id] of ids.entries()) await utimes(join(dir, id), 1_000 + i, 1_000 + i);
     expect((await Spool.open(dir)).entries().map((e) => e.fileId)).toEqual(ids);
+  });
+
+  it('spool over maxBytes evicts oldest pending entries and fails their file link', async () => {
+    const dir = await tmp();
+    const outbox = await Outbox.open(join(dir, 'outbox.jsonl'));
+    const size = SPILL_FIELD_BYTES + 1;
+    const evicted: string[] = [];
+    // Room for two spilled fields, not three (the 1 KiB / 600-byte case, scaled to the spill threshold).
+    const spool = await Spool.open(join(dir, 'spool'), undefined, {
+      maxBytes: Math.floor(size * 2.5),
+      onEvict: async (e) => {
+        evicted.push(e.fileId);
+        await outbox.unspill(e.fileId, e.field, null, e.bytes);
+      },
+    });
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const out = await spool.spill(event({ toolId: `t${i}`, output: String(i).repeat(size) }));
+      await outbox.enqueue(out);
+      ids.push((out as { payload: { spilled: Array<{ file: { fileId: string } }> } }).payload.spilled[0]!.file.fileId);
+    }
+    expect(evicted).toEqual([ids[0]]);
+    expect(spool.entries().map((e) => e.fileId)).toEqual([ids[1], ids[2]]);
+    expect(spool.bytes()).toBe(2 * size);
+    expect(await readdir(join(dir, 'spool'))).not.toContain(ids[0]);
+    await outbox.enqueue(event({ runId: 'r1', outcome: 'completed' }, 'run.completed'));
+    const sent = await outbox.next();
+    // The evicted field went the failed-upload way: preview kept, no link, truncated; the run is lossy.
+    const first = sent[0] as { payload: Record<string, unknown> };
+    expect(first.payload).toMatchObject({ toolId: 't0', output: '0'.repeat(SPILL_PREVIEW_BYTES), truncated: true, originalBytes: size });
+    expect(first.payload.spilled).toBeUndefined();
+    expect((sent[1] as { payload: { spilled: unknown[] } }).payload.spilled).toHaveLength(1);
+    expect(sent.at(-1)).toMatchObject({ type: 'run.incomplete' });
+  });
+
+  it('a single field over maxBytes is not spooled', async () => {
+    const spool = await Spool.open(join(await tmp(), 'spool'), undefined, { maxBytes: SPILL_FIELD_BYTES });
+    await expect(spool.spill(event({ toolId: 't', output: 'x'.repeat(SPILL_FIELD_BYTES + 1) }))).rejects.toThrow('does not fit');
+    expect(spool.entries()).toEqual([]);
+  });
+
+  it('an unreadable entry is listed as lost on open', async () => {
+    const dir = join(await tmp(), 'spool');
+    const spool = await Spool.open(dir);
+    await spool.spill(event({ toolId: 't', output: 'x'.repeat(SPILL_FIELD_BYTES + 1) }));
+    const [e] = spool.entries();
+    await writeFile(join(dir, `${e!.fileId}.json`), '{not json');
+    const again = await Spool.open(dir);
+    expect(again.entries()).toEqual([]);
+    expect(again.lost()).toEqual([e!.fileId]);
+    expect(await readdir(dir)).toEqual([]);
   });
 });

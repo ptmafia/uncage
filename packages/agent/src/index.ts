@@ -37,7 +37,9 @@ export { createGrantGuard, type GrantGuardOptions, type SiteGrantGuard } from '.
 export { DEFAULT_PORT, effectiveAllow, hostAllowed, splitAuthority } from './trust/hosts.js';
 export { pathInWorkspace } from './trust/paths-check.js';
 export {
+  PROXY_MAX_CONNECTIONS,
   PROXY_MAX_HEADER_BYTES,
+  PROXY_RESOLVE_TIMEOUT_MS,
   isBlockedAddress,
   startEgressProxy,
   type EgressDecision,
@@ -59,6 +61,7 @@ export {
   DIALOG_TIMEOUT_S,
   defaultExec,
   dialogBody,
+  kdialogText,
   powershellScript,
   showGrantDialog,
   type DialogAnswer,
@@ -109,6 +112,8 @@ export {
   auditHost,
   describeSandbox,
   sandboxedRunEnvironment,
+  sweepSocketDirs,
+  SOCKET_DIR_PREFIX,
   type LinuxSandboxTools,
   type ManifestSource,
   type SandboxedRunEnvironment,
@@ -124,6 +129,8 @@ export {
 export { processCommand, type CommandDeps } from './commands.js';
 export type { GrantPendingEvent, SiteLink, SiteLinkOptions, SiteOptions, SiteStatus } from './site-link.js';
 export { createAgent, AGENT_VERSION, type Agent, type AgentOptions } from './agent.js';
+export { agentLockFile, agentLockHolder, takeAgentLock } from './lock.js';
+export { SPOOL_MAX_BYTES } from './files.js';
 export {
   openSecretStore,
   keychainToken,

@@ -1,20 +1,19 @@
-import { open, readFile, rm } from 'node:fs/promises';
 import { homedir, hostname, release } from 'node:os';
-import { join } from 'node:path';
 import type { RuntimeInfo } from '@uncage/protocol';
 import pkg from '../package.json' with { type: 'json' };
-import { ensureDir } from './fsutil.js';
 import type { GrantGuard } from './grants.js';
+import { takeAgentLock } from './lock.js';
 import { silentLogger, type AgentLogger } from './logger.js';
-import { agentDir, siteKey } from './paths.js';
+import { siteKey, workspaceDir } from './paths.js';
 import type { RunEnvironment } from './runtime/environment.js';
 import type { RuntimeSource } from './runtime/load.js';
 import { RuntimeRegistry } from './runtime/registry.js';
 import { removeSite } from './pairing/sites.js';
-import { sandboxedRunEnvironment } from './sandbox/environment.js';
+import { sandboxedRunEnvironment, sweepSocketDirs } from './sandbox/environment.js';
 import type { SecretStore } from './secrets/index.js';
 import { SiteLink, type GrantPendingEvent, type SiteLinkOptions, type SiteOptions, type SiteStatus } from './site-link.js';
 import type { GrantStore } from './trust/grant-store.js';
+import { createGrantGuard } from './trust/guard.js';
 
 /** This package's version, sent in `hello` by default. */
 export const AGENT_VERSION: string = pkg.version;
@@ -25,10 +24,17 @@ export type AgentOptions = {
   /** The hubs to connect to; two sites may not share a `siteKey`. */
   sites: SiteOptions[];
   runtimes: RuntimeSource[];
-  grants: GrantGuard;
   /**
-   * Where manifests awaiting local confirmation are stored (the guard's `GrantStore`). Without it a
-   * site's new manifest is never fetched.
+   * The guard deciding every command and runtime action. Only without `grantStore` (tests, embedders
+   * with their own policy); with `grantStore` the agent builds the guard itself (`createGrantGuard`
+   * over that store, with each runtime's model hosts from the loaded runtimes), so the guard and the
+   * manifests the links store can never disagree (review A12). Passing both throws.
+   */
+  grants?: GrantGuard;
+  /**
+   * The signed grants and the manifests awaiting local confirmation. The agent's guard reads it, and
+   * the links store a site's new manifest in it as pending. Without it a site's new manifest is never
+   * fetched.
    */
   grantStore?: GrantStore;
   /**
@@ -52,6 +58,12 @@ export type AgentOptions = {
   /** Default this package's version. */
   agentVersion?: string;
   outbox?: { maxBytes?: number; maxAgeMs?: number };
+  /**
+   * Each site's spool of oversized report fields waiting for upload. Past `maxBytes` (default
+   * 512 MiB) the oldest entries are evicted; each evicted field is reported like an upload that failed
+   * after its retries (preview kept, marked truncated, the run ends `run.incomplete`).
+   */
+  spool?: { maxBytes?: number };
   logger?: AgentLogger;
   fetch?: typeof fetch;
   /**
@@ -74,66 +86,22 @@ export type Agent = {
    * passed, and its environment is cleaned up.
    */
   stop(): Promise<void>;
+  /**
+   * Starts a link for a site connected while the agent runs (another process paired it). Before
+   * `start()` the site is only added (started with the others). Rejects with code `already_running`
+   * when a site with its `siteKey` is linked, `stopped` after `stop()`.
+   */
+  addSite(site: SiteOptions): Promise<void>;
+  /**
+   * Stops and forgets the link of `siteKey` (its active runs end `run.incomplete`, queued reports
+   * flushed best-effort), waiting for its runs' backends like `stop()` does. Unknown keys are a no-op.
+   * The site's files are left alone (`removeSite` / `revokeSite` forget it locally).
+   */
+  removeSite(siteKey: string): Promise<void>;
   status(): SiteStatus[];
   /** Every runtime source's status (empty until `start()` has loaded them). */
   runtimes(): RuntimeInfo[];
 };
-
-/** Agent lock files held by this process. */
-const heldLocks = new Set<string>();
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
-}
-
-/**
- * Takes `<home>/.uncage/agent.lock` (a pid file, 0600), so one agent at a time owns the home's run
- * dirs. A lock whose process is gone is taken over. Returns its release, or null when another live
- * agent (another process, or another agent of this process) holds it, or it cannot be written.
- */
-async function takeAgentLock(home: string, logger: AgentLogger): Promise<(() => Promise<void>) | null> {
-  const file = join(agentDir(home), 'agent.lock');
-  if (heldLocks.has(file)) {
-    logger.warn('another agent in this process uses this home; run dirs are not swept', { lock: file });
-    return null;
-  }
-  try {
-    await ensureDir(agentDir(home));
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const fh = await open(file, 'wx', 0o600);
-        try {
-          await fh.writeFile(`${process.pid}\n`);
-        } finally {
-          await fh.close();
-        }
-        heldLocks.add(file);
-        return async () => {
-          heldLocks.delete(file);
-          const holder = await readFile(file, 'utf8').catch(() => '');
-          if (holder.trim() === String(process.pid)) await rm(file, { force: true }).catch(() => {});
-        };
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      }
-      const holder = Number.parseInt((await readFile(file, 'utf8').catch(() => '')).trim(), 10);
-      if (Number.isInteger(holder) && holder > 0 && holder !== process.pid && pidAlive(holder)) {
-        logger.warn('another agent process uses this home; run dirs are not swept', { lock: file, pid: holder });
-        return null;
-      }
-      // Stale: its process is gone (a crash), or it names this process without being held here.
-      await rm(file, { force: true });
-    }
-  } catch (e) {
-    logger.warn('could not take the agent lock; run dirs are not swept', { lock: file, error: e instanceof Error ? e.message : String(e) });
-  }
-  return null;
-}
 
 /** An agent connecting one machine's runtimes to one or more hubs. Throws if two sites share a `siteKey`. */
 export function createAgent(opts: AgentOptions): Agent {
@@ -146,61 +114,114 @@ export function createAgent(opts: AgentOptions): Agent {
     }
     seen.set(key, site.hubUrl);
   }
+  if (opts.grants && opts.grantStore) {
+    throw new Error('pass either grants or grantStore: with a grant store the agent builds its own guard from it');
+  }
   const logger = opts.logger ?? silentLogger;
   const home = opts.home ?? homedir();
   const registry = new RuntimeRegistry(opts.runtimes, logger);
-  const store = opts.grantStore;
+  const { grantStore, secrets } = opts;
+  const guard: GrantGuard | undefined =
+    opts.grants ??
+    (grantStore &&
+      createGrantGuard({
+        store: grantStore,
+        siteKeyOf: (s) => s,
+        workspaceOf: (s) => workspaceDir(home, s),
+        // The model hosts each loaded runtime declares (review B6).
+        runtimeHostsOf: (id) => registry.get(id)?.runtime.meta.modelHosts ?? [],
+      }));
+  if (!guard) throw new Error('createAgent needs grants or grantStore');
   const environment =
     opts.environment ??
-    sandboxedRunEnvironment({ home, grants: { manifest: async (site) => (store ? ((await store.get(site))?.manifest ?? null) : null) } });
+    sandboxedRunEnvironment({ home, grants: { manifest: async (site) => (grantStore ? ((await grantStore.get(site))?.manifest ?? null) : null) } });
   const hello = {
     agentVersion: opts.agentVersion ?? AGENT_VERSION,
     name: opts.name ?? hostname(),
     os: opts.os ?? `${process.platform} ${release()}`,
   };
-  const { grantStore, secrets } = opts;
-  const links = opts.sites.map(
-    (site) =>
-      new SiteLink({
-        site,
-        home,
-        registry,
-        environment,
-        guard: opts.grants,
-        hello,
-        logger,
-        ...(grantStore && { grants: grantStore }),
-        ...(opts.onGrantPending && { onGrantPending: opts.onGrantPending }),
-        ...(grantStore && secrets && { onRevoked: (siteKey: string) => removeSite({ home, siteKey, secrets, grants: grantStore }) }),
-        ...(opts.outbox && { outbox: opts.outbox }),
-        ...(opts.fetch && { fetch: opts.fetch }),
-        ...(opts.link?.backoff && { backoff: opts.link.backoff }),
-        ...(opts.link?.flushDelayMs !== undefined && { flushDelayMs: opts.link.flushDelayMs }),
-      }),
-  );
+  const makeLink = (site: SiteOptions) =>
+    new SiteLink({
+      site,
+      home,
+      registry,
+      environment,
+      guard,
+      hello,
+      logger,
+      ...(grantStore && { grants: grantStore }),
+      ...(opts.onGrantPending && { onGrantPending: opts.onGrantPending }),
+      ...(grantStore && secrets && { onRevoked: (siteKey: string) => removeSite({ home, siteKey, secrets, grants: grantStore }) }),
+      ...(opts.outbox && { outbox: opts.outbox }),
+      ...(opts.spool && { spool: opts.spool }),
+      ...(opts.fetch && { fetch: opts.fetch }),
+      ...(opts.link?.backoff && { backoff: opts.link.backoff }),
+      ...(opts.link?.flushDelayMs !== undefined && { flushDelayMs: opts.link.flushDelayMs }),
+    });
+  /** The links by site key, in the order they were added. */
+  const links = new Map<string, SiteLink>(opts.sites.map((site) => [siteKey(site.hubUrl), makeLink(site)]));
   // A tampered or unsigned grant is audited in the site's own log (review B6, ledger X14).
-  const linkOf = new Map(links.map((l, i) => [siteKey(opts.sites[i]!.hubUrl), l]));
-  grantStore?.wireAudit((key, e) => linkOf.get(key)?.appendAudit(e));
-  let starting: Promise<void> | undefined;
+  grantStore?.wireAudit((key, e) => links.get(key)?.appendAudit(e));
+
+  let phase: 'new' | 'started' | 'stopped' = 'new';
   let releaseLock: (() => Promise<void>) | null = null;
+  /** start, stop, addSite and removeSite run one at a time, in call order. */
+  let chain: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = chain.then(fn, fn);
+    chain = next.catch(() => {});
+    return next;
+  };
+  let starting: Promise<void> | undefined;
+  const coded = (code: string, message: string) => Object.assign(new Error(message), { code });
+
   return {
     start() {
-      starting ??= (async () => {
+      starting ??= serial(async () => {
+        if (phase !== 'new') return;
         await registry.load();
         releaseLock = await takeAgentLock(home, logger);
         const sweepRuns = releaseLock !== null;
-        await Promise.all(links.map((l) => l.start({ sweepRuns })));
-      })();
+        // Bridge socket dirs a crashed run left in the temp dir (review B12; only dead pids' ones).
+        await sweepSocketDirs(logger).catch(() => {});
+        phase = 'started';
+        await Promise.all([...links.values()].map((l) => l.start({ sweepRuns })));
+      });
       return starting;
     },
-    async stop() {
-      await starting?.catch(() => {});
-      await Promise.all(links.map((l) => l.stop()));
-      const release = releaseLock;
-      releaseLock = null;
-      await release?.();
+    stop() {
+      return serial(async () => {
+        if (phase === 'stopped') return;
+        phase = 'stopped';
+        await Promise.all([...links.values()].map((l) => l.stop()));
+        const release = releaseLock;
+        releaseLock = null;
+        await release?.();
+      });
     },
-    status: () => links.map((l) => l.status()),
+    addSite(site) {
+      return serial(async () => {
+        const key = siteKey(site.hubUrl);
+        if (phase === 'stopped') throw coded('stopped', 'the agent has stopped');
+        if (links.has(key)) throw coded('already_running', `a link for site "${key}" is already running`);
+        const link = makeLink(site);
+        links.set(key, link);
+        if (phase === 'started') {
+          logger.info('site added', { site: key });
+          await link.start({ sweepRuns: releaseLock !== null });
+        }
+      });
+    },
+    removeSite(key) {
+      return serial(async () => {
+        const link = links.get(key);
+        if (!link) return;
+        await link.stop();
+        links.delete(key);
+        if (phase === 'started') logger.info('site removed', { site: key });
+      });
+    },
+    status: () => [...links.values()].map((l) => l.status()),
     runtimes: () => registry.describe(),
   };
 }

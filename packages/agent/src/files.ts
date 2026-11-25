@@ -197,17 +197,42 @@ function overSpill(s: string): boolean {
  * incremental types (`message.delta`, `tool.updated`): the outbox may drop those, which would orphan
  * the file.
  */
+export type SpoolOptions = {
+  /** The most bytes the pending entries may hold together. Default `SPOOL_MAX_BYTES`. */
+  maxBytes?: number;
+  /**
+   * An entry was evicted to make room (its bytes are gone). The caller reports it like an upload that
+   * failed after its retries: `Outbox.unspill(fileId, field, null, bytes)` (preview kept, marked
+   * truncated, the run `run.incomplete`), so no report names a file that never arrives.
+   */
+  onEvict?: (e: SpoolEntry) => Promise<void> | void;
+};
+
+/** Default bound of a site's spool: 512 MiB. */
+export const SPOOL_MAX_BYTES = 512 * 1024 * 1024;
+
 export class Spool {
   private readonly pending = new Map<string, SpoolEntry>();
+  /** Bytes the pending entries hold. */
+  private total = 0;
+  private readonly lostIds: string[] = [];
+  private readonly maxBytes: number;
 
   private constructor(
     private readonly dir: string,
     private readonly log: AgentLogger,
-  ) {}
+    private readonly opts: SpoolOptions,
+  ) {
+    this.maxBytes = opts.maxBytes ?? SPOOL_MAX_BYTES;
+  }
 
-  /** Opens the spool at `dir`, reading back pending entries; a data file without its meta is removed. */
-  static async open(dir: string, logger: AgentLogger = silentLogger): Promise<Spool> {
-    const s = new Spool(dir, logger);
+  /**
+   * Opens the spool at `dir`, reading back pending entries; a data file without its meta is removed
+   * (its report was never queued). An entry that cannot be read back is removed and listed in `lost()`:
+   * its report is queued and names it, so the caller reports it as gone (review M9).
+   */
+  static async open(dir: string, logger: AgentLogger = silentLogger, opts: SpoolOptions = {}): Promise<Spool> {
+    const s = new Spool(dir, logger, opts);
     await ensureDir(dir);
     const names = await readdir(dir);
     const metas = new Set(names.filter((n) => n.endsWith('.json')).map((n) => n.slice(0, -5)));
@@ -217,15 +242,55 @@ export class Spool {
         const id = n.slice(0, -5);
         const got = await s.readEntry(id);
         if (got) found.push(got);
-        else await s.drop(id);
+        else {
+          await s.drop(id);
+          if (FILE_ID.test(id)) s.lostIds.push(id);
+        }
       } else if (!metas.has(n)) {
         // Written, but the agent stopped before the entry was recorded (its report never enqueued).
         await rm(join(dir, n), { force: true, recursive: true });
       }
     }
     // Oldest first (the order their reports were queued in), by the data file's write time.
-    for (const { e } of found.sort((a, b) => a.at - b.at)) s.pending.set(e.fileId, e);
+    for (const { e } of found.sort((a, b) => a.at - b.at)) s.add(e);
     return s;
+  }
+
+  /** Ids of entries dropped at `open` because they could not be read back. */
+  lost(): string[] {
+    return [...this.lostIds];
+  }
+
+  /** Bytes the pending entries hold. */
+  bytes(): number {
+    return this.total;
+  }
+
+  private add(e: SpoolEntry): void {
+    this.pending.set(e.fileId, e);
+    this.total += e.bytes;
+  }
+
+  /**
+   * Evicts the oldest pending entries (other than `keep`) until `bytes` more fit `maxBytes`, reporting
+   * each through `onEvict`. False when they cannot fit even with every other entry gone.
+   */
+  private async makeRoom(bytes: number, keep: ReadonlySet<string>): Promise<boolean> {
+    let kept = 0;
+    for (const id of keep) kept += this.pending.get(id)?.bytes ?? 0;
+    if (kept + bytes > this.maxBytes) return false;
+    for (const e of [...this.pending.values()]) {
+      if (this.total + bytes <= this.maxBytes) break;
+      if (keep.has(e.fileId)) continue;
+      this.log.warn('spool: over its size limit; the oldest spilled field is dropped (its report marked truncated)', {
+        fileId: e.fileId,
+        bytes: e.bytes,
+        limit: this.maxBytes,
+      });
+      await this.remove(e);
+      await this.opts.onEvict?.(e);
+    }
+    return true;
   }
 
   private async readEntry(id: string): Promise<{ e: SpoolEntry; at: number } | null> {
@@ -243,6 +308,11 @@ export class Spool {
       this.log.warn('spool: unreadable entry dropped', { fileId: id, error: errMessage(e) });
       return null;
     }
+  }
+
+  /** Whether `fileId` is a pending entry. */
+  has(fileId: string): boolean {
+    return this.pending.has(fileId);
   }
 
   /** Pending entries, oldest first. */
@@ -275,6 +345,10 @@ export class Spool {
     for (const [field, v] of Object.entries(r.payload)) {
       if (typeof v !== 'string' || !overSpill(v)) continue;
       const data = Buffer.from(v, 'utf8');
+      if (!(await this.makeRoom(data.byteLength, new Set(written.map((w) => w.fileId))))) {
+        for (const w of written) await this.remove(w).catch(() => {});
+        throw new Error(`a spilled field of ${data.byteLength} bytes does not fit the spool's ${this.maxBytes} bytes`);
+      }
       const e: SpoolEntry = {
         fileId: `file_${randomBytes(16).toString('hex')}`,
         sessionId: r.sessionId,
@@ -291,7 +365,7 @@ export class Spool {
         for (const w of written) await this.remove(w).catch(() => {});
         throw err;
       }
-      this.pending.set(e.fileId, e);
+      this.add(e);
       written.push(e);
       payload[field] = utf8Prefix(v, SPILL_PREVIEW_BYTES);
       spilled.push({ field, file: { fileId: e.fileId, name: e.name, mediaType: e.mediaType, bytes: e.bytes } });
@@ -361,7 +435,7 @@ export class Spool {
 
   /** Forgets an entry and deletes its files (after upload, or after the fallback). */
   async remove(e: SpoolEntry): Promise<void> {
-    this.pending.delete(e.fileId);
+    if (this.pending.delete(e.fileId)) this.total -= e.bytes;
     await this.drop(e.fileId);
   }
 

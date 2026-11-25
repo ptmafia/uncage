@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import type { Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -20,6 +20,7 @@ import {
 } from '../runtime/environment.js';
 import { withProxyEnv } from '../runtime/host.js';
 import { effectiveAllow } from '../trust/hosts.js';
+import type { AgentLogger } from '../logger.js';
 import type { SandboxKind } from '../trust/types.js';
 import { forwardUnixToTcp, type BridgeForward } from './bridge.js';
 import { bwrapWrap } from './bwrap.js';
@@ -102,6 +103,47 @@ function missingTool(k: SandboxKind, t: ResolvedTools): string | null {
   if (k === 'bwrap' && t.bridgeMain === null) return "this agent build lacks the bubblewrap network bridge (dist/sandbox/bridge-main.js)";
   if (k === 'landlock' && t.landrun === null) return 'landrun is not installed on this computer';
   return null;
+}
+
+/**
+ * Prefix of the private dir a bwrap run's proxy and loopback sockets live in:
+ * `<tmpdir>/uncage-bw-<agent pid>-XXXXXX`. It stays in the temp dir (a Unix socket path must fit
+ * `sun_path`, which a long site key under `runs/` could overflow); the pid lets a later agent sweep
+ * the ones a crashed process left (`sweepSocketDirs`).
+ */
+export const SOCKET_DIR_PREFIX = 'uncage-bw-';
+
+function pidGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+/**
+ * Removes the bwrap socket dirs (`SOCKET_DIR_PREFIX`) in `dir` (default the temp dir) that this user
+ * owns and whose agent process is gone (review B12). A live agent's dirs, any user's other files and
+ * a dir whose pid was reused are left alone. Resolves the removed paths.
+ */
+export async function sweepSocketDirs(logger?: AgentLogger, dir: string = tmpdir()): Promise<string[]> {
+  const uid = process.getuid?.();
+  const removed: string[] = [];
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    const m = /^uncage-bw-(\d+)-[A-Za-z0-9]{6}$/.exec(name);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (pid === process.pid || !pidGone(pid)) continue;
+    const path = join(dir, name);
+    const st = await lstat(path).catch(() => null);
+    if (!st?.isDirectory() || (uid !== undefined && st.uid !== uid)) continue;
+    await rm(path, { recursive: true, force: true }).then(
+      () => removed.push(path),
+      (e: unknown) => logger?.warn('could not remove a sandbox socket dir left by a crashed agent', { path, error: e instanceof Error ? e.message : String(e) }),
+    );
+  }
+  return removed;
 }
 
 /** An audit-safe host: at most 253 characters of `[a-z0-9.:[\]*_-]`, anything else as `_`. */
@@ -287,7 +329,7 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
         const loopbackPorts = a.loopbackPorts ?? [];
         const loopbackSockets: BridgeForward[] = [];
         if (k === 'bwrap') {
-          socketDir = await mkdtemp(join(tmpdir(), 'uncage-'));
+          socketDir = await mkdtemp(join(tmpdir(), `${SOCKET_DIR_PREFIX}${process.pid}-`));
           proxy = await startProxy({ allow, onDecision, listen: { socketPath: join(socketDir, 'proxy') } });
           for (const port of loopbackPorts) {
             const socket = join(socketDir, `l${port}`);

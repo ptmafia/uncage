@@ -49,6 +49,16 @@ const OSASCRIPT = [
 const b64 = (s: string): string => Buffer.from(s, 'utf8').toString('base64');
 
 /** The PowerShell script (texts base64-encoded, so no quoting can break out). Prints `allow` or `cancel`. */
+/**
+ * `body` for kdialog, which (unlike zenity's `--no-markup`) renders text that looks like markup as
+ * rich text (review A13): forced to rich text, with `&`, `<` and `>` escaped and line breaks as
+ * `<br>`, so site-controlled text shows exactly as written and cannot style or link anything.
+ */
+export function kdialogText(body: string): string {
+  const escaped = body.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return `<qt>${escaped.replace(/\n/g, '<br>')}</qt>`;
+}
+
 export function powershellScript(title: string, body: string, timeoutS: number = DIALOG_TIMEOUT_S): string {
   return [
     `$body = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64(body)}'))`,
@@ -136,7 +146,7 @@ export async function showGrantDialog(t: GrantText, d: DialogDeps): Promise<Dial
     // coreutils timeout(1) ends it (exit 124 = gave up = no); without it the caller's cut-off applies.
     const kdialog = await find('kdialog');
     if (kdialog) {
-      const args = ['--title', t.title, '--warningyesnocancel', body, '--yes-label', LABELS.dontAllow, '--no-label', LABELS.allow, '--cancel-label', LABELS.cancel];
+      const args = ['--title', t.title, '--warningyesnocancel', kdialogText(body), '--yes-label', LABELS.dontAllow, '--no-label', LABELS.allow, '--cancel-label', LABELS.cancel];
       const answers = { 0: 'no', 1: 'yes', 2: 'no', 124: 'no' } as const;
       const timeout = await find('timeout');
       return timeout ? run(timeout, [String(DIALOG_TIMEOUT_S), kdialog, ...args], answers) : run(kdialog, args, answers);

@@ -1020,10 +1020,18 @@ describe('RuntimeHost', () => {
     const h = await setup([rt], { settleMs: 100 });
     await h.start();
     await vi.waitFor(() => expect(h.types()).toContain('message.started'));
-    const t0 = Date.now();
-    await h.host.stopAll('agent_stopped');
-    expect(Date.now() - t0).toBeGreaterThanOrEqual(90);
-    expect(Date.now() - t0).toBeLessThan(2000);
+    // Fake timers (review B16): the bound is settleMs on the clock, whatever the machine's load.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let stopped = false;
+    const stopping = h.host.stopAll('agent_stopped').then(() => (stopped = true));
+    try {
+      await vi.advanceTimersByTimeAsync(99);
+      expect(stopped).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    await stopping;
     expect(h.host.active()).toEqual([]);
     expect(h.env.cleanedUp).toEqual(['r1']);
   });

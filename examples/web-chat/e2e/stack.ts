@@ -10,7 +10,6 @@ import {
   connectLoopback,
   connectTicket,
   createAgent,
-  createGrantGuard,
   detectSandbox,
   importRuntime,
   loadSigningKey,
@@ -105,7 +104,15 @@ export const holds = (() => {
     async wait(name: string, signal: AbortSignal) {
       const g = gate(name);
       g.reached();
-      await Promise.race([g.releasedP, new Promise<void>((r) => signal.addEventListener('abort', () => r(), { once: true }))]);
+      let onAbort!: () => void;
+      const aborted = new Promise<void>((r) => (onAbort = () => r()));
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        await Promise.race([g.releasedP, aborted]);
+      } finally {
+        // A released wait leaves no listener on the run's signal (review L5-T11).
+        signal.removeEventListener('abort', onAbort);
+      }
     },
   };
 })();
@@ -235,7 +242,6 @@ export async function connectComputer(
       home: h.home,
       sites: await loadSiteOptions(h.home, h.secrets),
       runtimes: o.runtimes,
-      grants: createGrantGuard({ store: h.grants, siteKeyOf: (s) => s, workspaceOf: (s) => workspaceDir(h.home, s) }),
       grantStore: h.grants,
       secrets: h.secrets,
       environment: sandboxedRunEnvironment({

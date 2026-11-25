@@ -142,7 +142,7 @@ export async function acceptSite(o: AcceptSiteOptions): Promise<ConfirmOutcome> 
   const [current, pending] = await Promise.all([o.grants.get(o.siteKey), o.grants.getPending(o.siteKey)]);
   if (!pending || pending.manifestHash === current?.manifestHash) {
     if (current) {
-      if (pending) await o.grants.setPending(o.siteKey, null);
+      if (pending) await o.grants.clearPending(o.siteKey, pending.manifestHash);
       return 'accepted';
     }
     throw new Error(`No capabilities await confirmation for ${o.siteKey}; connect it again`);
@@ -181,7 +181,8 @@ export async function acceptSite(o: AcceptSiteOptions): Promise<ConfirmOutcome> 
     manifestHash: pending.manifestHash,
     acceptedAt: new Date().toISOString(),
   });
-  await o.grants.setPending(o.siteKey, null);
+  // Only that manifest: a newer one the link stored during the confirmation keeps waiting (review A11).
+  await o.grants.clearPending(o.siteKey, pending.manifestHash);
   const token = await o.secrets.get(tokenAccount(o.siteKey)).catch(() => null);
   if (token !== null) {
     await reportGrant(o.fetch ?? fetch, entry.hubUrl, token, { state: 'accepted', version: pending.manifest.version, hash: pending.manifestHash });

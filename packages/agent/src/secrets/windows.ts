@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { checkAccount, checkValue, isMissingCommand, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
+import { checkAccount, checkValue, readValue, isMissingCommand, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
 
 /** Exit status of the script when the credential does not exist. */
 const NOT_FOUND = 2;
@@ -113,7 +113,7 @@ export function windowsSecretStore(run: SecretExec, env: NodeJS.ProcessEnv): Sec
       const r = await run(exe, ARGS, `get ${target(account)}\n`);
       if (r.code === NOT_FOUND) return null;
       if (r.code !== 0) throw storeError('CredRead', r);
-      return Buffer.from(r.stdout.trim(), 'base64').toString('utf8');
+      return readValue(Buffer.from(r.stdout.trim(), 'base64').toString('utf8'));
     },
     async set(account, value) {
       checkAccount(account);

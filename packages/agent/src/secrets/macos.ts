@@ -1,4 +1,4 @@
-import { checkAccount, checkValue, isMissingCommand, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
+import { checkAccount, checkValue, readValue, isMissingCommand, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
 
 const SECURITY = '/usr/bin/security';
 /** `errSecItemNotFound` as a `security` exit status. */
@@ -38,7 +38,7 @@ export function macosSecretStore(run: SecretExec): SecretStore {
       const r = await run(SECURITY, ['find-generic-password', ...base(account), '-w'], '');
       if (r.code === NOT_FOUND) return null;
       if (r.code !== 0) throw storeError('security find-generic-password', r);
-      return r.stdout.replace(/\n$/, '');
+      return readValue(r.stdout.replace(/\n$/, ''));
     },
     async set(account, value) {
       checkAccount(account);

@@ -558,6 +558,72 @@ describe('SiteLink: final review fixes', () => {
     expect(rt.calls).toBe(1);
   });
 
+  it('a spool entry unreadable after a restart: the run ends run.incomplete and no link remains', async () => {
+    const th = await startHub();
+    th.failChunks = true;
+    const home = await newHome();
+    const spool = join(siteDir(home, siteKey(HUB_URL)), 'spool');
+    const rt = bigOutput(() => 400 * 1024);
+    const registry = await registryOf(rt);
+    const l1 = link(th, home, registry, { spillRetry: { maxAttempts: 1000 } });
+    await l1.start();
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    await expect.poll(async () => (await readdir(spool)).length, poll).toBe(2);
+    await expect.poll(() => l1.status().lastError, poll).toBeTypeOf('string');
+    await l1.abandon();
+    // The entry's meta is corrupted while the agent is down.
+    const meta = (await readdir(spool)).find((n) => n.endsWith('.json'))!;
+    await writeFile(join(spool, meta), '{broken');
+
+    th.failChunks = false;
+    const l2 = link(th, home, registry);
+    await l2.start();
+    await expect.poll(runState(th, runId), poll).toBe('incomplete');
+    const done = (await th.events(sessionId)).find((e) => e.type === 'tool.completed');
+    expect(spilledOf(done)).toBeUndefined();
+    expect(done?.payload).toMatchObject({ toolId: 't1', output: 'o'.repeat(SPILL_PREVIEW_BYTES), truncated: true, originalBytes: 400 * 1024 });
+    expect(th.calls.some((c) => c.includes('/agent/files'))).toBe(true);
+    expect(await readdir(spool)).toEqual([]);
+  });
+
+  it('a spool over its bound evicts the oldest field like a failed upload', async () => {
+    const th = await startHub();
+    th.failChunks = true;
+    const home = await newHome();
+    const rt = scripted(async function* () {
+      for (const t of ['t1', 't2', 't3']) {
+        yield { type: 'tool.started', toolId: t, name: 'Bash', kind: 'shell' };
+        yield { type: 'tool.completed', toolId: t, output: t.repeat(150 * 1024) };
+      }
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+    const l = new SiteLink({
+      site: { hubUrl: HUB_URL, token: TOKEN, transport: 'http' },
+      home,
+      registry: await registryOf(rt),
+      guard: unrestrictedGrantGuard(),
+      hello: { agentVersion: '1.0.0-test', name: 'box', os: 'linux' },
+      logger: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+      fetch: th.fetch,
+      backoff: { minMs: 10, maxMs: 50 },
+      spillRetry: { maxAttempts: 1000 },
+      flushDelayMs: 5,
+      // Room for two of the three 300 KiB fields.
+      spool: { maxBytes: 700 * 1024 },
+    });
+    closers.push(() => l.stop());
+    await l.start();
+    const sessionId = await readySession(th);
+    const runId = await startRun(th, sessionId);
+    await expect.poll(async () => (await readdir(join(siteDir(home, siteKey(HUB_URL)), 'spool'))).length, poll).toBe(4);
+    th.failChunks = false;
+    await expect.poll(runState(th, runId), poll).toBe('incomplete');
+    const done = (await th.events(sessionId)).filter((e) => e.type === 'tool.completed');
+    expect(done.map((e) => (e.payload as { truncated?: boolean }).truncated)).toEqual([true, undefined, undefined]);
+    expect(done.map((e) => spilledOf(e)?.length)).toEqual([undefined, 1, 1]);
+  });
+
   it('older hub (404) falls back to truncation', async () => {
     const th = await startHub();
     th.filesStatus = 404;

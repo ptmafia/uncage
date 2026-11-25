@@ -24,12 +24,10 @@ import { homedir } from 'node:os';
 import {
   GrantStore,
   createAgent,
-  createGrantGuard,
   importRuntime,
   loadSigningKey,
   loadSiteOptions,
   openSecretStore,
-  workspaceDir,
 } from '@uncage/agent';
 
 const home = homedir();
@@ -38,25 +36,37 @@ const grantStore = new GrantStore({ home, key: await loadSigningKey(secrets) });
 const agent = createAgent({
   sites: await loadSiteOptions(home, secrets), // the paired sites (see "Pairing")
   runtimes: [importRuntime('claude', import.meta.resolve('@uncage/runtime-claude'))],
-  grants: createGrantGuard({ store: grantStore, siteKeyOf: (site) => site, workspaceOf: (site) => workspaceDir(home, site) }),
-  grantStore,
+  grantStore, // the agent builds its guard from it
   secrets,
   onGrantPending: (e) => console.log(`${e.origin} asks for new capabilities: run uncage sites accept`),
 });
 
 await agent.start(); // resolves once every site loop has started, not once connected
 agent.status(); // per site: state, transport, lastError, outbox stats, activeRuns
+// a site paired or revoked by another process while running:
+// await agent.addSite(site); await agent.removeSite(siteKey);
 // shutdown: await agent.stop();
 ```
 
 `sites[].hubUrl` is the hub's base URL including its base path. `token` is the machine token (a
 string or an async function, read again on every `hello` and HTTP request). Two sites may not share
 a site key, i.e. the same host and port (`createAgent` throws). Other options: `home` (default `os.homedir()`), `name`, `os`,
-`agentVersion` (sent in `hello`), `outbox` bounds, `logger`, `fetch`, `link` (reconnect
+`agentVersion` (sent in `hello`), `outbox` bounds, `spool` (`maxBytes`, default 512 MiB, see "Large outputs"), `logger`, `fetch`, `link` (reconnect
 `backoff`, default 250 ms to 30 s, and `flushDelayMs`, default 20 ms) and `environment` (where runs
 execute; default `sandboxedRunEnvironment`, see "Sandbox and egress proxy"). With `grantStore` the
-agent fetches a site's new manifest and keeps it pending (`onGrantPending`); with `grantStore` and
-`secrets` it forgets a site the hub revoked.
+agent builds its guard itself (`createGrantGuard` over that store, with each loaded runtime's
+`modelHosts`), so the guard and the pending manifests can never come from two stores; `grants` (a
+guard of your own) is only for an agent without a grant store, and passing both throws. With
+`grantStore` the agent fetches a site's new manifest and keeps it pending (`onGrantPending`); with
+`grantStore` and `secrets` it forgets a site the hub revoked.
+
+`agent.addSite(site)` starts a link for a site paired while the agent runs (before `start()` it is
+only added); a site key already linked rejects with code `already_running`, and after `stop()` with
+`stopped`. `agent.removeSite(siteKey)` stops that link like `stop()` does for all (its active runs end
+`run.incomplete`, `agent_stopped`; queued reports are flushed best-effort; it waits for the runs'
+backends) and forgets it; an unknown key does nothing. Neither touches the site's files:
+`revokeSite` / `removeSite` from the pairing API do that, after the daemon has dropped the link.
+`start`, `stop`, `addSite` and `removeSite` run one at a time, in call order.
 
 ## What is stored locally
 
@@ -100,10 +110,16 @@ If the agent restarts while runs were active, each one is reported `run.incomple
 `stop()` resolves only after each run's runtime has ended (at most `STOP_WAIT_MS`, 7 s, per run,
 also for a run that already ended and whose backend still lingers) and its scratch dir is removed.
 
-`agent.start()` takes `<home>/.uncage/agent.lock` (a pid file; one whose process is gone is taken
-over) and releases it on `stop()`. Only while holding it does each site link remove the run scratch
-dirs a crashed process left under `<home>/.uncage/sites/<siteKey>/runs/`, before it accepts any
-command; when another live agent holds the lock, nothing is swept.
+`agent.start()` takes `<home>/.uncage/agent.lock` (`<pid> <process start time>`; one whose process is
+gone, or whose pid now belongs to a process started at another time, is taken over) and releases it
+on `stop()`. Only while holding it does each site link remove the run scratch dirs a crashed process
+left under `<home>/.uncage/sites/<siteKey>/runs/`, before it accepts any command; when another live
+agent holds the lock, nothing is swept. Taking over a stale lock is serialized by a second exclusive
+file (`agent.lock.takeover`), so of two processes that find the same stale lock exactly one ends up
+holding it. The same lock is exported for other processes that change a home's files:
+`takeAgentLock(home, logger?)` resolves its release, or null when another live agent holds it;
+`agentLockHolder(home)` is the live holder's pid, or null. `start()` also removes the bubblewrap
+socket dirs (`<tmpdir>/uncage-bw-<pid>-*`) of agent processes that are gone (`sweepSocketDirs`).
 
 Command ids from the hub (`sessionId`, `runId`, `approvalId`, `toolCallId`) must be letters,
 digits, `_` and `-` (1–128 characters, `ID_PATTERN` in `@uncage/protocol`); any other id answers
@@ -158,7 +174,13 @@ fails on the network or with a 5xx (or 408/429) is retried with the link's backo
 chunks the hub has not accepted, without dropping the connection: commands keep arriving. After 10
 such failures while the hub otherwise answers (`spillRetry.maxAttempts`; a hub that is down entirely
 counts nothing), the field falls back inline as below (truncated when too large, the run
-`run.incomplete`). The spool survives a restart, and a repeated upload is a no-op on the hub. The
+`run.incomplete`). The spool survives a restart, and a repeated upload is a no-op on the hub.
+The spool is bounded (`spool.maxBytes`, default 512 MiB per site, `SPOOL_MAX_BYTES`): past it the
+oldest entries are evicted, and a field that alone exceeds it is not spooled (its report goes as
+it is, truncated when too large). An evicted field, or one whose spool entry cannot be read back
+after a restart, is reported like an upload that failed after its retries with its bytes gone: the
+report keeps its preview, loses its `spilled[]` entry (no link to a file that never arrives), is
+marked `truncated` with `originalBytes`, and its run ends `run.incomplete`. The
 whole value is then downloadable from the hub (`GET /api/files/:id`). Droppable incremental events
 (`message.delta`, `tool.updated`) and events without a session are never spilled.
 
@@ -243,6 +265,11 @@ directory) goes to the guard. Nothing is silently dropped: an
 attachment the runtime cannot take, one that does not match its size or hash, one the hub does not
 serve, or `attachments` the agent cannot read in the command (malformed, more than 20) fail the run
 `run.failed` with `invalid_request` (`internal` when the hub cannot be reached) and a reason naming the attachment (and the runtime).
+The check of an attachment path (`lstat` and `realpath`) and the runtime's own read of it are two
+separate steps, so a swap in between (a symbolic link or a rename) would pass (residual TOCTOU,
+review M6). Making the swap needs a shell or another way to write in the run's scratch dir, and
+whatever can do that can already read the swapped-in target itself under the same sandbox: the
+exception does not widen what a run can read.
 
 ### Site tools over MCP
 

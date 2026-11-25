@@ -48,6 +48,8 @@ export type SiteLinkOptions = {
   guard: GrantGuard;
   hello: Omit<AgentHelloRequest, 'runtimes' | 'protocol'>;
   outbox?: { maxBytes?: number; maxAgeMs?: number };
+  /** The site's spool bound (default 512 MiB); see `AgentOptions.spool`. */
+  spool?: { maxBytes?: number };
   logger: AgentLogger;
   fetch?: typeof fetch;
   /** Reconnect backoff (exponential, full jitter). Default 250 ms to 30 s. */
@@ -262,7 +264,23 @@ export class SiteLink {
       onError: (e) => logger.error('audit: write failed', { site: this.key, error: shortError(e) }),
     });
     this.outbox = await Outbox.open(join(this.dir, 'outbox.jsonl'), { ...this.o.outbox, logger });
-    this.spool = await Spool.open(join(this.dir, 'spool'), logger);
+    // An evicted or unreadable spool entry is reported like an upload that failed after its retries:
+    // the report keeps its preview, marked truncated, and its run ends `run.incomplete`; no report
+    // names a file that never arrives (review M9, L5-T5).
+    const fileGone = async (fileId: string, bytes?: number) => {
+      this.spillRetries.delete(fileId);
+      const ref = this.outbox.spilledField(fileId);
+      if (ref) await this.outbox.unspill(fileId, ref.field, null, bytes ?? ref.bytes);
+      this.notify();
+    };
+    this.spool = await Spool.open(join(this.dir, 'spool'), logger, {
+      ...(this.o.spool?.maxBytes !== undefined && { maxBytes: this.o.spool.maxBytes }),
+      onEvict: (e) => fileGone(e.fileId, e.bytes),
+    });
+    for (const id of this.spool.lost()) {
+      logger.warn('a spilled report field was lost; its report is sent truncated', { site: this.key, fileId: id });
+      await fileGone(id);
+    }
     // File bytes always go over HTTP, also when commands and reports use the WebSocket (ledger ruling).
     this.files = hubFiles({ hubUrl: this.o.site.hubUrl, token: this.o.site.token, ...(this.o.fetch && { fetch: this.o.fetch }) });
     const sink: ReportSink = { enqueue: (r) => this.enqueue(r) };
@@ -544,7 +562,7 @@ export class SiteLink {
     const { manifest, manifestHash: hash } = parsed.data;
     const [grant, pending] = await Promise.all([grants.get(this.key), grants.getPending(this.key)]);
     if (grant?.manifestHash === hash) {
-      if (pending) await grants.setPending(this.key, null);
+      if (pending) await grants.clearPending(this.key, pending.manifestHash);
     } else if (pending?.manifestHash !== hash) {
       await grants.setPending(this.key, { manifest, manifestHash: hash });
       await this.audit.append({
@@ -719,6 +737,8 @@ export class SiteLink {
     let retryAt: number | undefined;
     for (const e of this.spool.entries()) {
       if (signal.aborted) return undefined;
+      // Evicted meanwhile (already reported).
+      if (!this.spool.has(e.fileId)) continue;
       let r = this.spillRetries.get(e.fileId);
       if (r && r.nextAt > Date.now()) {
         retryAt = Math.min(retryAt ?? Infinity, r.nextAt);

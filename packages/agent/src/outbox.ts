@@ -211,6 +211,22 @@ export class Outbox {
   }
 
   /**
+   * The spilled field a queued event names as `fileId`: its payload field and original size, or
+   * undefined when no queued report names it.
+   */
+  spilledField(fileId: string): { field: string; bytes: number } | undefined {
+    for (const e of this.entries) {
+      if (e.r.kind !== 'event' || !isRecord(e.r.payload) || !Array.isArray(e.r.payload.spilled)) continue;
+      for (const s of e.r.payload.spilled as unknown[]) {
+        if (isRecord(s) && isRecord(s.file) && s.file.fileId === fileId && typeof s.field === 'string') {
+          return { field: s.field, bytes: typeof s.file.bytes === 'number' ? s.file.bytes : 0 };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /**
    * The hub refused the file a spilled field was uploaded as (an older hub without file routes, a file
    * over its `maxFileBytes`): the event naming `fileId` gets the field back inline (`value`) without
    * its `spilled` entry, and goes the pre-files way: whole when it fits `MAX_REPORT_BYTES`, else

@@ -118,7 +118,8 @@ export async function finishConnect(o: ConnectOptions, site: DiscoveredSite, bod
     const status = { version: ex.manifest.version, hash: ex.manifestHash };
     if (outcome === 'accepted') {
       await o.grants.save(key, { siteOrigin: site.origin, manifest: ex.manifest, manifestHash: ex.manifestHash, acceptedAt: new Date().toISOString() });
-      await o.grants.setPending(key, null);
+      // Only that manifest: a newer one stored during the confirmation keeps waiting (review A11).
+      await o.grants.clearPending(key, ex.manifestHash);
       await reportGrant(fetchFn, site.hubUrl, ex.token, { state: 'accepted', ...status });
       return result('connected');
     }

@@ -3,7 +3,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../fsutil.js';
 import { secretsDir } from '../paths.js';
-import { checkAccount, checkValue, FILE_STORE_WARNING, type SecretStore } from './common.js';
+import { checkAccount, checkValue, readValue, FILE_STORE_WARNING, type SecretStore } from './common.js';
 
 /**
  * The fallback when no OS store is usable: one file per account, `~/.uncage/secrets/<sha256(account)>`,
@@ -19,7 +19,7 @@ export function fileSecretStore(home: string): SecretStore {
     async get(account) {
       checkAccount(account);
       try {
-        return await readFile(path(account), 'utf8');
+        return readValue(await readFile(path(account), 'utf8'));
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
         throw e;

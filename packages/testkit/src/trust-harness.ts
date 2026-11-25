@@ -8,14 +8,12 @@ import {
   connectLoopback,
   connectTicket,
   createAgent,
-  createGrantGuard,
   loadSigningKey,
   loadSiteOptions,
   openSecretStore,
   readAudit,
   sandboxedRunEnvironment,
   siteDir,
-  workspaceDir,
   type Agent,
   type AuditEntry,
   type ConnectResult,
@@ -278,7 +276,7 @@ async function until<T>(f: () => Promise<T | undefined>, timeoutMs: number, what
  * The trust stack end to end (spec §6): an in-process hub serving `o.manifest`; a fresh agent home
  * (file secret store, Ed25519 grant key) paired with it (`connectLoopback` with a fake browser that
  * follows the redirect, or `connectTicket`) accepting the manifest by hash; then an agent started
- * from the site registry with the keychain-style token source, the real `createGrantGuard` over the
+ * from the site registry with the keychain-style token source, the grant guard it builds over the
  * signed grant, the grant store, and `sandboxedRunEnvironment` (`o.sandbox`, default `weak`).
  */
 export async function trustHarness(o: TrustHarnessOptions): Promise<TrustHarness> {
@@ -324,7 +322,6 @@ export async function trustHarness(o: TrustHarnessOptions): Promise<TrustHarness
       home,
       sites,
       runtimes: o.runtimes,
-      grants: createGrantGuard({ store: grants, siteKeyOf: (s) => s, workspaceOf: (s) => workspaceDir(home, s) }),
       grantStore: grants,
       secrets,
       environment,

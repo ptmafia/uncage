@@ -84,7 +84,8 @@ export function isMissingCommand(e: unknown): boolean {
   return (e as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
 }
 
-const ACCOUNT_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+/** Starts with a letter or digit: never `-x` (read as an option by a store's command line, review A16). */
+const ACCOUNT_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const VALUE_RE = /^[\x20-\x7e]+$/;
 
 /** Account names are plain tokens, so no backend has to quote them. */
@@ -98,6 +99,19 @@ export function checkValue(value: string): void {
     throw new Error('Secret values must be non-empty single-line printable ASCII (encode binary data, e.g. base64)');
   }
   if (value.length > MAX_SECRET_LENGTH) throw new Error(`Secret values are limited to ${MAX_SECRET_LENGTH} characters`);
+}
+
+/**
+ * A value a backend returned, held to the same rules as a stored one (review A16): a store edited by
+ * something else (several lines, control characters) is an error, never passed on.
+ */
+export function readValue(value: string): string {
+  try {
+    checkValue(value);
+  } catch {
+    throw new Error('The secret store returned a value that is not single-line printable ASCII; it was not used');
+  }
+  return value;
 }
 
 /** The error for an OS store command that failed. Never includes stdout (it may hold the secret). */

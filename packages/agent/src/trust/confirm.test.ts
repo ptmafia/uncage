@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { dialogBody, DIALOG_TIMEOUT_S, powershellScript, type ExecFn } from './confirm-dialog.js';
+import { dialogBody, DIALOG_TIMEOUT_S, kdialogText, powershellScript, type ExecFn } from './confirm-dialog.js';
 import { DEFAULT_MANIFEST } from '@uncage/protocol';
 import { grantText, type GrantText } from './confirm-text.js';
 import { siteIdentity } from './identity.js';
@@ -195,7 +195,7 @@ describe('confirmGrant: gui', () => {
       '--title',
       text.title,
       '--warningyesnocancel',
-      dialogBody(text),
+      kdialogText(dialogBody(text)),
       '--yes-label',
       "Don't allow",
       '--no-label',
@@ -206,6 +206,17 @@ describe('confirmGrant: gui', () => {
     expect(await confirm('gui', deps({ platform: 'linux', exec: exitWith(1), env, findCommand }))).toBe('accepted');
     expect(await confirm('gui', deps({ platform: 'linux', exec: exitWith(2), env, findCommand }))).toBe('declined');
     expect(await confirm('gui', deps({ platform: 'linux', exec: exitWith(124), env, findCommand }))).toBe('declined');
+  });
+
+  it('kdialog shows site text as written, never as markup (review A13)', async () => {
+    const findCommand = vi.fn(async (c: string) => (c === 'kdialog' ? '/usr/bin/kdialog' : null));
+    const exec = ok();
+    const evil = { ...text, lines: ['<b>x</b> & <a href="https://evil.test">click</a>'], warnings: [] };
+    await confirmGrant({ text: evil, manifestHash: HASH, mode: 'gui', deps: deps({ platform: 'linux', exec, env: { DISPLAY: ':0' }, findCommand }) });
+    const shown = exec.mock.calls[0]![1].find((a: string) => a.startsWith('<qt>'))!;
+    expect(shown).toContain('&lt;b&gt;x&lt;/b&gt; &amp; &lt;a href="https://evil.test"&gt;');
+    expect(shown).not.toContain('<b>');
+    expect(kdialogText('a\nb')).toBe('<qt>a<br>b</qt>');
   });
 
   it('the dialog body puts the warnings before the capability lines', () => {

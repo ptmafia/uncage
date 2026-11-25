@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { checkAccount, checkValue, isMissingCommand, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
+import { checkAccount, checkValue, readValue, isMissingCommand, SECRET_SERVICE, storeError, type SecretExec, type SecretStore } from './common.js';
 
 const SECRET_TOOL = 'secret-tool';
 
@@ -51,7 +51,7 @@ export function linuxSecretStore(run: SecretExec): SecretStore {
       const r = await run(SECRET_TOOL, ['lookup', ...attrs(account)], '');
       if (notFound(r)) return null;
       if (r.code !== 0) throw storeError('secret-tool lookup', r);
-      return r.stdout.replace(/\n$/, '');
+      return readValue(r.stdout.replace(/\n$/, ''));
     },
     async set(account, value) {
       checkAccount(account);

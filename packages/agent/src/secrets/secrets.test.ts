@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -191,7 +191,28 @@ describe('secret store', () => {
       await expect(s.set('grant-signing-key', 'x'.repeat(1025))).rejects.toThrow(/1024/);
       await expect(s.set('token:a" -w "x', 'v')).rejects.toThrow(/account/);
       await expect(s.get('a b')).rejects.toThrow(/account/);
+      // Never read as an option by the store's command (review A16).
+      for (const bad of ['-x', '.hidden', ':a', '-w']) await expect(s.get(bad)).rejects.toThrow(/account/);
     }
+  });
+
+  it('a value read back that is not single-line printable ASCII is an error (review A16)', async () => {
+    const multi = 'line1\nline2';
+    const os = {
+      darwin: async () => ({ code: 0, stdout: `${multi}\n`, stderr: '' }),
+      linux: async () => ({ code: 0, stdout: `${multi}\n`, stderr: '' }),
+      win32: async () => ({ code: 0, stdout: Buffer.from(multi).toString('base64'), stderr: '' }),
+    } satisfies Record<string, SecretExec>;
+    for (const platform of ['darwin', 'linux', 'win32'] as const) {
+      const s = await openSecretStore({ home: await tmp(), platform, run: os[platform], env: dbusEnv });
+      await expect(s.get('token:site.test'), platform).rejects.toThrow(/not single-line/);
+    }
+    const home = await tmp();
+    const file = await openSecretStore({ home, prefer: 'file' });
+    await file.set('token:site.test', 'ok');
+    const [name] = await readdir(secretsDir(home));
+    await writeFile(join(secretsDir(home), name!), multi);
+    await expect(file.get('token:site.test')).rejects.toThrow(/not single-line/);
   });
 });
 

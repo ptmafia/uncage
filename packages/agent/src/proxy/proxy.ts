@@ -26,6 +26,10 @@ export interface EgressProxyOptions {
   resolve?: (host: string) => Promise<string>;
   /** Close a tunnel or connection idle this long (ms). Default 10 minutes. */
   idleTimeoutMs?: number;
+  /** A name not resolved within this long gets `502` (ms). Default `PROXY_RESOLVE_TIMEOUT_MS`. */
+  resolveTimeoutMs?: number;
+  /** Connections open at once; more are refused (review A9). Default `PROXY_MAX_CONNECTIONS`. */
+  maxConnections?: number;
 }
 
 export interface EgressProxy {
@@ -41,6 +45,10 @@ export interface EgressProxy {
 export const PROXY_MAX_HEADER_BYTES = 16 * 1024;
 /** How long a client may take to send a request head (ms). */
 const HEADERS_TIMEOUT_MS = 10_000;
+/** Longest a name lookup may take before the request gets `502` (review A9). */
+export const PROXY_RESOLVE_TIMEOUT_MS = 5000;
+/** Most connections a run's proxy keeps open at once; more are refused (review A9). */
+export const PROXY_MAX_CONNECTIONS = 256;
 const DEFAULT_IDLE_MS = 600_000;
 
 const HOP_BY_HOP = new Set([
@@ -147,7 +155,16 @@ export async function startEgressProxy(o: EgressProxyOptions): Promise<EgressPro
     throw new Error('the egress proxy listens only on 127.0.0.1 or a Unix socket');
   }
   const allow = [...o.allow];
-  const resolve = o.resolve ?? defaultResolve;
+  const lookupName = o.resolve ?? defaultResolve;
+  const resolveMs = o.resolveTimeoutMs ?? PROXY_RESOLVE_TIMEOUT_MS;
+  /** `lookupName`, rejecting after `resolveMs` (a resolver that never answers holds nothing open). */
+  const resolve = (host: string): Promise<string> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      lookupName(host),
+      new Promise<never>((_, fail) => (timer = setTimeout(() => fail(new Error('resolve timed out')), resolveMs))),
+    ]).finally(() => clearTimeout(timer));
+  };
   const idleMs = o.idleTimeoutMs ?? DEFAULT_IDLE_MS;
   const sockets = new Set<Duplex>();
   let closed = false;
@@ -295,6 +312,7 @@ export async function startEgressProxy(o: EgressProxyOptions): Promise<EgressPro
 
   const server = createServer({ maxHeaderSize: PROXY_MAX_HEADER_BYTES, requestTimeout: 0, headersTimeout: HEADERS_TIMEOUT_MS });
   server.timeout = idleMs;
+  server.maxConnections = o.maxConnections ?? PROXY_MAX_CONNECTIONS;
   server.on('connection', (s: Socket) => track(s));
   // Nothing a client sends may throw out of a listener (that would end the agent).
   server.on('request', (req: IncomingMessage, res: ServerResponse) => {

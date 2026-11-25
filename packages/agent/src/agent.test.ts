@@ -213,7 +213,7 @@ describe('createAgent: agent lock and run dir sweep', () => {
     const agent = agentOn(home);
     closers.push(() => agent.stop());
     await agent.start();
-    expect(readFileSync(lockFile(home), 'utf8').trim()).toBe(String(process.pid));
+    expect(readFileSync(lockFile(home), 'utf8').split(' ')[0]).toBe(String(process.pid));
     expect(starts).toEqual([{ sweepRuns: true }]);
     expect(existsSync(dir)).toBe(false);
     await agent.stop();
@@ -249,7 +249,21 @@ describe('createAgent: agent lock and run dir sweep', () => {
     await agent.start();
     expect(starts).toEqual([{ sweepRuns: true }]);
     expect(existsSync(dir)).toBe(false);
-    expect(readFileSync(lockFile(home), 'utf8').trim()).toBe(String(process.pid));
+    expect(readFileSync(lockFile(home), 'utf8').split(' ')[0]).toBe(String(process.pid));
+  });
+
+  it('start removes bwrap socket dirs a crashed agent left in the temp dir (review B12)', async () => {
+    const dead = join(tmpdir(), `uncage-bw-${await deadPid()}-AbC123`);
+    const live = join(tmpdir(), `uncage-bw-${process.pid}-XyZ789`);
+    await mkdir(dead, { recursive: true });
+    await writeFile(join(dead, 'proxy'), '');
+    await mkdir(live, { recursive: true });
+    closers.push(async () => void (await import('node:fs/promises')).rm(live, { recursive: true, force: true }));
+    const agent = agentOn(await mkdtemp(join(tmpdir(), 'uncage-agent-')));
+    closers.push(() => agent.stop());
+    await agent.start();
+    expect(existsSync(dead)).toBe(false);
+    expect(existsSync(live)).toBe(true);
   });
 
   it('two agents in one process on the same home: only the first sweeps', async () => {
@@ -267,5 +281,104 @@ describe('createAgent: agent lock and run dir sweep', () => {
     expect(existsSync(lockFile(home))).toBe(true);
     await a.stop();
     expect(existsSync(lockFile(home))).toBe(false);
+  });
+});
+
+describe('createAgent: sites at runtime', () => {
+  /** A runtime that ends each run at once, or holds it until aborted when `hold` is set. */
+  const runtime = (o: { hold?: boolean } = {}) =>
+    scriptedRuntime('fake', async function* (_input, ctx) {
+      yield { type: 'message.started', messageId: 'm' };
+      if (o.hold) {
+        await new Promise<void>((r) => (ctx.signal.aborted ? r() : ctx.signal.addEventListener('abort', () => r(), { once: true })));
+        return;
+      }
+      yield { type: 'message.completed', messageId: 'm', text: 'hi' };
+      yield { type: 'run.ended', outcome: 'completed' };
+    });
+
+  const agentWith = async (th: Awaited<ReturnType<typeof startHub>>, rt: ReturnType<typeof runtime>, sites = [] as { hubUrl: string; token: string; transport: 'http' }[]) => {
+    const home = await mkdtemp(join(tmpdir(), 'uncage-agent-'));
+    const calls: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      calls.push(new Request(input, init).url);
+      return th.fetch(input, init);
+    };
+    const agent = createAgent({
+      home,
+      sites,
+      runtimes: [{ id: 'fake', load: async () => rt }],
+      environment: defaultRunEnvironment({ home }),
+      grants: unrestrictedGrantGuard(),
+      fetch,
+      logger: quiet,
+      link: { backoff: { minMs: 10, maxMs: 50 }, flushDelayMs: 5 },
+    });
+    closers.push(() => agent.stop());
+    return { agent, calls, home };
+  };
+  const site = { hubUrl: HUB_URL, token: TOKEN, transport: 'http' as const };
+
+  it('addSite starts a link while running', async () => {
+    const th = await startHub();
+    const { agent } = await agentWith(th, runtime());
+    await agent.start();
+    expect(agent.status()).toEqual([]);
+    await agent.addSite(site);
+    expect(agent.status().map((s) => s.site)).toEqual([siteKey(HUB_URL)]);
+    const { session } = (await th.api('POST', '/sessions', { machineId: 'm1', runtime: 'fake' })) as { session: { id: string } };
+    await expect.poll(async () => (await th.store.tx((t) => t.getSession(session.id)))?.status, { timeout: 4000 }).toBe('ready');
+    const { run } = (await th.api('POST', `/sessions/${session.id}/runs`, { prompt: 'hello', idempotencyKey: 'k1' })) as { run: { id: string } };
+    await expect.poll(async () => (await th.store.tx((t) => t.getRun(run.id)))?.state, { timeout: 4000 }).toBe('completed');
+    expect(agent.status()[0]?.state).toBe('online');
+  });
+
+  it('addSite rejects a duplicate siteKey', async () => {
+    const th = await startHub();
+    const { agent } = await agentWith(th, runtime(), [site]);
+    await agent.start();
+    await expect(agent.addSite({ ...site, hubUrl: `${PUBLIC}/other` })).rejects.toMatchObject({ code: 'already_running' });
+    expect(agent.status()).toHaveLength(1);
+    await agent.stop();
+    await expect(agent.addSite({ hubUrl: 'https://b.test/uncage', token: 't' })).rejects.toMatchObject({ code: 'stopped' });
+  });
+
+  it('removeSite ends active runs incomplete and stops the link', async () => {
+    const th = await startHub();
+    const { agent, calls } = await agentWith(th, runtime({ hold: true }), [site]);
+    await agent.start();
+    const { session } = (await th.api('POST', '/sessions', { machineId: 'm1', runtime: 'fake' })) as { session: { id: string } };
+    await expect.poll(async () => (await th.store.tx((t) => t.getSession(session.id)))?.status, { timeout: 4000 }).toBe('ready');
+    const { run } = (await th.api('POST', `/sessions/${session.id}/runs`, { prompt: 'hello', idempotencyKey: 'k1' })) as { run: { id: string } };
+    await expect.poll(() => agent.status()[0]?.activeRuns, { timeout: 4000 }).toBe(1);
+    await agent.removeSite(siteKey(HUB_URL));
+    expect(agent.status()).toEqual([]);
+    expect((await th.store.tx((t) => t.getRun(run.id)))?.state).toBe('incomplete');
+    const events = await th.store.tx((t) => t.readEvents(session.id, 0, 1000));
+    expect(events.find((e) => e.type === 'run.incomplete')?.payload).toMatchObject({ reason: 'agent_stopped' });
+    // No further hub calls once removed.
+    const n = calls.length;
+    await new Promise((r) => setTimeout(r, 300));
+    expect(calls.length).toBe(n);
+    // Unknown keys are a no-op.
+    await agent.removeSite('nope.test');
+  });
+});
+
+describe('createAgent: one guard from the grant store (review A12)', () => {
+  it('builds its guard from grantStore and refuses a separate guard', async () => {
+    const { GrantStore } = await import('./trust/grant-store.js');
+    const home = await mkdtemp(join(tmpdir(), 'uncage-agent-'));
+    const store = new GrantStore({ home, key: { keyId: 'k', sign: () => 's', verify: () => false } });
+    expect(() =>
+      createAgent({ home, sites: [], runtimes: [], grants: unrestrictedGrantGuard(), grantStore: store }),
+    ).toThrow('either grants or grantStore');
+    expect(() => createAgent({ home, sites: [], runtimes: [] })).toThrow('needs grants or grantStore');
+    createAgent({ home, sites: [{ hubUrl: 'https://a.test/uncage', token: 't' }], runtimes: [], grantStore: store });
+    const guard = made[0]!.guard as { status?: unknown; refresh?: unknown };
+    // The grant-backed guard (it reports and re-reads grants), not an unrestricted one.
+    expect(guard.status).toBeTypeOf('function');
+    expect(guard.refresh).toBeTypeOf('function');
+    expect(await made[0]!.guard.check('a.test', { kind: 'command', op: 'startRun', runtime: 'fake', permission: 'read' })).toMatchObject({ allow: false, code: 'grant_pending' });
   });
 });

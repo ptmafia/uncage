@@ -4,7 +4,7 @@ import { connect, createServer, type AddressInfo, type Server, type Socket } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isBlockedAddress, startEgressProxy, type EgressDecision, type EgressProxy } from './proxy.js';
+import { PROXY_MAX_CONNECTIONS, isBlockedAddress, startEgressProxy, type EgressDecision, type EgressProxy } from './proxy.js';
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -335,6 +335,34 @@ describe('egress proxy', () => {
   it('an unresolvable allowed host gets 502', async () => {
     const { p } = await proxy({ allow: ['allowed.test'], resolve: resolveMap({}) });
     expect((await raw({ port: p.port! }, 'CONNECT allowed.test:443 HTTP/1.1\r\n\r\n')).status).toBe(502);
+  });
+
+  it('a resolver that never answers gets 502 within the timeout (review A9)', async () => {
+    const { p } = await proxy({ allow: ['allowed.test'], resolve: () => new Promise<string>(() => {}), resolveTimeoutMs: 200 });
+    const t0 = performance.now();
+    const r = await raw({ port: p.port! }, 'CONNECT allowed.test:443 HTTP/1.1\r\n\r\n');
+    expect(r.status).toBe(502);
+    expect(performance.now() - t0).toBeGreaterThanOrEqual(150);
+  });
+
+  it(`at most ${PROXY_MAX_CONNECTIONS} connections at once: the next one is refused (review A9)`, async () => {
+    const { p } = await proxy({ allow: [] });
+    const open: Socket[] = [];
+    const connectOne = () =>
+      new Promise<Socket>((resolve) => {
+        const s = connect(p.port!, '127.0.0.1', () => resolve(s));
+        s.on('error', () => {});
+        cleanups.push(() => void s.destroy());
+      });
+    for (let i = 0; i < PROXY_MAX_CONNECTIONS; i++) open.push(await connectOne());
+    const extra = await connectOne();
+    await closed(extra);
+    expect(extra.destroyed).toBe(true);
+    // The others were accepted and stay open: one still gets an answer.
+    expect(open.every((s) => !s.destroyed)).toBe(true);
+    const first = open[0]!;
+    first.write('CONNECT denied.test:443 HTTP/1.1\r\n\r\n');
+    expect(await readUntil(first, '403')).toContain('403');
   });
 
   it('an allowed target that refuses the connection gets 502', async () => {

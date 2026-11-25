@@ -30,6 +30,7 @@ const V1: CapabilityManifest = {
   maxPermission: 'read',
 };
 const V2: CapabilityManifest = { ...V1, version: 2, shell: 'workspace', network: { allow: ['api.example.net'] }, maxPermission: 'write' };
+const V3: CapabilityManifest = { ...V2, version: 3, tools: ['search'] };
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -39,10 +40,11 @@ const poll = { timeout: 5000, interval: 20 };
 
 type Home = { home: string; secrets: SecretStore; grants: GrantStore };
 
-async function connected(capabilities: CapabilityManifest = V1, confirm: ConnectOptions['confirm'] = async () => 'accepted') {
+async function connected(capabilities: CapabilityManifest = V1, confirm: ConnectOptions['confirm'] = async () => 'accepted', before?: (a: Home) => void) {
   const h = await startPairingHub({ capabilities });
   closers.push(() => h.close());
   const a = await agentHome();
+  before?.(a);
   const r = await connectTicket({
     url: SITE,
     ticket: (await h.issueTicket()).ticket,
@@ -269,12 +271,10 @@ describe('createAgent trust wiring', () => {
     const { h, a, r } = await connected(V1);
     await h.reconfigure(V2);
     const events: GrantPendingEvent[] = [];
-    const guard = createGrantGuard({ store: a.grants, siteKeyOf: (s) => s, workspaceOf: (s) => workspaceDir(a.home, s) });
     const agent = createAgent({
       home: a.home,
       sites: (await loadSiteOptions(a.home, a.secrets)).map((s) => ({ ...s, transport: 'http' as const })),
       runtimes: [],
-      grants: guard,
       grantStore: a.grants,
       secrets: a.secrets,
       onGrantPending: (e) => events.push(e),
@@ -294,12 +294,10 @@ describe('createAgent trust wiring', () => {
     const { h, a, r } = await connected(V1);
     // The daemon's GrantStore, built without an audit callback: createAgent wires it.
     const store = new GrantStore({ home: a.home, key: await loadSigningKey(a.secrets) });
-    const guard = createGrantGuard({ store, siteKeyOf: (s) => s, workspaceOf: (s) => workspaceDir(a.home, s) });
     const agent = createAgent({
       home: a.home,
       sites: (await loadSiteOptions(a.home, a.secrets)).map((s) => ({ ...s, transport: 'http' as const })),
       runtimes: [],
-      grants: guard,
       grantStore: store,
       secrets: a.secrets,
       fetch: h.fetch,
@@ -361,6 +359,40 @@ describe('acceptSite', () => {
     await expect(acceptSite({ ...base, siteKey: 'other.test' })).rejects.toThrow(/not connected/i);
   });
 
+  it('a newer pending manifest stored during the confirmation survives acceptance of the older one (review A11)', async () => {
+    const { h, a, r } = await connected(V1);
+    await a.grants.setPending(r.siteKey, { manifest: V2, manifestHash: await manifestHash(V2) });
+    const h3 = await manifestHash(V3);
+    const out = await acceptSite({
+      home: a.home,
+      siteKey: r.siteKey,
+      secrets: a.secrets,
+      grants: a.grants,
+      // The link stores V3 while the user is still reading V2.
+      confirm: async () => {
+        await a.grants.setPending(r.siteKey, { manifest: V3, manifestHash: h3 });
+        return 'accepted';
+      },
+      runtimes: TEST_RUNTIMES,
+      sandbox: 'weak',
+      fetch: h.fetch,
+    });
+    expect(out).toBe('accepted');
+    expect((await a.grants.get(r.siteKey))?.manifest.version).toBe(2);
+    expect((await a.grants.getPending(r.siteKey))?.manifestHash).toBe(h3);
+  });
+
+  it('clearPending clears only the named manifest', async () => {
+    const { a, r } = await connected(V1);
+    const h2 = await manifestHash(V2);
+    await a.grants.setPending(r.siteKey, { manifest: V2, manifestHash: h2 });
+    expect(await a.grants.clearPending(r.siteKey, 'sha256:other')).toBe(false);
+    expect((await a.grants.getPending(r.siteKey))?.manifestHash).toBe(h2);
+    expect(await a.grants.clearPending(r.siteKey, h2)).toBe(true);
+    expect(await a.grants.getPending(r.siteKey)).toBeNull();
+    expect(await a.grants.clearPending(r.siteKey, h2)).toBe(false);
+  });
+
   it('declining a site that never had an accepted grant revokes the machine and forgets the site (review A3/B8)', async () => {
     const { h, a, r } = await connected(V1, async () => 'pending');
     expect(await h.machines()).toHaveLength(1);
@@ -388,6 +420,22 @@ describe('acceptSite', () => {
 });
 
 describe('connect rollback (review A5/B8)', () => {
+  it('a newer pending manifest stored during the connect confirmation survives (review A11)', async () => {
+    const h3 = await manifestHash(V3);
+    let store: GrantStore | undefined;
+    let key = '';
+    const { a, r } = await connected(V1, async () => {
+      await store!.setPending(key, { manifest: V3, manifestHash: h3 });
+      return 'accepted';
+    }, (home) => {
+      store = home.grants;
+      key = new URL(SITE).host;
+    });
+    expect(r.status).toBe('connected');
+    expect((await a.grants.get(r.siteKey))?.manifest.version).toBe(1);
+    expect((await a.grants.getPending(r.siteKey))?.manifestHash).toBe(h3);
+  });
+
   it('a failure after the token was stored revokes the machine on the hub and forgets the site', async () => {
     const h = await startPairingHub({ capabilities: V1 });
     closers.push(() => h.close());
