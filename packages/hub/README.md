@@ -119,7 +119,8 @@ that never reported them. `POST /api/sessions/:id/settings { settings: { model?,
 into the session's settings (`null` clears a key), appends `session.updated` and an `updateSettings`
 command, and answers `{ session }`. A `model` outside the runtime's list is refused 400 when the
 agent declared the list authoritative; an `effort` outside a non-empty `efforts` list likewise.
-Without a report the hub accepts and the agent decides.
+Without a report the hub accepts and the agent decides. Other keys are kept and passed on, but the
+merged settings are at most 16 KiB of JSON (413 `invalid_request` otherwise; clear keys with `null`).
 
 ### Files and attachments
 

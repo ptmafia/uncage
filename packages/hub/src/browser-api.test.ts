@@ -614,6 +614,18 @@ describe('phase 5 browser routes', () => {
     expect((start.args as { settings: unknown }).settings).toEqual({ model: 'opus' });
   });
 
+  it('merged settings stay bounded: keys added request by request cannot grow past 16 KiB', async () => {
+    const big = 'x'.repeat(6 * 1024);
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { a: big } } })).status).toBe(200);
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { b: big } } })).status).toBe(200);
+    const over = await call('POST', '/api/sessions/s1/settings', { body: { settings: { c: big } } });
+    expect([over.status, over.json.code]).toEqual([413, 'invalid_request']);
+    // Nothing of the refused request was stored or sent; clearing a key makes room again.
+    expect(Object.keys((await store.tx((t) => t.getSession('s1')))!.settings).sort()).toEqual(['a', 'b']);
+    expect((await commands()).filter((c) => c.op === 'updateSettings')).toHaveLength(2);
+    expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { a: null, c: big } } })).status).toBe(200);
+  });
+
   it('settings are accepted without stored capabilities or with a non-authoritative list', async () => {
     expect((await call('POST', '/api/sessions/s1/settings', { body: { settings: { model: 'anything' } } })).status).toBe(200);
     await setRuntimes('m1', [{ id: 'claude', available: true, capabilities: caps({ modelsAuthoritative: false, efforts: [] }) }]);

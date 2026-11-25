@@ -512,6 +512,15 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
           if (v === null) delete settings[k];
           else if (v !== undefined) settings[k] = v;
         }
+        // The cap is per request on the body and on the merged result, so keys added one request at a
+        // time cannot grow every later updateSettings / startRun command without bound.
+        const merged = new TextEncoder().encode(JSON.stringify(settings)).byteLength;
+        if (merged > SETTINGS_BODY_BYTES) {
+          throw new HubHttpError(413, {
+            code: 'invalid_request',
+            message: `A session's settings are at most ${SETTINGS_BODY_BYTES} bytes of JSON (these would be ${merged}); clear some with null`,
+          });
+        }
         const cmd = await t.appendCommand(machine.id, {
           id: randomId('settings_'),
           op: 'updateSettings',
