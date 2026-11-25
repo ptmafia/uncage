@@ -14,10 +14,20 @@ export type ProbedRuntimes = {
 
 /**
  * Loads and probes every configured runtime (`runtimeSources`) as the agent does (`RuntimeRegistry`:
- * a missing package, a failed probe or a timeout makes only that runtime unavailable, with a reason).
+ * a missing package, a failed probe or a timeout makes only that runtime unavailable, with a reason),
+ * except that ACP agents are only detected (PATH lookup, `--version` for Gemini CLI and OpenCode):
+ * a diagnostic never starts an ACP agent (`gemini --acp`, `opencode acp`, a custom command).
  */
-export async function probeRuntimes(o: { config: CliConfig; home: string; sources?: RuntimeSource[]; timeoutMs?: number }): Promise<ProbedRuntimes> {
-  const registry = new RuntimeRegistry(o.sources ?? runtimeSources(o.config, { home: o.home }), undefined, o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {});
+export async function probeRuntimes(o: {
+  config: CliConfig;
+  home: string;
+  sources?: RuntimeSource[];
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): Promise<ProbedRuntimes> {
+  const detect = { env: o.env ?? process.env, platform: o.platform ?? process.platform };
+  const registry = new RuntimeRegistry(o.sources ?? runtimeSources(o.config, { home: o.home, detect }), undefined, o.timeoutMs !== undefined ? { timeoutMs: o.timeoutMs } : {});
   await registry.load();
   const rows: RuntimeRow[] = [];
   const metas = new Map<string, RuntimeMeta>();

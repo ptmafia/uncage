@@ -113,7 +113,7 @@ async function list(d: RuntimesDeps, io: Io, o: { json: boolean; all: boolean; r
   } else registry = await loadRegistry(home);
 
   const [probed, sites, discovered] = await Promise.all([
-    probeRuntimes({ config, home, ...(d.sources && { sources: d.sources(config, home) }) }),
+    probeRuntimes({ config, home, ...(d.sources && { sources: d.sources(config, home) }), ...(d.env && { env: d.env }), ...(d.platform && { platform: d.platform }) }),
     listSites(home),
     discoverAgents({ registry, config, which: whichOf(d), ...(d.acpPlatform !== undefined && { platform: d.acpPlatform }) }),
   ]);
@@ -353,9 +353,10 @@ async function remove(d: RuntimesDeps, io: Io, id: string): Promise<number> {
   if ((name === 'claude' || name === 'codex') && r[name].enabled) {
     next = { ...config, runtimes: { ...r, [name]: { enabled: false } } };
   } else {
+    // Bare `claude` always means native Claude Code (as in `add`), never the ACP preset.
     const matches = (e: AcpConfigEntry) => {
       const rid = acpEntryId(e);
-      return rid === name || ('preset' in e && (name === e.preset || name === PRESET_REGISTRY_IDS[e.preset])) || (!('preset' in e) && registryRuntimeId(name) === rid);
+      return rid === name || ('preset' in e && ((name === e.preset && name !== 'claude') || name === PRESET_REGISTRY_IDS[e.preset])) || (!('preset' in e) && registryRuntimeId(name) === rid);
     };
     const acp = r.acp.find(matches);
     if (acp) {

@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { RuntimeMeta } from '@uncage/protocol';
@@ -8,11 +8,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ACP_REGISTRY_URL, loadRegistry, parseRegistry, refreshRegistry, registryCachePath, splitCommandLine } from '../acp-registry.js';
 import { configFile, loadConfig } from '../config.js';
 import { captureIo, fakeTerminal } from '../test-site.js';
+import { doctorCommand } from './doctor.js';
 import { runtimesCommand, type RuntimesDeps } from './runtimes.js';
 
 let home: string;
 let bin: string;
 beforeEach(async () => {
+  installed = new Set();
   home = realpathSync(await mkdtemp(join(tmpdir(), 'uncage-rt-')));
   bin = join(home, 'bin');
   await mkdir(bin);
@@ -40,7 +42,52 @@ async function run(args: string[], o: Partial<RuntimesDeps> = {}) {
   return { code, out: io.stdout.join('\n'), err: io.stderr.join('\n') };
 }
 
+/** A fake ACP agent on PATH that logs each argv it is started with and answers `--version`. */
+async function fakeAgent(name: string, version: string): Promise<string> {
+  const log = join(home, `${name}.log`);
+  const file = join(bin, name);
+  await writeFile(file, `#!/bin/sh\necho "$*" >> '${log}'\n[ "$1" = "--version" ] && echo "${version}"\nexit 0\n`);
+  await chmod(file, 0o755);
+  return log;
+}
+
+const startedWith = async (log: string): Promise<string[]> => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean);
+
 describe('uncage runtimes list', () => {
+  it('runtimes list and doctor only detect the default ACP presets: never start them with their ACP args', async () => {
+    // The real @uncage/runtime-acp with the default config (gemini and opencode presets). The fakes are on the
+    // process PATH too, so starting the agent (as its probe handshake would) would be logged.
+    vi.stubEnv('PATH', bin);
+    const gemini = await fakeAgent('gemini', '0.9.1');
+    const opencode = await fakeAgent('opencode', '1.2.3');
+    const json = JSON.parse((await run(['--json'])).out) as { runtimes: { id: string; available: boolean; version?: string }[] };
+    expect(json.runtimes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'acp-gemini', available: true, version: '0.9.1' }),
+        expect.objectContaining({ id: 'acp-opencode', available: true, version: '1.2.3' }),
+      ]),
+    );
+    const io = captureIo();
+    await doctorCommand({ env: { UNCAGE_HOME: home, UNCAGE_TEST: '1', UNCAGE_SECRET_STORE: 'file', PATH: bin }, serviceUnit: async () => null }).run([], io);
+    expect(io.stdout.join('\n')).toMatch(/ok\s+runtime acp-gemini\s+Gemini CLI \(ACP\) 0\.9\.1/);
+    expect(await startedWith(gemini)).toEqual(['--version', '--version']);
+    expect(await startedWith(opencode)).toEqual(['--version', '--version']);
+
+    // A custom (added) ACP command and the Claude ACP preset are only looked up on PATH: not started at all.
+    const custom = await fakeAgent('myagent', '1.0.0');
+    const adapter = await fakeAgent('claude-agent-acp', '0.1.0');
+    await mkdir(join(home, '.uncage'), { recursive: true });
+    await writeFile(
+      configFile(home),
+      JSON.stringify({ runtimes: { claude: { enabled: false }, codex: { enabled: false }, acp: [{ preset: 'claude' }, { id: 'acp-myagent', displayName: 'My agent', command: ['myagent', '--stdio'] }] } }),
+    );
+    const listed = JSON.parse((await run(['--json'])).out) as { runtimes: { id: string; available: boolean }[] };
+    expect(listed.runtimes).toEqual([expect.objectContaining({ id: 'acp-claude', available: true }), expect.objectContaining({ id: 'acp-myagent', available: true })]);
+    expect(await startedWith(custom)).toEqual([]);
+    expect(await startedWith(adapter)).toEqual([]);
+  });
+
+
   it('runtimes list shows codex unavailable with its hint when not installed', async () => {
     // The real runtime packages, with nothing on PATH: Codex is not found.
     vi.stubEnv('PATH', bin);
@@ -112,7 +159,11 @@ describe('uncage runtimes add / remove', () => {
     await expect(run(['remove', 'codex'])).rejects.toMatchObject({ code: 'runtime_unknown' });
     expect((await run(['add', 'codex', '--yes'])).code).toBe(0);
     expect((await loadConfig(home)).runtimes.codex.enabled).toBe(true);
-    installed = new Set();
+    // Bare `claude` is native Claude Code only: removing it twice never removes the ACP preset.
+    expect((await run(['add', 'acp-claude', '--yes'])).code).toBe(0);
+    expect((await run(['remove', 'claude'])).code).toBe(0);
+    await expect(run(['remove', 'claude'])).rejects.toMatchObject({ code: 'runtime_unknown' });
+    expect((await loadConfig(home)).runtimes.acp).toContainEqual({ preset: 'claude' });
   });
 
   it('runtimes add without a TTY and without --yes refuses', async () => {

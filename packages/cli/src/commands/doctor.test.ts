@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FILE_STORE_WARNING, GrantStore, loadSigningKey, openSecretStore, sitesFile, type SecretExec } from '@uncage/agent';
@@ -55,10 +55,17 @@ describe('uncage doctor', () => {
       calls.push([file, ...args]);
       return { code: 36, stdout: '', stderr: 'security: SecKeychainCopyDefault: User interaction is not allowed.' };
     };
+    // A connected site: it cannot be checked, but nothing tells the user to revoke it (unlocking is enough).
+    await mkdir(join(home, '.uncage'), { recursive: true });
+    await writeFile(sitesFile(home), JSON.stringify({ sites: [{ siteKey: 'a.test', origin: 'https://a.test', hubUrl: 'https://a.test/uncage', machineId: 'm', connectedAt: 'x' }] }));
     const r = await run([], { env: { UNCAGE_HOME: home }, platform: 'darwin', secretExec });
     expect(r.code).toBe(1);
-    expect(line(r.out, 'secret store')).toMatch(/^fail\s+secret store\s+the OS secret store is present but does not answer: .*User interaction is not allowed/);
+    expect(line(r.out, 'secret store')).toMatch(/^fail\s+secret store\s+The OS secret store \(macOS Keychain\) is present but is not usable: .*User interaction is not allowed/);
+    expect(r.out).not.toMatch(/present but.*present but/);
     expect(r.out).toContain('next: unlock it (or answer its prompt), then run: uncage doctor');
+    expect(line(r.out, 'site a.test')).toMatch(/^warn\s+site a\.test\s+.*permissions not checked: the secret store did not answer/);
+    expect(r.out).not.toContain('revoke');
+    expect(r.out.split('\n').filter((l) => l.startsWith('fail'))).toHaveLength(1);
     expect(r.out).toMatch(/1 check failed\.$/);
     // Only reads: the probe, never a write (`-i` / add-generic-password) or a delete.
     expect(calls.every((c) => c[1] === 'default-keychain' || c[1] === 'find-generic-password')).toBe(true);
@@ -72,6 +79,8 @@ describe('uncage doctor', () => {
     expect(line(r.out, 'versions')).toMatch(/^ok\s+versions\s+@uncage\/cli \S+ \(protocol .*\), @uncage\/agent \S+$/);
     expect(line(r.out, 'runtime fake')).toMatch(/^ok\s+runtime fake\s+Fake runtime 0\.0\.0-fake$/);
     expect(line(r.out, 'agent')).toMatch(/^ok\s+agent\s+not running$/);
+    // Doctor only reads: the home is still empty.
+    expect(await readdir(home)).toEqual([]);
     // Nothing was written to the store.
     expect(await (await openSecretStore({ home, prefer: 'file' })).get('grant-signing-key')).toBeNull();
 

@@ -2,6 +2,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { agentDir, importRuntime, type RuntimeSource } from '@uncage/agent';
 import type { RuntimeMeta } from '@uncage/protocol';
+import { acpEntryOptions, detectOnlyAcpRuntime, type DetectExec } from './acp-detect.js';
 import type { AcpConfigEntry, CliConfig, ExtraRuntimeConfig } from './config.js';
 
 /** Resolves a bare module specifier from this CLI (its own and its optional dependencies). */
@@ -23,7 +24,20 @@ function lazySource(id: string, specifier: () => string, o: { exportName?: strin
   };
 }
 
-function acpSource(entry: AcpConfigEntry): RuntimeSource {
+/** `runtimeSources` for `uncage doctor` / `runtimes list`: ACP agents are detected (PATH, `--version`), never started. */
+export type DetectOptions = { env: NodeJS.ProcessEnv; platform: NodeJS.Platform; exec?: DetectExec };
+
+function acpSource(entry: AcpConfigEntry, detect?: DetectOptions): RuntimeSource {
+  if (detect) {
+    const id = 'preset' in entry ? `acp-${entry.preset}` : entry.id;
+    return {
+      id,
+      load: async () => {
+        const mod = (await import(resolveFromCli('@uncage/runtime-acp'))) as Parameters<typeof detectOnlyAcpRuntime>[0];
+        return detectOnlyAcpRuntime(mod, acpEntryOptions(entry), detect);
+      },
+    };
+  }
   if ('preset' in entry) return lazySource(`acp-${entry.preset}`, () => resolveFromCli('@uncage/runtime-acp'), { options: { preset: entry.preset } });
   return lazySource(entry.id, () => resolveFromCli('@uncage/runtime-acp'), {
     options: { id: entry.id, displayName: entry.displayName, command: entry.command, ...(entry.env && { env: entry.env }) },
@@ -52,14 +66,15 @@ function extraSource(entry: ExtraRuntimeConfig, home?: string): RuntimeSource {
  * The runtimes the agent offers (spec §7.3): Claude Code and Codex (the CLI's optional dependencies
  * `@uncage/runtime-claude` / `-codex`) unless disabled, each `runtimes.acp` entry (`@uncage/runtime-acp`,
  * a preset or a custom command), then each `runtimes.extra` module. Every source is lazy: a package
- * that is missing or fails to load makes only that runtime unavailable.
+ * that is missing or fails to load makes only that runtime unavailable. With `detect` (doctor and
+ * `runtimes list`), ACP agents are only detected: never started without a run.
  */
-export function runtimeSources(config: CliConfig, o: { home?: string } = {}): RuntimeSource[] {
+export function runtimeSources(config: CliConfig, o: { home?: string; detect?: DetectOptions } = {}): RuntimeSource[] {
   const r = config.runtimes;
   return [
     ...(r.claude.enabled ? [lazySource('claude', () => resolveFromCli('@uncage/runtime-claude'))] : []),
     ...(r.codex.enabled ? [lazySource('codex', () => resolveFromCli('@uncage/runtime-codex'))] : []),
-    ...r.acp.map(acpSource),
+    ...r.acp.map((e) => acpSource(e, o.detect)),
     ...r.extra.map((e) => extraSource(e, o.home)),
   ];
 }

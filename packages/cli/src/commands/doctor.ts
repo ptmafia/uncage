@@ -129,7 +129,7 @@ function nodeCheck(version: string): Check {
   }
   return ok
     ? { level: 'ok', name: 'node', message: `${version}` }
-    : { level: 'fail', name: 'node', message: `${version} is too old; the CLI needs Node ${MIN_NODE.join('.')} or newer`, hint: 'install Node 22 LTS or newer (https://nodejs.org), then: npm i -g @uncage/cli' };
+    : { level: 'fail', name: 'node', message: `${version} is too old; the CLI needs Node ${MIN_NODE.join('.')} or newer`, hint: `install Node ${MIN_NODE.join('.')} or newer (https://nodejs.org), then: npm i -g @uncage/cli` };
 }
 
 /** The unit `uncage service install` writes for the user's own home (not checked for a custom UNCAGE_HOME). */
@@ -164,11 +164,13 @@ async function storeCheck(home: string, env: NodeJS.ProcessEnv, platform: NodeJS
     store = await openSecretStore({ home, platform, env, ...(preferFile && { prefer: 'file' as const }), ...(exec && { run: exec }) });
     stored = await store.get(SIGNING_KEY_ACCOUNT);
   } catch (e) {
+    // The agent's open error already says "The OS secret store (…) is present but is not usable: …".
+    const why = errorMessage(e);
     return {
       check: {
         level: 'fail',
         name: 'secret store',
-        message: `the OS secret store is present but does not answer: ${errorMessage(e)}`,
+        message: /^The OS secret store .* is present but/.test(why) ? why : `the OS secret store is present but does not answer: ${why}`,
         hint: 'unlock it (or answer its prompt), then run: uncage doctor',
       },
       store: null,
@@ -222,7 +224,15 @@ async function reachable(origin: string, fetchFn: typeof fetch, timeoutMs: numbe
 
 async function siteCheck(
   s: SiteEntry,
-  o: { grants: GrantStore | null; reasons: Map<string, GrantInvalidReason>; link?: DaemonStatus['sites'][number]; fetch: typeof fetch; timeoutMs: number },
+  o: {
+    grants: GrantStore | null;
+    /** The secret store did not answer (locked, prompt dismissed): the key could not be read, not missing. */
+    storeFailed: boolean;
+    reasons: Map<string, GrantInvalidReason>;
+    link?: DaemonStatus['sites'][number];
+    fetch: typeof fetch;
+    timeoutMs: number;
+  },
 ): Promise<{ check: Check; manifest: CapabilityManifest | null }> {
   const parts: string[] = [];
   const hints: string[] = [];
@@ -237,7 +247,11 @@ async function siteCheck(
     parts.push(`not reachable (${plainText(unreachable)})`);
   }
   let manifest: CapabilityManifest | null = null;
-  if (o.grants === null) {
+  if (o.grants === null && o.storeFailed) {
+    // One cause, one fail: the secret store line carries it and its next step (unlock, then doctor).
+    worse('warn');
+    parts.push('permissions not checked: the secret store did not answer (see the secret store line)');
+  } else if (o.grants === null) {
     worse('fail');
     parts.push('permissions cannot be checked: the grant signing key is missing from the secret store');
     hints.push(`disconnect and connect again: uncage sites revoke ${s.siteKey}, then uncage connect ${s.origin}`);
@@ -294,7 +308,7 @@ export async function runDoctor(d: DoctorDeps, o: { sandbox: boolean; runtime?: 
     storeCheck(home, env, platform, d.secretExec),
     daemonStatus(home, d.control),
     sandboxOf(d),
-    probeRuntimes({ config, home, ...(d.sources && { sources: d.sources(config, home) }) }),
+    probeRuntimes({ config, home, ...(d.sources && { sources: d.sources(config, home) }), ...(d.env && { env: d.env }), ...(d.platform && { platform: d.platform }) }),
     listSites(home),
   ]);
 
@@ -349,7 +363,7 @@ export async function runDoctor(d: DoctorDeps, o: { sandbox: boolean; runtime?: 
   const siteResults = await Promise.all(
     sites.map((s) => {
       const link = daemon.status?.sites.find((x) => x.site === s.siteKey);
-      return siteCheck(s, { grants, reasons, ...(link && { link }), fetch: d.fetch ?? fetch, timeoutMs: d.reachTimeoutMs ?? 10_000 });
+      return siteCheck(s, { grants, storeFailed: store.store === null, reasons, ...(link && { link }), fetch: d.fetch ?? fetch, timeoutMs: d.reachTimeoutMs ?? 10_000 });
     }),
   );
   for (const [i, r] of siteResults.entries()) {
