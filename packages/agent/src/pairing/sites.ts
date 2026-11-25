@@ -13,8 +13,11 @@ import { registrableDomain, siteIdentity } from '../trust/identity.js';
 import type { SandboxKind } from '../trust/types.js';
 import { reportGrant, revokeOnHub } from './hub-api.js';
 
-/** A site this computer is connected to. */
-export type SiteEntry = { siteKey: string; origin: string; hubUrl: string; machineId: string; connectedAt: string };
+/**
+ * A site this computer is connected to. `local`: the Local Mode site of `uncage serve`, which only
+ * that command links (while it serves the port); the background agent never does.
+ */
+export type SiteEntry = { siteKey: string; origin: string; hubUrl: string; machineId: string; connectedAt: string; local?: true };
 
 const SiteEntrySchema = z.object({
   siteKey: z.string().min(1),
@@ -22,6 +25,7 @@ const SiteEntrySchema = z.object({
   hubUrl: z.string().min(1),
   machineId: z.string().min(1),
   connectedAt: z.string(),
+  local: z.literal(true).optional(),
 });
 const RegistrySchema = z.object({ sites: z.array(z.looseObject(SiteEntrySchema.shape)) });
 
@@ -54,7 +58,14 @@ export async function listSites(home: string): Promise<SiteEntry[]> {
   }
   const parsed = RegistrySchema.safeParse(JSON.parse(raw));
   if (!parsed.success) throw new Error(`${sitesFile(home)} is not a valid site registry`);
-  return parsed.data.sites.map((s) => ({ siteKey: s.siteKey, origin: s.origin, hubUrl: s.hubUrl, machineId: s.machineId, connectedAt: s.connectedAt }));
+  return parsed.data.sites.map((s) => ({
+    siteKey: s.siteKey,
+    origin: s.origin,
+    hubUrl: s.hubUrl,
+    machineId: s.machineId,
+    connectedAt: s.connectedAt,
+    ...(s.local === true && { local: true as const }),
+  }));
 }
 
 const write = (home: string, sites: SiteEntry[]) => writeFileAtomic(sitesFile(home), `${JSON.stringify({ sites }, null, 2)}\n`);
@@ -64,6 +75,18 @@ export function registerSite(home: string, entry: SiteEntry): Promise<void> {
   return serialized(sitesFile(home), async () => {
     const sites = (await listSites(home)).filter((s) => s.siteKey !== entry.siteKey);
     await write(home, [...sites, entry]);
+  });
+}
+
+/** Marks the entry of `siteKey` as the Local Mode site (`SiteEntry.local`); no entry is fine. */
+export function markSiteLocal(home: string, siteKey: string): Promise<void> {
+  return serialized(sitesFile(home), async () => {
+    const sites = await listSites(home);
+    if (!sites.some((s) => s.siteKey === siteKey && s.local !== true)) return;
+    await write(
+      home,
+      sites.map((s) => (s.siteKey === siteKey ? { ...s, local: true as const } : s)),
+    );
   });
 }
 
@@ -99,9 +122,17 @@ export async function removeSite(o: { home: string; siteKey: string; secrets: Se
   await rm(join(agentDir(o.home), 'runtime-state', o.siteKey), { recursive: true, force: true });
 }
 
-/** The agent's `sites` from the registry; each token is read from the secret store (cached, `keychainToken`). */
-export async function loadSiteOptions(home: string, secrets: SecretStore): Promise<SiteOptions[]> {
-  return (await listSites(home)).map((s) => ({ hubUrl: s.hubUrl, token: keychainToken(secrets, s.siteKey) }));
+/**
+ * The agent's `sites` from the registry; each token is read from the secret store (cached,
+ * `keychainToken`). Local Mode entries (`SiteEntry.local`) are left out unless named in
+ * `localSites`: only `uncage serve`, while it serves that port, links its own local site, so a
+ * process that takes the port after serve stops never gets this computer's token.
+ */
+export async function loadSiteOptions(home: string, secrets: SecretStore, o: { localSites?: readonly string[] } = {}): Promise<SiteOptions[]> {
+  const local = new Set(o.localSites ?? []);
+  return (await listSites(home))
+    .filter((s) => s.local !== true || local.has(s.siteKey))
+    .map((s) => ({ hubUrl: s.hubUrl, token: keychainToken(secrets, s.siteKey) }));
 }
 
 async function entryOf(home: string, siteKey: string): Promise<SiteEntry> {

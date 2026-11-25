@@ -210,6 +210,12 @@ export type DaemonOptions = {
   extraSites?: SiteOptions[];
   /** Only these site keys of `sites.json` are linked (`uncage serve --only-local`). Default: all. */
   onlySites?: string[];
+  /**
+   * Local Mode entries of `sites.json` (`SiteEntry.local`) this daemon links: only `uncage serve`
+   * names its own. Without it (`uncage agent`, the service) no local entry is linked, so a process
+   * that takes the port after serve stopped never receives this computer's token.
+   */
+  localSites?: string[];
   /** Workspaces by site key instead of `~/Uncage/<site>` (`uncage serve --workspace`). */
   workspaces?: Record<string, string>;
   logger?: AgentLogger;
@@ -274,11 +280,12 @@ export async function startDaemon(o: DaemonOptions): Promise<Daemon> {
     return next;
   };
 
+  const localOpt = { localSites: o.localSites ?? [] };
   const reload = () =>
     serial(async () => {
       const only = o.onlySites && new Set(o.onlySites);
       const wanted = new Map(
-        (await loadSiteOptions(home, ctx.secrets)).map((s) => [siteKey(s.hubUrl), s] as const).filter(([key]) => !only || only.has(key)),
+        (await loadSiteOptions(home, ctx.secrets, localOpt)).map((s) => [siteKey(s.hubUrl), s] as const).filter(([key]) => !only || only.has(key)),
       );
       const current = new Map(agent.status().map((s) => [s.site, s.state] as const));
       const added: string[] = [];
@@ -320,7 +327,7 @@ export async function startDaemon(o: DaemonOptions): Promise<Daemon> {
           await revokeSite({ home, siteKey: key, secrets: ctx.secrets, grants: ctx.grants, fetch: hubFetch });
         } catch (e) {
           // The site is still (partly) connected here: link it again rather than leave it down.
-          const site = (await loadSiteOptions(home, ctx.secrets).catch(() => [])).find((s) => siteKey(s.hubUrl) === key);
+          const site = (await loadSiteOptions(home, ctx.secrets, localOpt).catch(() => [])).find((s) => siteKey(s.hubUrl) === key);
           if (site) await agent.addSite(site).catch((err: unknown) => logger.warn('could not link the site again', { site: key, error: errorMessage(err) }));
           logger.warn('revoke failed; the site stays connected', { site: key, error: errorMessage(e) });
           throw e;

@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,22 +63,23 @@ async function hub(capabilities: CapabilityManifest = MANIFEST): Promise<NodeHub
 }
 
 /** What `uncage connect` leaves behind: the token, the signed grant and the `sites.json` entry. */
-async function registerSite(hubUrl: string, token: string, o: { grant?: boolean } = {}): Promise<string> {
+async function registerSite(hubUrl: string, token: string, o: { grant?: boolean; local?: boolean } = {}): Promise<string> {
   const key = siteKey(hubUrl);
   // The grant's origin names the site key (the hub is served from 127.0.0.1 here).
   const origin = new URL(hubUrl).origin;
   await ctx.secrets.set(tokenAccount(key), token);
   if (o.grant !== false) await ctx.grants.save(key, { siteOrigin: origin, manifest: MANIFEST, manifestHash: await manifestHash(MANIFEST), acceptedAt: new Date().toISOString() });
-  const sites = [...(await listSites(home)), { siteKey: key, origin, hubUrl, machineId: 'm1', connectedAt: new Date().toISOString() }];
+  const sites = [...(await listSites(home)), { siteKey: key, origin, hubUrl, machineId: 'm1', connectedAt: new Date().toISOString(), ...(o.local && { local: true }) }];
   await writeFile(sitesFile(home), JSON.stringify({ sites }), { mode: 0o600 });
   return key;
 }
 
-async function start(o: { watch?: boolean } = {}): Promise<Daemon> {
+async function start(o: { watch?: boolean; localSites?: string[] } = {}): Promise<Daemon> {
   daemon = await startDaemon({
     ctx,
     foreground: true,
     logger,
+    ...(o.localSites && { localSites: o.localSites }),
     test: { sandbox: 'weak', link: { backoff: { minMs: 20, maxMs: 200 }, flushDelayMs: 5 }, notify: async () => undefined, watch: o.watch ?? false },
   });
   return daemon;
@@ -140,6 +143,42 @@ describe('the agent daemon', () => {
     await writeFile(sitesFile(home), JSON.stringify({ sites: [] }));
     expect(await c.call('reload')).toEqual({ added: [], removed: [key] });
     expect(d.status().sites).toEqual([]);
+  });
+
+  it('the background daemon never links a Local Mode entry; only the serve that names it does', async () => {
+    // Something else took the port after serve stopped: it must never see this computer's token.
+    const seen: string[] = [];
+    const squatter = createServer((req, res) => {
+      seen.push(`${req.method} ${req.url} ${req.headers.authorization ?? ''}`);
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => squatter.listen(0, '127.0.0.1', () => r()));
+    try {
+      const squatUrl = `http://127.0.0.1:${(squatter.address() as AddressInfo).port}/uncage`;
+      const key = await registerSite(squatUrl, 'machine-token-of-this-computer', { local: true });
+      const d = await start({ watch: true });
+      expect(d.status().sites).toEqual([]);
+      expect(await (await client()).call('reload')).toEqual({ added: [], removed: [] });
+      // A sites.json change (the watcher) does not link it either.
+      await writeFile(sitesFile(home), await readFile(sitesFile(home), 'utf8'));
+      await new Promise((r) => setTimeout(r, 500));
+      expect(d.status().sites).toEqual([]);
+      expect(seen).toEqual([]);
+      expect((await listSites(home)).map((e) => [e.siteKey, e.local])).toEqual([[key, true]]);
+    } finally {
+      await new Promise<void>((r) => squatter.close(() => r()));
+    }
+    await daemon?.stop();
+    daemon = undefined;
+    for (const c of clients) c.close();
+    clients = [];
+    await writeFile(sitesFile(home), JSON.stringify({ sites: [] }));
+
+    // `uncage serve` names its own local site: linked.
+    const n = await hub();
+    const key = await registerSite(n.urls[0]!, n.harness.machineToken, { local: true });
+    const s2 = await start({ localSites: [key] });
+    await vi.waitFor(() => expect(siteState(s2, key)).toBe('online'), WAIT);
   });
 
   it('a site written to sites.json is linked without a reload call (watcher)', async () => {

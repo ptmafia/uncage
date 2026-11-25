@@ -11,9 +11,11 @@ import { manifestHash, type HubEvent, type MachineView } from '@uncage/protocol'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configFile } from '../config.js';
 import { openContext, type CliContext } from '../context.js';
-import { LOCAL_CSP } from '../serve/local-hub.js';
+import { LOCAL_CSP, LOGIN_CODE_TTL_MS, localCookieName, startLocalHub } from '../serve/local-hub.js';
+import { PassThrough } from 'node:stream';
 import { reportError } from '../output.js';
 import { localManifest, serveCommand, type ServeDeps } from './serve.js';
+import { sitesCommand } from './sites.js';
 
 const BIN = fileURLToPath(new URL('../../dist/bin.js', import.meta.url));
 const UI_DIR = fileURLToPath(new URL('../../dist/ui/', import.meta.url));
@@ -56,7 +58,7 @@ type Started = Parameters<NonNullable<ServeDeps['onStart']>>[0];
 type Out = { out: string[]; err: string[] };
 
 /** `uncage serve <argv>` in this process; resolves once it serves (or rejects with how it ended). */
-async function serve(argv: string[], o: { opened?: string[] } = {}): Promise<{ s: Started; io: Out; stop: () => Promise<number> }> {
+async function serve(argv: string[], o: { opened?: string[]; stdin?: NodeJS.ReadableStream } = {}): Promise<{ s: Started; io: Out; stop: () => Promise<number> }> {
   const io: Out = { out: [], err: [] };
   let stop!: () => void;
   const stopped = new Promise<void>((r) => (stop = r));
@@ -74,6 +76,7 @@ async function serve(argv: string[], o: { opened?: string[] } = {}): Promise<{ s
     untilStopped: () => stopped,
     onStart: (s) => started(s),
     openBrowser: async (url) => void o.opened?.push(url),
+    stdin: o.stdin ?? null,
   };
   const done = serveCommand(d).run(argv, { out: (t) => io.out.push(t), err: (t) => io.err.push(t) });
   running.push({ stop, done });
@@ -109,6 +112,13 @@ const api = (s: Started) => {
     },
   };
 };
+
+/** Signs in with a fresh login link: the cookie header (`name=value`) the browser would send. */
+async function signIn(s: Started): Promise<string> {
+  const res = await fetch(s.hub.newLoginUrl(), { redirect: 'manual' });
+  expect(res.status).toBe(302);
+  return res.headers.get('set-cookie')!.split(';')[0]!;
+}
 
 const machines = async (s: Started) => (await api(s).get<{ machines: MachineView[] }>('/machines')).machines;
 
@@ -150,16 +160,22 @@ describe('uncage serve', () => {
     expect(audit.filter((e) => e.action === 'grant.accepted')).toEqual([
       expect.objectContaining({ site: key, grantRef: grant!.manifestHash, detail: { via: 'local', version: 1 } }),
     ]);
-    expect((await listSites(home)).map((e) => e.origin)).toEqual([s.hub.origin]);
+    // Marked local: only serve links it, never the background agent.
+    expect((await listSites(home)).map((e) => [e.origin, e.local])).toEqual([[s.hub.origin, true]]);
 
-    // The token: 0600 in the data dir, printed with --print-token, in the login link that was opened.
+    // The token: 0600 in the data dir, printed only with --print-token, never in a login link.
     const tokenFile = join(home, '.uncage', 'local', 'token');
     expect((await readFile(tokenFile, 'utf8')).trim()).toBe(s.token);
     expect((await stat(tokenFile)).mode & 0o777).toBe(0o600);
     const printed = io.out.join('\n');
-    expect(printed).toContain(`http://127.0.0.1:${port}/login?token=${s.token}`);
     expect(printed).toContain(`UNCAGE_TOKEN=${s.token}`);
-    expect(opened).toEqual([`http://127.0.0.1:${port}/login?token=${s.token}`]);
+    const printedLink = /Sign in: +(\S+)/.exec(printed)![1]!;
+    expect(printedLink).toMatch(new RegExp(`^http://127\\.0\\.0\\.1:${port}/login\\?code=[A-Za-z0-9_-]{43}$`));
+    expect(opened).toHaveLength(1);
+    expect(opened[0]).toMatch(new RegExp(`^http://127\\.0\\.0\\.1:${port}/login\\?code=[A-Za-z0-9_-]{43}$`));
+    // A new code each time: the printed and the opened link differ; neither carries the token.
+    expect(opened[0]).not.toBe(printedLink);
+    for (const link of [printedLink, opened[0]!]) expect(link).not.toContain(s.token);
 
     // A prompt from the browser API runs on this computer and completes.
     const { state, events } = await prompt(s, 'simple');
@@ -169,6 +185,11 @@ describe('uncage serve', () => {
     expect(s.workspace).toBe(join(home, 'Uncage', key));
     const [m] = await machines(s);
     expect(m).toMatchObject({ connectedVia: 'ticket', grant: { state: 'accepted', hash: grant!.manifestHash } });
+
+    // `uncage sites list` names it as the local site.
+    const list: Out = { out: [], err: [] };
+    expect(await sitesCommand({ context: () => openContext({ home, env: ENV }) }).run(['list'], { out: (t) => list.out.push(t), err: (t) => list.err.push(t) })).toBe(0);
+    expect(list.out.join('\n')).toMatch(new RegExp(`^http://127\\.0\\.0\\.1:${port} +connected, local \\(uncage serve\\) `, 'm'));
   });
 
   it('requests without the token are 401 and a foreign Origin is 403', async () => {
@@ -179,15 +200,20 @@ describe('uncage serve', () => {
     expect((await fetch(`${base}/uncage/api/site`)).status).toBe(401);
     expect((await fetch(`${base}/`)).status).toBe(401);
     expect((await fetch(`${base}/uncage/api/sessions`, { headers: { authorization: 'Bearer wrong' } })).status).toBe(401);
-    expect((await fetch(`${base}/uncage/api/sessions`, { headers: { cookie: 'uncage_local=wrong' } })).status).toBe(401);
-    // With it (bearer or cookie): served.
+    const name = localCookieName(s.hub.port);
+    expect((await fetch(`${base}/uncage/api/sessions`, { headers: { cookie: `${name}=wrong` } })).status).toBe(401);
+    // The token is not a session: as a cookie it signs nothing in.
+    expect((await fetch(`${base}/uncage/api/sessions`, { headers: { cookie: `${name}=${s.token}` } })).status).toBe(401);
+    expect((await fetch(`${base}/uncage/api/sessions`, { headers: { cookie: `uncage_local=${s.token}` } })).status).toBe(401);
+    // With the bearer token or a signed-in session cookie: served.
     expect((await fetch(`${base}/uncage/api/sessions`, { headers: { authorization: `Bearer ${s.token}` } })).status).toBe(200);
-    expect((await fetch(`${base}/uncage/api/sessions`, { headers: { cookie: `uncage_local=${s.token}` } })).status).toBe(200);
+    const session = await signIn(s);
+    expect((await fetch(`${base}/uncage/api/sessions`, { headers: { cookie: session } })).status).toBe(200);
     // A foreign Origin is refused even with the token, on reads and writes.
     const foreign = { authorization: `Bearer ${s.token}`, origin: 'https://evil.example', 'content-type': 'application/json' };
     expect((await fetch(`${base}/uncage/api/sessions`, { headers: foreign })).status).toBe(403);
     expect((await fetch(`${base}/uncage/api/pair/tickets`, { method: 'POST', headers: foreign, body: '{}' })).status).toBe(403);
-    expect((await fetch(`${base}/`, { headers: { cookie: `uncage_local=${s.token}`, origin: 'http://127.0.0.1:1' } })).status).toBe(403);
+    expect((await fetch(`${base}/`, { headers: { cookie: session, origin: 'http://127.0.0.1:1' } })).status).toBe(403);
     // Another Host name (DNS rebinding) is refused.
     const rebound = await new Promise<number>((resolve, reject) => {
       request({ host: '127.0.0.1', port: s.hub.port, path: '/uncage/api/sessions', headers: { host: `evil.example:${s.hub.port}`, authorization: `Bearer ${s.token}` } }, (res) => {
@@ -199,7 +225,7 @@ describe('uncage serve', () => {
     });
     expect(rebound).toBe(421);
     // The page itself, signed in: a strict CSP, no framing.
-    const page = await fetch(`${base}/`, { headers: { cookie: `uncage_local=${s.token}` } });
+    const page = await fetch(`${base}/`, { headers: { cookie: session } });
     expect(page.status).toBe(200);
     expect(page.headers.get('content-security-policy')).toBe(LOCAL_CSP);
     expect(page.headers.get('x-frame-options')).toBe('DENY');
@@ -209,28 +235,97 @@ describe('uncage serve', () => {
     expect(html).not.toMatch(/<style/);
     const asset = /src="(\/assets\/[^"]+\.js)"/.exec(html)![1]!;
     expect((await fetch(`${base}${asset}`)).status).toBe(401);
-    expect((await fetch(`${base}${asset}`, { headers: { cookie: `uncage_local=${s.token}` } })).status).toBe(200);
+    expect((await fetch(`${base}${asset}`, { headers: { cookie: session } })).status).toBe(200);
     // No path escapes the page's folder.
-    expect((await fetch(`${base}/..%2f..%2fpackage.json`, { headers: { cookie: `uncage_local=${s.token}` } })).status).toBe(404);
+    expect((await fetch(`${base}/..%2f..%2fpackage.json`, { headers: { cookie: session } })).status).toBe(404);
+    // A malformed escape is a plain 404, not an error.
+    expect((await fetch(`${base}/assets/%E0%A4%A`, { headers: { cookie: session } })).status).toBe(404);
+    // Assets are cacheable by this browser only.
+    expect((await fetch(`${base}${asset}`, { headers: { cookie: session } })).headers.get('cache-control')).toMatch(/^private/);
   });
 
   it('login link sets an HttpOnly SameSite=Strict cookie', async () => {
     const { s } = await serve(['--port', String(await freePort()), '--no-open']);
-    const res = await fetch(s.hub.loginUrl, { redirect: 'manual' });
+    const link = s.hub.newLoginUrl();
+    expect(link).not.toContain(s.token);
+    const res = await fetch(link, { redirect: 'manual' });
     expect(res.status).toBe(302);
     expect(res.headers.get('location')).toBe('/');
     const cookie = res.headers.get('set-cookie')!;
-    expect(cookie).toBe(`uncage_local=${s.token}; Path=/; HttpOnly; SameSite=Strict`);
+    const name = localCookieName(s.hub.port);
+    expect(cookie).toMatch(new RegExp(`^${name}=[A-Za-z0-9_-]{43}; Path=/; HttpOnly; SameSite=Strict$`));
+    // The cookie holds a session id, never the token.
+    const value = cookie.split(';')[0]!.slice(name.length + 1);
+    expect(value).not.toBe(s.token);
+    expect(cookie).not.toContain(s.token);
     expect(res.headers.get('referrer-policy')).toBe('no-referrer');
     // The cookie it sets signs the page and the API in.
     const signed = { cookie: cookie.split(';')[0]! };
     expect((await fetch(`${s.hub.origin}/`, { headers: signed })).status).toBe(200);
     expect((await fetch(`${s.hub.hubUrl}/api/machines`, { headers: signed })).status).toBe(200);
-    // A wrong or missing token sets nothing.
-    for (const q of ['?token=nope', '', `?token=${s.token}x`]) {
+    // A code works once.
+    const again = await fetch(link, { redirect: 'manual' });
+    expect(again.status).toBe(401);
+    expect(again.headers.get('set-cookie')).toBeNull();
+    // A wrong or missing code, or the old ?token= link, sets nothing.
+    for (const q of ['?code=nope', '', `?token=${s.token}`, `?code=${s.token}`]) {
       const bad = await fetch(`${s.hub.origin}/login${q}`, { redirect: 'manual' });
-      expect(bad.status).toBe(401);
+      expect(bad.status, q).toBe(401);
       expect(bad.headers.get('set-cookie')).toBeNull();
+    }
+    // Each link has its own code; another session id each time.
+    const a = s.hub.newLoginUrl();
+    const b = s.hub.newLoginUrl();
+    expect(a).not.toBe(b);
+    const ca = (await fetch(a, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
+    const cb = (await fetch(b, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
+    expect(ca).not.toBe(cb);
+  });
+
+  it('an expired login code does not sign in', async () => {
+    let t = 1_000_000;
+    const hub = await startLocalHub({ port: 0, token: 't'.repeat(43), manifest: localManifest({ allowHosts: [], shell: 'none', maxPermission: 'read' }), pgliteDir: null, uiDir: UI_DIR, now: () => t });
+    try {
+      const fresh = hub.newLoginUrl();
+      const stale = hub.newLoginUrl();
+      t += LOGIN_CODE_TTL_MS - 1;
+      expect((await fetch(fresh, { redirect: 'manual' })).status).toBe(302);
+      t += 1;
+      const res = await fetch(stale, { redirect: 'manual' });
+      expect(res.status).toBe(401);
+      expect(res.headers.get('set-cookie')).toBeNull();
+    } finally {
+      await hub.close();
+    }
+  });
+
+  it('Enter prints a new sign-in link', async () => {
+    const stdin = new PassThrough();
+    const { s, io } = await serve(['--port', String(await freePort()), '--no-open'], { stdin });
+    stdin.write('\n');
+    await vi.waitFor(() => expect(io.out.filter((l) => l.includes('/login?code='))).toHaveLength(2), WAIT);
+    const links = io.out.join('\n').match(/http:\/\/\S+\/login\?code=\S+/g)!;
+    expect(new Set(links).size).toBe(2);
+    expect((await fetch(links[1]!, { redirect: 'manual' })).status).toBe(302);
+    expect(io.out.join('\n')).not.toContain(s.token);
+  });
+
+  it('--data-dir inside the workspace (or containing it) is refused', async () => {
+    const root = realpathSync(await mkdtemp(join(tmpdir(), 'uncage-serve-dd-')));
+    try {
+      const ws = join(root, 'project');
+      for (const dataDir of [join(ws, '.uncage'), root, ws]) {
+        const r = await serveExit(['--port', String(await freePort()), '--no-open', '--workspace', ws, '--data-dir', dataDir]);
+        expect(r.code, dataDir).toBe(1);
+        expect(r.err).toContain('must not contain each other');
+      }
+      // The default workspace too.
+      const port = await freePort();
+      const r = await serveExit(['--port', String(port), '--no-open', '--data-dir', join(home, 'Uncage', `127.0.0.1_${port}`, 'd')]);
+      expect(r.code).toBe(1);
+      expect(await listSites(home)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 

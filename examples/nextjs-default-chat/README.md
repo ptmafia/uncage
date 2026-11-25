@@ -23,7 +23,13 @@ the Uncage hub with `Authorization: Bearer $UNCAGE_TOKEN`, so the token never re
    UNCAGE_TOKEN=… pnpm dev
    ```
 
-3. Open http://localhost:3000 and send a message.
+3. Open http://127.0.0.1:3000 (or http://localhost:3000) and send a message.
+
+The proxy adds the token to every call, so it only answers this app on this computer: the `dev`
+and `start` scripts listen on 127.0.0.1 only, and the route refuses any `Host` other than
+`127.0.0.1:<port>` / `localhost:<port>` and any `Origin` other than those (see
+`app/uncage/local-guard.ts`; `pnpm test` checks it). On another port, set `PORT` (`PORT=4000 pnpm
+dev`) rather than passing `-p`.
 
 `UNCAGE_URL` points at another hub (default `http://127.0.0.1:7357/uncage`, what `uncage serve`
 serves on its default port).

@@ -33,6 +33,8 @@ export type ConnectOptions = {
   sandbox: SandboxKind;
   /** Default `en`. */
   locale?: ConfirmLocale;
+  /** Registers the site as the Local Mode site (`SiteEntry.local`: only `uncage serve` links it). */
+  local?: boolean;
 };
 
 /**
@@ -100,7 +102,14 @@ export async function finishConnect(o: ConnectOptions, site: DiscoveredSite, bod
   await o.secrets.set(tokenAccount(key), ex.token);
   try {
     await o.grants.setPending(key, pending);
-    await registerSite(o.home, { siteKey: key, origin: site.origin, hubUrl: site.hubUrl, machineId: ex.machineId, connectedAt: new Date().toISOString() });
+    await registerSite(o.home, {
+      siteKey: key,
+      origin: site.origin,
+      hubUrl: site.hubUrl,
+      machineId: ex.machineId,
+      connectedAt: new Date().toISOString(),
+      ...(o.local === true && { local: true as const }),
+    });
 
     const text = grantText(
       {

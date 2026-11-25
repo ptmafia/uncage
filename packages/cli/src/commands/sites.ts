@@ -70,6 +70,8 @@ export type SiteRow = {
   status: 'connected' | 'pending' | 'offline' | 'revoked';
   connectedAt: string;
   machineId: string;
+  /** The Local Mode site of `uncage serve` (linked only while serve runs). */
+  local?: true;
 };
 
 /** The running agent's link states by site key, or null when no agent answers. */
@@ -106,7 +108,7 @@ export async function siteRowsFrom(ctx: CliContext, states: Map<string, SiteStat
           : state === 'revoked'
             ? 'revoked'
             : 'offline';
-    rows.push({ site: s.siteKey, origin: s.origin, status, connectedAt: s.connectedAt, machineId: s.machineId });
+    rows.push({ site: s.siteKey, origin: s.origin, status, connectedAt: s.connectedAt, machineId: s.machineId, ...(s.local === true && { local: true as const }) });
   }
   return rows;
 }
@@ -127,7 +129,7 @@ async function list(d: CommandDeps, io: Io, json: boolean): Promise<number> {
     io.out('This computer is not connected to any site. Connect one with: uncage connect <site>');
     return EXIT.ok;
   }
-  io.out(table([['ORIGIN', 'STATUS', 'CONNECTED AT', 'MACHINE'], ...rows.map((r) => [r.origin, r.status, r.connectedAt, r.machineId])]));
+  io.out(table([['ORIGIN', 'STATUS', 'CONNECTED AT', 'MACHINE'], ...rows.map((r) => [r.origin, r.local ? `${r.status === 'connected' || r.status === 'pending' ? `${r.status}, ` : ''}local (uncage serve)` : r.status, r.connectedAt, r.machineId])]));
   if (!agentRunning) {
     io.out(
       (await agentLockHolder(ctx.home)) !== null

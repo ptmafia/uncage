@@ -7,6 +7,8 @@
  * In your own app, replace the token with your sign-in: a hub you run yourself reads the signed-in
  * user from your session in `getUser` (see the @uncage/hub docs), and no proxy is needed.
  */
+import { appPort, localGuard } from '../local-guard';
+
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
@@ -15,25 +17,14 @@ const UNCAGE_URL = (process.env.UNCAGE_URL ?? 'http://127.0.0.1:7357/uncage').re
 const REQUEST_HEADERS = ['accept', 'content-type', 'last-event-id', 'x-uncage-upload'];
 const RESPONSE_HEADERS = ['content-type', 'cache-control', 'content-disposition', 'retry-after', 'x-content-type-options'];
 
-const hostOf = (origin: string): string | null => {
-  try {
-    return new URL(origin).host;
-  } catch {
-    return null;
-  }
-};
-
 async function proxy(req: Request, { params }: { params: Promise<{ path: string[] }> }): Promise<Response> {
   const token = process.env.UNCAGE_TOKEN;
   if (!token) {
     return Response.json({ code: 'unauthorized', message: 'Set UNCAGE_TOKEN: run `uncage serve --print-token`, then `UNCAGE_TOKEN=… pnpm dev`.' }, { status: 500 });
   }
-  // This route adds the token: only this app's own pages may call it (a browser sends Origin on
-  // every cross-site request and on same-origin writes; it must name the host this app is served on).
-  const origin = req.headers.get('origin');
-  if (origin !== null && hostOf(origin) !== req.headers.get('host')) {
-    return Response.json({ code: 'unauthorized', message: 'Cross-origin request refused' }, { status: 403 });
-  }
+  // This route adds the token: only this app, as served on this computer, may call it.
+  const refused = localGuard({ host: req.headers.get('host'), origin: req.headers.get('origin') }, appPort());
+  if (refused) return Response.json({ code: refused.code, message: refused.message }, { status: refused.status });
   const { path } = await params;
   const target = `${UNCAGE_URL}/${path.map(encodeURIComponent).join('/')}${new URL(req.url).search}`;
   const headers = new Headers({ authorization: `Bearer ${token}` });

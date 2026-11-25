@@ -1,6 +1,6 @@
 import { mkdir, realpath } from 'node:fs/promises';
 import { homedir, hostname } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   AuditLog,
@@ -9,6 +9,7 @@ import {
   checkWorkspaceDir,
   connectTicket,
   listSites,
+  markSiteLocal,
   removeSite,
   siteDir,
   siteKey as siteKeyOf,
@@ -38,7 +39,8 @@ Usage:
 Runs an Uncage hub on http://127.0.0.1:<port> (its data in a local database) and this computer's
 agent, already connected to it: nothing leaves this computer except what the AI runtime itself
 sends to its model. It opens a chat page in your browser (unless --no-open); your own app can use
-the hub at http://127.0.0.1:<port>/uncage with the token (Authorization: Bearer <token>).
+the hub at http://127.0.0.1:<port>/uncage with the token (Authorization: Bearer <token>, shown
+with --print-token). A sign-in link works once, for 2 minutes; press Enter for a new one.
 
 The local site gets exactly the permissions these options describe, accepted for you because you
 chose them here; changing an option accepts the new set on the next start. Runs stay inside the
@@ -55,7 +57,7 @@ Options:
   --only-local            Connect only to this local site, not to your other connected sites.
   --data-dir <dir>        Where the local database and the token live (default ~/.uncage/local).
   --print-token           Also print the token, for your own app (UNCAGE_TOKEN=...).
-  --no-open               Print the sign-in link instead of opening the browser.
+  --no-open               Only print the sign-in link; do not open the browser.
   -h, --help              Show this help.
 
 Runs its own agent: when the background agent runs (uncage service), stop it first with
@@ -76,6 +78,8 @@ export type ServeDeps = CommandDeps & {
   daemon?: DaemonTestOptions;
   /** Hub timing (tests). */
   hubTiming?: { longPollMs?: number; pollIntervalMs?: number };
+  /** Where Enter asks for a new sign-in link (default: stdin when it is a terminal). */
+  stdin?: NodeJS.ReadableStream | null;
 };
 
 const untilSignal = (): Promise<void> =>
@@ -190,6 +194,31 @@ async function resolveWorkspace(ctx: CliContext, key: string, arg: string | unde
   return { dir: real, custom: true };
 }
 
+/** The real path of `p`'s deepest existing ancestor, joined with the rest of `p`. */
+async function realish(p: string): Promise<string> {
+  const rest: string[] = [];
+  let dir = resolve(p);
+  for (;;) {
+    try {
+      return join(await realpath(dir), ...rest.reverse());
+    } catch {
+      const parent = dirname(dir);
+      if (parent === dir) return resolve(p);
+      rest.push(basename(dir));
+      dir = parent;
+    }
+  }
+}
+
+/** Whether one of the two folders is the other or lies inside it. */
+const overlaps = (a: string, b: string): boolean => {
+  const inside = (x: string, y: string) => {
+    const r = relative(y, x);
+    return r === '' || (!r.startsWith('..') && !isAbsolute(r));
+  };
+  return inside(a, b) || inside(b, a);
+};
+
 const writeLocalAudit = async (home: string, key: string, hash: string, version: number): Promise<void> => {
   const log = new AuditLog(join(siteDir(home, key), 'audit.jsonl'), key);
   await log.append({ action: 'grant.accepted', grantRef: hash, decision: 'allow', detail: { via: 'local', version } });
@@ -211,6 +240,8 @@ async function pairLocal(ctx: CliContext, hub: LocalHub, token: string, manifest
     const tokenHash = await hashToken(stored);
     const machine = await hub.store.tx((t) => t.findMachineByTokenHash(tokenHash));
     if (machine && !machine.revokedAt && machine.userId === 'local') {
+      // An entry from before local entries were marked: only serve may link it.
+      if (entry.local !== true) await markSiteLocal(ctx.home, key);
       const grant = await ctx.grants.get(key);
       const pending = await ctx.grants.getPending(key);
       if (pending) await ctx.grants.clearPending(key, pending.manifestHash);
@@ -246,6 +277,8 @@ async function pairLocal(ctx: CliContext, hub: LocalHub, token: string, manifest
       os: process.platform,
       runtimes: [],
       sandbox: o.sandbox ?? 'weak',
+      // Only `uncage serve` links it, while it serves the port (never the background agent).
+      local: true,
     });
   } catch (e) {
     if (e instanceof PairError) throw new CliError(e.code, `Could not connect this computer to the local hub: ${e.message}`);
@@ -290,6 +323,10 @@ export function serveCommand(d: ServeDeps = {}): Command {
       const key = siteKeyOf(`http://127.0.0.1:${flags.port}`);
       const workspace = await resolveWorkspace(ctx, key, flags.workspace, env);
       const dataDir = flags.dataDir !== undefined ? resolve(flags.dataDir) : join(ctx.home, '.uncage', 'local');
+      // Runs may read and write the workspace: the token and the database must not be in it.
+      if (overlaps(await realish(dataDir), await realish(workspace.dir))) {
+        throw new CliError('data_dir_refused', `The data folder ${dataDir} and the workspace ${workspace.dir} must not contain each other: runs could read the token. Pick another --data-dir.`);
+      }
       const token = await ensureLocalToken(dataDir);
       const sandbox = await sandboxOf(d);
 
@@ -309,6 +346,7 @@ export function serveCommand(d: ServeDeps = {}): Command {
           ctx,
           foreground: true,
           logger,
+          localSites: [key],
           ...(flags.onlyLocal && { onlySites: [key] }),
           ...(workspace.custom && { workspaces: { [key]: workspace.dir } }),
           ...((d.daemon || d.sandbox) && { test: { ...(d.sandbox && { sandbox: d.sandbox }), ...d.daemon } }),
@@ -325,20 +363,27 @@ export function serveCommand(d: ServeDeps = {}): Command {
         [
           'Uncage Local Mode is running on this computer.',
           `  Chat page:   ${hub.origin}/  (sign in with the link below)`,
-          `  Sign in:     ${hub.loginUrl}`,
+          `  Sign in:     ${hub.newLoginUrl()}`,
           `  Hub (API):   ${hub.origin}${LOCAL_HUB_PATH}`,
           `  Workspace:   ${workspace.dir}`,
           `  Permissions: up to ${m.maxPermission}, commands ${m.shell === 'workspace' ? 'allowed in the sandbox' : 'off'}, network: the model's API${m.network.allow.length > 0 ? ` and ${m.network.allow.join(', ')}` : ' only'}`,
           ...(flags.printToken ? [`  Token:       ${token}`, `  For your app: UNCAGE_TOKEN=${token}`] : []),
-          'The sign-in link carries the token: do not share it. Press Ctrl-C to stop.',
+          'A sign-in link works once, for 2 minutes: press Enter for a new one. Press Ctrl-C to stop.',
         ].join('\n'),
       );
       if (flags.open) {
-        await (d.openBrowser ?? systemOpenBrowser(d.platform))(hub.loginUrl).catch((e: unknown) =>
+        await (d.openBrowser ?? systemOpenBrowser(d.platform))(hub.newLoginUrl()).catch((e: unknown) =>
           io.err(`Could not open a browser (${errorMessage(e)}); open the sign-in link above.`),
         );
       }
+      const stdin: NodeJS.ReadableStream | null = d.stdin !== undefined ? d.stdin : process.stdin.isTTY ? process.stdin : null;
+      const onLine = (chunk: Buffer | string) => {
+        if (String(chunk).includes('\n')) io.out(`  Sign in:     ${hub.newLoginUrl()}`);
+      };
+      stdin?.on('data', onLine);
       await stopped;
+      stdin?.off('data', onLine);
+      if (stdin === process.stdin) process.stdin.pause();
       logger.info('stopping');
       await daemon.stop();
       await hub.close();

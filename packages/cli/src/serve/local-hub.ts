@@ -12,8 +12,14 @@ import { CliError, errorMessage } from '../output.js';
 
 /** The account every Local Mode request acts as. */
 export const LOCAL_USER = { id: 'local', label: 'This computer' } as const;
-/** The cookie `GET /login?token=` sets. */
-export const LOCAL_COOKIE = 'uncage_local';
+/**
+ * The session cookie `GET /login?code=` sets, named by port: browsers send cookies to every port of
+ * a host (RFC 6265 §8.5), so each Local Mode server has its own name. Its value is a random session
+ * id of this process, never the local token.
+ */
+export const localCookieName = (port: number): string => `uncage_local_${port}`;
+/** How long a sign-in link works (once). */
+export const LOGIN_CODE_TTL_MS = 120_000;
 /** Where the hub is mounted on the Local Mode origin. */
 export const LOCAL_HUB_PATH = '/uncage';
 
@@ -102,9 +108,9 @@ function bearer(header: string | null | undefined): string | null {
   return m ? m[1]! : null;
 }
 
-/** Whether a request carries the local token (`Authorization: Bearer` or the login cookie). */
-export function hasLocalToken(headers: { authorization?: string | null; cookie?: string | null }, token: string): boolean {
-  return sameSecret(bearer(headers.authorization), token) || sameSecret(cookieValue(headers.cookie, LOCAL_COOKIE), token);
+/** Whether a request carries the local token as `Authorization: Bearer` (apps, proxies). */
+export function hasLocalToken(headers: { authorization?: string | null }, token: string): boolean {
+  return sameSecret(bearer(headers.authorization), token);
 }
 
 /** Paths the agent calls with its machine token (or before it has one): no local token needed. */
@@ -123,6 +129,8 @@ export type LocalHubOptions = {
   uiDir?: string;
   /** Hub timing (tests). */
   hub?: { longPollMs?: number; pollIntervalMs?: number };
+  /** The clock for sign-in links (tests). */
+  now?: () => number;
 };
 
 export type LocalHub = {
@@ -130,8 +138,11 @@ export type LocalHub = {
   origin: string;
   /** `http://127.0.0.1:<port>/uncage`. */
   hubUrl: string;
-  /** `http://127.0.0.1:<port>/login?token=<token>`. */
-  loginUrl: string;
+  /**
+   * A new sign-in link, `http://127.0.0.1:<port>/login?code=<code>`: the code is random, works once
+   * and for `LOGIN_CODE_TTL_MS`, and is not the local token.
+   */
+  newLoginUrl(): string;
   port: number;
   hub: Hub;
   store: HubStore;
@@ -181,9 +192,11 @@ function notice(res: ServerResponse, status: number, title: string, body: string
 /**
  * The Local Mode server (`uncage serve`): one origin `http://127.0.0.1:<port>` with
  * - the hub (PGlite store, in-process memory bus, the agent WebSocket) at `/uncage`, acting for the
- *   single user `local`: a request carries the local token as `Authorization: Bearer` or as the
- *   `uncage_local` cookie;
- * - `GET /login?token=<token>`: sets that cookie (HttpOnly, SameSite=Strict) and redirects to `/`;
+ *   single user `local`: a request carries the local token as `Authorization: Bearer` (apps) or
+ *   the session cookie `uncage_local_<port>` (the browser);
+ * - `GET /login?code=<code>`: exchanges a one-time sign-in code (`newLoginUrl`) for a new session
+ *   (a random id, kept in memory: a restart signs the browser out), set as that cookie (HttpOnly,
+ *   SameSite=Strict, Path=/), and redirects to `/`;
  * - the built-in chat page at `/` and its assets (strict CSP), for a signed-in browser.
  *
  * Every request must name this server as its `Host` (`127.0.0.1:<port>` or `localhost:<port>`: no
@@ -204,6 +217,17 @@ export async function startLocalHub(o: LocalHubOptions): Promise<LocalHub> {
   const origin = `http://127.0.0.1:${port}`;
   const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
   const uiDir = o.uiDir ?? defaultUiDir();
+  const now = o.now ?? Date.now;
+  const cookieName = localCookieName(port);
+  /** Sign-in codes not used yet, with when they stop working. */
+  const loginCodes = new Map<string, number>();
+  /** The browser sessions this process signed in. */
+  const sessions = new Set<string>();
+  const signedIn = (headers: { authorization?: string | null; cookie?: string | null }): boolean => {
+    if (hasLocalToken(headers, o.token)) return true;
+    const id = cookieValue(headers.cookie, cookieName);
+    return id !== null && sessions.has(id);
+  };
 
   let store: HubStore;
   try {
@@ -217,7 +241,7 @@ export async function startLocalHub(o: LocalHubOptions): Promise<LocalHub> {
     publicUrl: origin,
     basePath: LOCAL_HUB_PATH,
     store,
-    getUser: async (req) => (hasLocalToken({ authorization: req.headers.get('authorization'), cookie: req.headers.get('cookie') }, o.token) ? { ...LOCAL_USER } : null),
+    getUser: async (req) => (signedIn({ authorization: req.headers.get('authorization'), cookie: req.headers.get('cookie') }) ? { ...LOCAL_USER } : null),
     capabilities: o.manifest,
     clientIp: () => '127.0.0.1',
     ...(o.hub?.longPollMs !== undefined && { longPollMs: o.hub.longPollMs }),
@@ -227,7 +251,13 @@ export async function startLocalHub(o: LocalHubOptions): Promise<LocalHub> {
 
   const serveStatic = async (path: string, req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, 'invalid_request', 'Method not allowed');
-    const rel = path === '/' ? 'index.html' : normalize(decodeURIComponent(path)).replace(/^[/\\]+/, '');
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(path);
+    } catch {
+      return notice(res, 404, 'Not found', 'There is no page here.');
+    }
+    const rel = path === '/' ? 'index.html' : normalize(decoded).replace(/^[/\\]+/, '');
     const root = uiDir.endsWith(sep) ? uiDir : `${uiDir}${sep}`;
     const file = join(root, rel);
     if (!file.startsWith(root) || rel.split(/[/\\]/).some((p) => p === '..' || p.startsWith('.'))) return notice(res, 404, 'Not found', 'There is no page here.');
@@ -241,7 +271,7 @@ export async function startLocalHub(o: LocalHubOptions): Promise<LocalHub> {
     const html = extname(file) === '.html';
     send(res, 200, TYPES[extname(file)] ?? 'application/octet-stream', req.method === 'HEAD' ? '' : body, {
       'content-security-policy': LOCAL_CSP,
-      'cache-control': html ? 'no-store' : 'public, max-age=31536000, immutable',
+      'cache-control': html ? 'no-store' : 'private, max-age=31536000, immutable',
     });
   };
 
@@ -256,21 +286,31 @@ export async function startLocalHub(o: LocalHubOptions): Promise<LocalHub> {
 
     if (path === '/login') {
       if (req.method !== 'GET') return sendJson(res, 405, 'invalid_request', 'Method not allowed');
-      if (!sameSecret(url.searchParams.get('token'), o.token)) {
-        return notice(res, 401, 'This link does not work', 'Open the sign-in link that <code>uncage serve</code> printed in your terminal.');
+      const code = url.searchParams.get('code');
+      const expires = code !== null ? loginCodes.get(code) : undefined;
+      if (code !== null) loginCodes.delete(code);
+      if (expires === undefined || now() >= expires) {
+        return notice(
+          res,
+          401,
+          'This sign-in link does not work',
+          'A sign-in link works once, for 2 minutes. Press Enter in the terminal where <code>uncage serve</code> runs for a new one.',
+        );
       }
+      const session = randomBytes(32).toString('base64url');
+      sessions.add(session);
       res.writeHead(302, {
         ...SECURITY_HEADERS,
         location: '/',
         'cache-control': 'no-store',
-        'set-cookie': `${LOCAL_COOKIE}=${o.token}; Path=/; HttpOnly; SameSite=Strict`,
+        'set-cookie': `${cookieName}=${session}; Path=/; HttpOnly; SameSite=Strict`,
       });
       res.end();
       return;
     }
     if (agentPath(path)) return void hubHandler(req, res, () => sendJson(res, 404, 'not_found', 'Not found'));
 
-    if (!hasLocalToken({ authorization: req.headers.authorization ?? null, cookie: req.headers.cookie ?? null }, o.token)) {
+    if (!signedIn({ authorization: req.headers.authorization ?? null, cookie: req.headers.cookie ?? null })) {
       if (path.startsWith(`${LOCAL_HUB_PATH}/`) || path === LOCAL_HUB_PATH) return sendJson(res, 401, 'unauthorized', 'The local token is missing; see uncage serve --print-token');
       return notice(res, 401, 'Sign in to Uncage Local', 'Open the sign-in link that <code>uncage serve</code> printed in your terminal.');
     }
@@ -281,8 +321,8 @@ export async function startLocalHub(o: LocalHubOptions): Promise<LocalHub> {
   };
 
   server.on('request', (req: IncomingMessage, res: ServerResponse) => {
-    handle(req, res).catch((e: unknown) => {
-      if (!res.headersSent) sendJson(res, 500, 'internal', errorMessage(e));
+    handle(req, res).catch(() => {
+      if (!res.headersSent) sendJson(res, 500, 'internal', 'Something went wrong in uncage serve.');
       else res.destroy();
     });
   });
@@ -292,7 +332,13 @@ export async function startLocalHub(o: LocalHubOptions): Promise<LocalHub> {
   return {
     origin,
     hubUrl: `${origin}${LOCAL_HUB_PATH}`,
-    loginUrl: `${origin}/login?token=${encodeURIComponent(o.token)}`,
+    newLoginUrl: () => {
+      const t = now();
+      for (const [c, exp] of loginCodes) if (t >= exp) loginCodes.delete(c);
+      const code = randomBytes(32).toString('base64url');
+      loginCodes.set(code, t + LOGIN_CODE_TTL_MS);
+      return `${origin}/login?code=${code}`;
+    },
     port,
     hub,
     store,

@@ -16,7 +16,7 @@ import { GrantStore } from '../trust/grant-store.js';
 import { loadSigningKey } from '../trust/signing.js';
 import { createGrantGuard } from '../trust/guard.js';
 import type { ConnectOptions } from './connect.js';
-import { acceptSite, listSites, loadSiteOptions, removeSite, revokeSite, sitesFile } from './sites.js';
+import { acceptSite, listSites, loadSiteOptions, markSiteLocal, removeSite, revokeSite, sitesFile } from './sites.js';
 import { agentHome, HUB_URL, SITE, startPairingHub, TEST_RUNTIMES, type PairingHub } from './test-support.js';
 import { connectTicket } from './ticket.js';
 
@@ -40,7 +40,12 @@ const poll = { timeout: 5000, interval: 20 };
 
 type Home = { home: string; secrets: SecretStore; grants: GrantStore };
 
-async function connected(capabilities: CapabilityManifest = V1, confirm: ConnectOptions['confirm'] = async () => 'accepted', before?: (a: Home) => void) {
+async function connected(
+  capabilities: CapabilityManifest = V1,
+  confirm: ConnectOptions['confirm'] = async () => 'accepted',
+  before?: (a: Home) => void,
+  extra: Partial<ConnectOptions> = {},
+) {
   const h = await startPairingHub({ capabilities });
   closers.push(() => h.close());
   const a = await agentHome();
@@ -55,6 +60,7 @@ async function connected(capabilities: CapabilityManifest = V1, confirm: Connect
     os: 'linux',
     runtimes: TEST_RUNTIMES,
     sandbox: 'seatbelt',
+    ...extra,
   });
   return { h, a, r };
 }
@@ -106,6 +112,23 @@ describe('site registry', () => {
     expect(site?.hubUrl).toBe(HUB_URL);
     expect(typeof site?.token).toBe('function');
     expect(await (site!.token as () => Promise<string>)()).toBe(await a.secrets.get(tokenAccount(r.siteKey)));
+  });
+
+  it('a Local Mode entry is left out of the site options unless named (only uncage serve links it)', async () => {
+    const { a, r } = await connected();
+    expect((await listSites(a.home))[0]?.local).toBeUndefined();
+    await markSiteLocal(a.home, r.siteKey);
+    expect((await listSites(a.home))[0]).toMatchObject({ siteKey: r.siteKey, local: true });
+    expect(JSON.parse(await readFile(sitesFile(a.home), 'utf8')).sites[0].local).toBe(true);
+    expect(await loadSiteOptions(a.home, a.secrets)).toEqual([]);
+    expect(await loadSiteOptions(a.home, a.secrets, { localSites: ['other'] })).toEqual([]);
+    expect((await loadSiteOptions(a.home, a.secrets, { localSites: [r.siteKey] })).map((s) => s.hubUrl)).toEqual([HUB_URL]);
+  });
+
+  it('connect with local: true registers the entry as local', async () => {
+    const { a, r } = await connected(V1, async () => 'accepted', undefined, { local: true });
+    expect((await listSites(a.home)).find((s) => s.siteKey === r.siteKey)?.local).toBe(true);
+    expect(await loadSiteOptions(a.home, a.secrets)).toEqual([]);
   });
 });
 

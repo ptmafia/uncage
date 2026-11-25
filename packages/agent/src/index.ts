@@ -76,6 +76,7 @@ export {
   acceptSite,
   listSites,
   loadSiteOptions,
+  markSiteLocal,
   removeSite,
   revokeSite,
   sitesFile,
