@@ -1,7 +1,4 @@
 import { realpathSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   AGENT_VERSION,
@@ -28,9 +25,11 @@ import type { DaemonStatus } from '../daemon/agent-daemon.js';
 import { controlClient } from '../daemon/control.js';
 import { EXIT, errorMessage, usageError, type Io } from '../output.js';
 import { probeRuntimes, whyText } from '../runtime-status.js';
+import type { ServiceStatus } from '../service/index.js';
 import { plainText } from '../text.js';
 import { CLI_VERSION, versionLine } from '../version.js';
 import { NOT_ANSWERING, sandboxOf, type CommandDeps } from './shared.js';
+import { serviceStatus } from './service.js';
 import type { Command } from './types.js';
 
 export const DOCTOR_HELP = `uncage doctor - check this computer's Uncage setup
@@ -76,8 +75,8 @@ export type DoctorDeps = CommandDeps & {
   secretExec?: SecretExec;
   /** The Node running the CLI (default `process.version`). */
   nodeVersion?: string;
-  /** Whether the background service is installed (default: its unit file exists). */
-  serviceUnit?: () => Promise<{ installed: boolean; path: string } | null>;
+  /** The background service's status (default `uncage service status`'s); null: not checked. */
+  serviceUnit?: () => Promise<ServiceStatus | null>;
   /** How long a site's reachability check waits (default 10 s). */
   reachTimeoutMs?: number;
 };
@@ -130,24 +129,6 @@ function nodeCheck(version: string): Check {
   return ok
     ? { level: 'ok', name: 'node', message: `${version}` }
     : { level: 'fail', name: 'node', message: `${version} is too old; the CLI needs Node ${MIN_NODE.join('.')} or newer`, hint: `install Node ${MIN_NODE.join('.')} or newer (https://nodejs.org), then: npm i -g @uncage/cli` };
-}
-
-/** The unit `uncage service install` writes for the user's own home (not checked for a custom UNCAGE_HOME). */
-async function defaultServiceUnit(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): Promise<{ installed: boolean; path: string } | null> {
-  if (env.UNCAGE_HOME) return null;
-  const home = homedir();
-  const path =
-    platform === 'darwin'
-      ? join(home, 'Library', 'LaunchAgents', 'dev.uncage.agent.plist')
-      : platform === 'linux'
-        ? join(env.XDG_CONFIG_HOME || join(home, '.config'), 'systemd', 'user', 'uncage-agent.service')
-        : null;
-  if (path === null) return null;
-  const installed = await stat(path).then(
-    () => true,
-    () => false,
-  );
-  return { installed, path };
 }
 
 type StoreResult = { check: Check; store: SecretStore | null; key: Awaited<ReturnType<typeof loadSigningKey>> | null };
@@ -342,10 +323,14 @@ export async function runDoctor(d: DoctorDeps, o: { sandbox: boolean; runtime?: 
   } else {
     checks.push({ level: sites.length > 0 ? 'warn' : 'ok', name: 'agent', message: 'not running', ...(sites.length > 0 && { hint: 'start it: uncage agent (or in the background: uncage service install)' }) });
   }
-  const unit = await (d.serviceUnit ?? (() => defaultServiceUnit(env, platform)))();
-  if (unit === null) checks.push({ level: 'ok', name: 'service', message: env.UNCAGE_HOME ? 'not checked for a custom UNCAGE_HOME' : 'not checked on this platform' });
-  else if (unit.installed) checks.push({ level: 'ok', name: 'service', message: `installed (${unit.path})` });
-  else checks.push({ level: 'ok', name: 'service', message: 'not installed', hint: 'to run the agent in the background: uncage service install' });
+  const unit = await (d.serviceUnit ?? (() => serviceStatus({ env, platform })))().catch((e: unknown): ServiceStatus => ({
+    kind: 'none', installed: false, running: null, pid: null, unitPath: null, spec: null, detail: `could not be checked: ${errorMessage(e)}`,
+  }));
+  if (unit === null) checks.push({ level: 'ok', name: 'service', message: 'not checked' });
+  else if (unit.kind === 'none') checks.push({ level: 'ok', name: 'service', message: `not available: ${plainText(unit.detail ?? 'no service manager')}` });
+  else if (!unit.installed) checks.push({ level: 'ok', name: 'service', message: 'not installed', hint: 'to run the agent in the background: uncage service install' });
+  else if (unit.running === false) checks.push({ level: 'warn', name: 'service', message: `installed but not running (${unit.unitPath})`, hint: 'start it: uncage service start' });
+  else checks.push({ level: 'ok', name: 'service', message: `installed${unit.running ? `, running${unit.pid !== null ? ` (pid ${unit.pid})` : ''}` : ''} (${unit.unitPath})` });
 
   const reasons = new Map<string, GrantInvalidReason>();
   const grants =

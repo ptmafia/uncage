@@ -200,7 +200,7 @@ async function accept(d: CommandDeps, io: Io, arg: string, acceptHash: string | 
       identity: siteIdentity(entry.origin, await knownDomains(ctx.home), new URL(entry.hubUrl).pathname),
       manifest: pending.manifest,
       manifestHash: pending.manifestHash,
-      runtimes: await confirmRuntimes(ctx, sandbox, d.env ?? process.env),
+      runtimes: await confirmRuntimes(ctx, sandbox, d.env ?? process.env, { platform: d.platform ?? process.platform }),
       sandbox,
       ...(current && { previous: current.manifest }),
     },

@@ -10,6 +10,7 @@ import { registerFileRoutes } from './files.js';
 import { memoryBus, pollBus, type Bus } from './bus/index.js';
 import { HubHttpError, errorResponse } from './http/errors.js';
 import { createRouter } from './http/router.js';
+import { installScriptResponse, type InstallScriptKind } from './install-scripts.js';
 import { silentLogger, type HubLogger } from './logger.js';
 import { discoveryResponse, registerPairingRoutes, type HubUser, type MachineConnectedEvent } from './pairing.js';
 import type { BlobStore } from './store/blob.js';
@@ -280,6 +281,17 @@ export function createHub(opts: HubOptions): Hub {
   };
   registerAgentRoutes(router, agentCore);
   router.add('GET', '/.well-known/uncage', async () => discoveryResponse(discovery));
+  // The installers (public, like the site's own pages): the site origin and the CLI version substituted.
+  const installScript = (kind: InstallScriptKind) => async () => {
+    try {
+      return installScriptResponse(kind, { origin: publicOrigin, scriptUrl: `${hubUrl}/install.${kind}` });
+    } catch (e) {
+      logger.warn('uncage hub: no install script for this site', { error: String(e) });
+      return errorResponse(404, { code: 'not_found', message: 'Install scripts are served only for an https:// site (or http:// on localhost)' });
+    }
+  };
+  router.add('GET', '/install.sh', installScript('sh'));
+  router.add('GET', '/install.ps1', installScript('ps1'));
   registerPairingRoutes(
     router,
     { store, publicOrigin, hubUrl, served, clientIp, disconnectUrl, notify, now },

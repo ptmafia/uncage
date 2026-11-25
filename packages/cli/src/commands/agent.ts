@@ -20,7 +20,7 @@ Options:
 Other uncage commands talk to the running agent through ~/.uncage/agent.sock.
 Env: UNCAGE_HOME (absolute; moves ~/.uncage and ~/Uncage), UNCAGE_LOG_LEVEL (debug, info, warn, error).`;
 
-/** Whether the background service runs the agent (Task 5 wires the real check). */
+/** Whether the background service is installed (`uncage service status`). */
 export type ServiceCheck = () => Promise<boolean>;
 
 export const SERVICE_MANAGED = 'The background agent is managed by the service: uncage service status';

@@ -23,8 +23,10 @@ import {
 import type { CapabilityManifest } from '@uncage/protocol';
 import { openContext, type CliContext } from '../context.js';
 import { controlClient, type ControlClient, type ControlClientOptions } from '../daemon/control.js';
+import type { Notice } from '../notice.js';
 import { CliError, errorMessage, type Io } from '../output.js';
 import { streamTerminal, type Terminal } from '../prompt.js';
+import type { DetectExec } from '../acp-detect.js';
 import { runtimeSources } from '../runtimes.js';
 
 /**
@@ -55,6 +57,10 @@ export type CommandDeps = {
   hostname?: string;
   /** Waits of the running agent's control channel (default: the control client's own). */
   control?: Pick<ControlClientOptions, 'helloTimeoutMs' | 'callTimeoutMs'>;
+  /** Shows a link-launched connect's outcome (default: the native notification, `showNotice`). */
+  notify?: (n: Notice) => Promise<void>;
+  /** The clock (the link cool-down). Default `Date.now`. */
+  now?: () => number;
 };
 
 export const ctxOf = (d: CommandDeps): Promise<CliContext> => (d.context ? d.context() : openContext(d.env ? { env: d.env } : {}));
@@ -165,12 +171,19 @@ export async function reloadDaemon(home: string, control: CommandDeps['control']
 /**
  * The local runtimes as the confirmation lists them: each configured runtime that loads, probed
  * (available or why not), isolated unless the sandbox is weak and it has no per-site login (as the
- * run environment decides).
+ * run environment decides). ACP agents are only detected (PATH, `--version`), as in `uncage doctor`:
+ * the confirmation never starts an agent's ACP handshake.
  */
-export async function confirmRuntimes(ctx: CliContext, sandbox: SandboxKind, env: NodeJS.ProcessEnv = process.env): Promise<GrantTextRuntime[]> {
+export async function confirmRuntimes(
+  ctx: CliContext,
+  sandbox: SandboxKind,
+  env: NodeJS.ProcessEnv = process.env,
+  o: { platform?: NodeJS.Platform; exec?: DetectExec } = {},
+): Promise<GrantTextRuntime[]> {
   const weakEnv = defaultRunEnvironment({ home: ctx.home, env });
+  const detect = { env, platform: o.platform ?? process.platform, ...(o.exec && { exec: o.exec }) };
   const loaded = await Promise.all(
-    runtimeSources(ctx.config, { home: ctx.home }).map(async (s): Promise<GrantTextRuntime | null> => {
+    runtimeSources(ctx.config, { home: ctx.home, detect }).map(async (s): Promise<GrantTextRuntime | null> => {
       try {
         const rt = await s.load();
         const probe = await Promise.race([

@@ -1,8 +1,14 @@
 import { existsSync } from 'node:fs';
+import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { grantFile, listSites, removeSite, siteKey, tokenAccount } from '@uncage/agent';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadConfig } from '../config.js';
+import type { CliContext } from '../context.js';
+import type { Notice } from '../notice.js';
 import { captureIo, cliWorld, fakeTerminal } from '../test-site.js';
 import { connectCommand } from './connect.js';
+import { confirmRuntimes } from './shared.js';
 
 let w: Awaited<ReturnType<typeof cliWorld>>;
 let key: string;
@@ -171,6 +177,76 @@ describe('uncage connect', () => {
   it('usage errors exit 2', async () => {
     for (const args of [[], ['a', 'b'], ['x', '--bogus'], ['x', '--ticket']]) {
       await expect(connectCommand(w.deps()).run(args, captureIo())).rejects.toMatchObject({ exitCode: 2 });
+    }
+  });
+
+  it('--from-link shows who the site is and asks before the browser opens, then pairs and notifies', async () => {
+    const notices: Notice[] = [];
+    // Two questions: the site's identity (type its domain), then its permissions (type it again).
+    const term = fakeTerminal({ tty: true, answers: ['127.0.0.1', '127.0.0.1'] });
+    const io = captureIo();
+    const link = `uncage://connect?site=${encodeURIComponent(w.site.origin)}`;
+    const opened: string[] = [];
+    const deps = w.deps({ terminal: term, notify: async (n) => void notices.push(n) });
+    const browser = deps.openBrowser!;
+    deps.openBrowser = async (url) => {
+      opened.push(`after ${term.questions.length} question(s)`);
+      await browser(url);
+    };
+    expect(await connectCommand(deps).run(['--from-link', '--', link], io)).toBe(0);
+    const out = io.stdout.join('\n');
+    expect(out).toContain('Connect this computer to 127.0.0.1?');
+    expect(out).toContain('bare IP address');
+    expect(out).toContain(w.site.origin);
+    // The identity question came first; the browser opened only after it was answered.
+    expect(term.questions[0]).toEqual({ question: 'Type 127.0.0.1 to allow, anything else cancels: ', hidden: false });
+    expect(opened).toEqual(['after 1 question(s)']);
+    expect(notices).toEqual([expect.objectContaining({ ok: true, title: 'Connected to 127.0.0.1' })]);
+    expect((await listSites(w.home)).map((s) => s.siteKey)).toEqual([key]);
+  });
+
+  it('--from-link: a cancel connects nothing and holds the domain back; a bad link exits 2', async () => {
+    const notices: Notice[] = [];
+    const link = `uncage://connect?site=${encodeURIComponent(w.site.origin)}`;
+    const io = captureIo();
+    const deps = w.deps({ terminal: fakeTerminal({ tty: true, answers: ['no'] }), notify: async (n) => void notices.push(n), openBrowser: async () => expect.fail('opened a browser') });
+    expect(await connectCommand(deps).run(['--from-link', '--', link], io)).toBe(1);
+    expect(io.stderr.join('\n')).toContain('Not connected to 127.0.0.1 (cancelled).');
+    expect(await listSites(w.home)).toEqual([]);
+    // Fired again at once: refused without asking.
+    const again = captureIo();
+    const quiet = fakeTerminal({ tty: true });
+    expect(await connectCommand(w.deps({ terminal: quiet })).run(['--from-link', '--', link], again)).toBe(1);
+    expect(again.stderr.join('\n')).toContain('you cancelled 127.0.0.1 less than 30 s ago');
+    expect(quiet.questions).toEqual([]);
+
+    const bad = captureIo();
+    expect(await connectCommand(deps).run(['--from-link', '--', 'uncage://connect?site=http%3A%2F%2Fevil.test'], bad)).toBe(2);
+    expect(bad.stderr.join('\n')).toContain('Refusing plain http for evil.test');
+    expect(notices.at(-1)).toMatchObject({ ok: false, title: 'Uncage: not connected' });
+  });
+
+  it('the connect confirmation only detects the default ACP presets: never starts their ACP handshake', async () => {
+    const bin = join(w.home, 'bin');
+    await mkdir(bin);
+    const log = join(w.home, 'started.log');
+    for (const name of ['gemini', 'opencode']) {
+      await writeFile(join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${log}'\n[ "$1" = "--version" ] && echo "1.2.3"\nexit 0\n`);
+      await chmod(join(bin, name), 0o755);
+    }
+    vi.stubEnv('PATH', bin);
+    try {
+      const defaults = await loadConfig(join(w.home, 'nowhere'));
+      expect(defaults.runtimes.acp.map((e) => ('preset' in e ? e.preset : e.id))).toEqual(['gemini', 'opencode']);
+      const config = { ...defaults, runtimes: { ...defaults.runtimes, claude: { enabled: false }, codex: { enabled: false } } };
+      const rows = await confirmRuntimes({ home: w.home, config } as CliContext, 'seatbelt', { PATH: bin }, { platform: process.platform });
+      expect(rows.map((r) => [r.meta.id, r.available])).toEqual([
+        ['acp-gemini', true],
+        ['acp-opencode', true],
+      ]);
+      expect((await readFile(log, 'utf8')).trim().split('\n').sort()).toEqual(['gemini --version', 'opencode --version']);
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 });

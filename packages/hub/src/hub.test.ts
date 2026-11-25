@@ -5,6 +5,7 @@ import { pgliteHubStore } from './node/index.js';
 import { memoryBus } from './bus/index.js';
 import type { HubStore } from './store/types.js';
 import { insertMachineWithToken } from './test-helpers.js';
+import pkg from '../package.json' with { type: 'json' };
 
 const machine = {
   id: 'm1', userId: 'u1', name: 'mac', os: 'darwin', agentVersion: '1.0.0',
@@ -240,5 +241,27 @@ describe('trustedOrigins (extension panels)', () => {
     for (const ok of [EXT, 'moz-extension://0b3c5d1e-aaaa-bbbb-cccc-111122223333', 'https://app.example.com', 'http://localhost:5173', 'http://127.0.0.1:8080']) {
       expect(() => createHub({ ...user, store: shared, bus: 'poll', trustedOrigins: [ok] }), ok).not.toThrow();
     }
+  });
+
+  it('serves install.sh and install.ps1 publicly as text/plain, never cached, for its own origin and version', async () => {
+    const store = await pgliteHubStore({});
+    const hub = createHub({ ...base, store });
+    for (const kind of ['sh', 'ps1'] as const) {
+      const res = (await hub.handle(new Request(`https://site.test/uncage/install.${kind}`)))!;
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      const text = await res.text();
+      expect(text).toContain(kind === 'sh' ? "SITE_ORIGIN='https://site.test'" : "$SiteOrigin = 'https://site.test'");
+      expect(text).toContain(`@uncage/cli@${pkg.version}`);
+      expect(text).toContain(`https://site.test/uncage/install.${kind}`);
+    }
+    expect((await hub.handle(new Request('https://site.test/uncage/install.sh', { method: 'POST' })))?.status).toBe(405);
+    await hub.close();
+    // A plain-http site that is not on loopback gets no installer.
+    const http = createHub({ ...base, publicUrl: 'http://site.test', store });
+    expect((await http.handle(new Request('http://site.test/uncage/install.sh')))?.status).toBe(404);
+    await http.close();
+    await store.close();
   });
 });

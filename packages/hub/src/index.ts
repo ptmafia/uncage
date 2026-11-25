@@ -32,4 +32,5 @@ export type { AgentCore } from './agent-core.js';
 export type { HubLogger } from './logger.js';
 export { hashToken, machineAuth } from './auth.js';
 export { errorResponse } from './http/errors.js';
+export { INSTALL_CLI_VERSION, installOrigin, renderInstallScript, type InstallScriptKind } from './install-scripts.js';
 export { defineTool, type SiteTool, type ToolContext } from './tools.js';
