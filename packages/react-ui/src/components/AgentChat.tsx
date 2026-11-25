@@ -248,11 +248,23 @@ function useSessionStarts(timeoutMs: number) {
       const rec = recordsRef.current[id];
       if (!rec || busy.current.has(id)) return;
       if (statusOf(store.getState(), id) === 'failed') {
-        // That session cannot start any more: a new one gets the same prompt, files and settings.
-        update(id, undefined);
-        store.actions.setDraft(id, '');
-        for (const a of store.getState().composers[id]?.attachments ?? []) store.actions.removeAttachment(id, a.localId);
-        void launch(rec.spec);
+        // That session cannot start any more: a new one gets the same prompt, files and settings. This
+        // one keeps them (and its Retry) until the new session exists and holds them in turn.
+        busy.current.add(id);
+        let created = false;
+        void launch(rec.spec, () => {
+          created = true;
+          update(id, undefined);
+          store.actions.setDraft(id, '');
+          for (const a of store.getState().composers[id]?.attachments ?? []) store.actions.removeAttachment(id, a.localId);
+        })
+          .catch(() => false)
+          .finally(() => {
+            busy.current.delete(id);
+            if (created) return;
+            const error = store.getState().lastError;
+            update(id, { spec: rec.spec, state: 'failed', ...(error ? { error } : {}) });
+          });
         return;
       }
       void proceed(id, rec.spec);

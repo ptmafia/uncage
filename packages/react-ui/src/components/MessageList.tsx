@@ -36,7 +36,9 @@ function SessionStartNotice({ start }: { start: SessionStart }): JSX.Element {
   }
   const text =
     start.state === 'failed'
-      ? t.startFailed(computer)
+      ? start.error
+        ? `${t.startFailed(computer)} ${errorText(t, start.error).message}`
+        : t.startFailed(computer)
       : start.state === 'settings'
         ? t.startSettings(start.error ? errorText(t, start.error).message : '')
         : target.session?.status === 'ready'

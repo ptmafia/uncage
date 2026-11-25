@@ -343,6 +343,45 @@ describe('<AgentChat> against a real hub and agent', () => {
     expect(within(newLog).queryByRole('alert')).toBeNull();
   });
 
+  it('Retry of a refused session whose new session cannot be created keeps the message, files and Retry', { timeout: 30_000 }, async () => {
+    const { h, a } = await setup();
+    let failCreate = false;
+    const base = h.fetchAs(USER);
+    const client = createUncageClient({
+      baseUrl: h.baseUrl,
+      fetch: (input, init) => {
+        const req = new Request(input, init);
+        if (failCreate && req.method === 'POST' && new URL(req.url).pathname.endsWith('/api/sessions')) {
+          return Promise.resolve(new Response(JSON.stringify({ error: { code: 'internal', message: 'boom' } }), { status: 500, headers: { 'content-type': 'application/json' } }));
+        }
+        return base(req);
+      },
+    });
+    refuseSessions = 1;
+    render(<AgentChat client={client} />);
+    await sendFirst();
+    const log = await screen.findByRole('log', { name: 'Conversation' }, TIMEOUT);
+    const alert = await within(log).findByRole('alert', undefined, TIMEOUT);
+    expect(alert.textContent).toContain("fake-agent couldn't start the session, so your message wasn't sent.");
+
+    // Retry: the new session cannot be created. Nothing of the first send may be lost.
+    failCreate = true;
+    await act(async () => fireEvent.click(within(alert).getByRole('button', { name: 'Retry' })));
+    await waitFor(() => expect(within(log).getByRole('alert').textContent).toContain('Something went wrong on the server.'), TIMEOUT);
+    expect(within(log).getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(textbox().value).toBe('quick');
+    expect(screen.getByText('spec.md')).toBeTruthy();
+    expect((await client.listSessions()).map((x) => x.status)).toEqual(['failed']);
+
+    // Retry again once the site answers: the same message, settings and file go out on a new session.
+    failCreate = false;
+    await act(async () => fireEvent.click(within(log).getByRole('button', { name: 'Retry' })));
+    await waitFor(() => expect(a.commands.filter((c) => c.op === 'startRun')).toHaveLength(1), TIMEOUT);
+    const fresh = (await client.listSessions()).find((x) => x.status === 'ready')!;
+    expect(firstRunArgs(a)).toMatchObject({ sessionId: fresh.id, prompt: 'quick', permission: 'read', settings: { model: 'fake-fast', effort: 'low' } });
+    expect(firstRunArgs(a).attachments.map((x) => x.name)).toEqual(['spec.md']);
+  });
+
   it('drop and paste attach files that upload and go with the next run', { timeout: 30_000 }, async () => {
     const { client, a, h } = await setup();
     await startSession(client, 'quick');
