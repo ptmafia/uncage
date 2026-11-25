@@ -516,3 +516,25 @@ Both examples are back in the workspace on the 1.0 client. Until a run on a real
 | Chrome extension (MV3 side panel) | `examples/connected-extension` (Chrome 116+) | typecheck, lint, Vitest (cookie client with `credentials: 'include'` and no bearer, SSE events, build config), `vite build` | **Preview, not verified on device** (not loaded unpacked against a 1.0 site yet; the `extension-mock` e2e returns in phase 6). The hub side, `createHub({ trustedOrigins })`, is unit-tested in `@uncage/hub`. |
 
 The site routes the Expo app signs in with (`/api/app/sign-in`, `/api/app/token/refresh`, `/api/app/token/revoke`, `/api/app/push-tokens`) are documented in its README as a contract; connected-demo implements them in phase 6. `expo export --platform web` does not apply: the app targets iOS and Android only (`app.json` `platforms`, no `react-native-web`).
+
+## 1.0 clients (phase 5): browser end to end (`examples/web-chat`)
+
+The reference site (`examples/web-chat`: `@uncage/hub` on PGlite behind a Node server, a Vite + React UI with `@uncage/react-ui`) driven by Playwright in a real Chromium. Every test signs in as a fresh user and pairs a fresh agent home through the real loopback flow (the agent's `openBrowser` opens the pair page in a new tab, the test clicks **Connect this computer**, the grant is accepted by the manifest hash the site serves), then runs `@uncage/agent` with the real grant guard and `sandboxedRunEnvironment`.
+
+- Fake runtime (`pnpm --filter web-chat e2e`, the testkit fake runtime, `weak` sandbox), 2026-11-25: **8/8 passed**, in six consecutive runs (19–26 s each).
+- Live (`UNCAGE_LIVE=1 pnpm --filter web-chat e2e:live`), 2026-11-25: **8/8 passed** in two consecutive full runs (36 s and 42 s), after the fix below.
+- Environment: macOS 26.6.2 (arm64, build 25G83), Node 24.15.0, pnpm 10.33.0, Playwright 1.65.1 with Chrome Headless Shell 159.0.8154.6, Claude Code CLI 2.1.332 (`claude --version`), `@anthropic-ai/claude-agent-sdk` 0.3.327. Sandbox: **Seatbelt** (`detectSandbox()`), egress proxy in front, Claude login handed to the run by the agent's keychain broker. Model: Haiku, picked in the composer's Model menu (`Haiku 5.5`), permission tier `write` ("Edit files").
+
+| # | Spec | Live check | Result |
+| --- | --- | --- | --- |
+| 1 | pair via loopback page | Pair page shows "Signed in as ada@example.com", the site origin and the manifest; the chat tab picks up the computer (online); Computers shows it Online, "Connected from its browser", "Access confirmed" | ✓ 3.6 s |
+| 2 | send a prompt and see streamed output | "Reply with exactly the word NONCE-…" → the answer contains the nonce, run `Done` | ✓ 3.9–5.1 s |
+| 3 | approve a tool | Bash `printf %s <nonce> > e2e-<nonce>.txt` → amber card with the command → Allow once → "Allowed", run completed, the file exists in the site workspace with the nonce (absent before Allow) | ✓ 5.1–6.2 s |
+| 4 | attach a file | Upload `secret-note.txt` containing `ATT-<nonce>`; Claude reads it with Read and answers the word; the sent message links the file | ✓ 4.7–6.1 s (failed before the fix below) |
+| 5 | cancel | Bash loop of 120 × `sleep 1` → card → Allow → Stop after 3 s → run `cancelled`, "Stopped — you cancelled this run." | ✓ 8.1–8.8 s |
+| 6 | reconnect after a dropped stream | "Write the whole numbers from 1 to 150…"; `POST /__test/drop-streams` cuts the open SSE response mid-reply; the shown answer equals `message.completed` exactly once (nothing missing, nothing doubled) | ✓ 4.5–4.7 s |
+| 7 | headless ticket shows notice and disconnect | **Connect a headless computer** → the ticket command and the warning; the agent's real ticket exchange redeems it; "“ci-runner-…” … connected just now." → Disconnect → gone from the account | ✓ 3.7 s |
+| 8 | runtime availability shown on machines page | Claude Code **Ready** (no "Weaker isolation" note under Seatbelt); Codex **Unavailable** with its reason and hint | ✓ 0.8 s |
+
+- **Bug found and fixed** (`fix(agent): a run may read its own attachments without the workspace grant`): the first live run failed case 4. Claude Code asks before reading a file outside its cwd; a run's attachments live in its scratch dir, so the workspace-only grant denied every attached text file and the model answered "the read was denied". The host now allows a read of exactly one of the run's downloaded attachment files (a regular file at the real path it had when downloaded, so a symlink swapped in is refused) without asking, audited `approval.auto` with `attachment: true`; every other path still goes to the guard. Image attachments were never affected (they go inline).
+- Claude Code 2.1.332 still refuses a long standalone foreground `sleep` in Bash (it tells the model to use Monitor or a background command), as 2.1.318 did; the cancel spec uses a loop of short sleeps.

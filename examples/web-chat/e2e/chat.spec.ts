@@ -77,7 +77,7 @@ test('cancel', async ({ page, runtimeKind }) => {
     await send(page, 'slow');
     await expect(lastAnswer(page)).toContainText('chunk 3');
   } else {
-    await send(page, 'Use the Bash tool to run exactly this command and nothing else: sleep 120\nThen reply with the word DONE.');
+    await send(page, 'Use the Bash tool to run exactly this command in the foreground and nothing else: for i in $(seq 1 120); do echo tick $i; sleep 1; done\nThen reply with the word DONE.');
     const card = page.locator('section.uc-approval');
     await expect(card).toBeVisible();
     await card.getByRole('button', { name: 'Allow once' }).click();

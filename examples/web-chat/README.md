@@ -1,0 +1,79 @@
+# web-chat — the Uncage 1.0 reference app
+
+A complete website that lets its signed-in users run Claude Code on **their own computer** from the
+browser: one Node process serves the hub (`@uncage/hub`) and a Vite + React UI built from
+`@uncage/react-ui`. It is also the app the Playwright end-to-end suite drives, against the fake
+runtime in CI and against the real Claude Code with `UNCAGE_LIVE=1`.
+
+```
+browser ──(cookie)──▶ server.ts ── /uncage/*  @uncage/hub (PGlite, agent WebSocket)
+                               ── /, /machines, /uncage/pair   the UI (dist/)
+your computer: uncage agent ──(machine token)──▶ /uncage/agent/*
+```
+
+## Run it
+
+```sh
+pnpm install && pnpm build                # the workspace packages
+pnpm --filter web-chat build              # the UI (vite build → dist/)
+pnpm --filter web-chat start              # http://127.0.0.1:3000
+```
+
+Open `http://127.0.0.1:3000/login?user=ada&label=ada@example.com` (the development sign-in), then
+connect a computer with `uncage connect http://127.0.0.1:3000`: the pair page opens in the browser,
+shows who is signed in and what the site may ask of the computer, and **Connect this computer**
+finishes the pairing. The computer confirms the site's access locally before anything runs.
+
+| Env | Default | |
+| --- | --- | --- |
+| `PORT` | `3000` | Listens on `127.0.0.1`. |
+| `PUBLIC_URL` | `http://127.0.0.1:<PORT>` | The origin browsers use (the hub refuses browser POSTs from any other). |
+| `DATA_DIR` | `.data` | The PGlite directory; `memory` keeps nothing. |
+| `WEB_CHAT_TEST_MODE` | unset | `1` only for the e2e suite: adds `POST /__test/drop-streams`. |
+
+## What is where
+
+- **`server.ts`** — `createHub({ publicUrl, store: pgliteHubStore(), getUser, capabilities })`,
+  `toNodeHandler(hub)` for `/uncage/*` and `/.well-known/uncage`, `attachWebSocket` for agents.
+  `getUser` reads a development cookie set by `/login?user=<id>&label=<name>`; **replace it with
+  your auth** (the hub only ever calls `getUser(req)` and shows `label` on the pair page). The
+  capability manifest is the site's promise to its users: the workspace folder, shell commands
+  inside it, no extra network, at most the `write` tier. The hub leaves `/uncage/pair` and
+  `/uncage/machines/<id>/disconnect` to the site: they are served by the UI, behind sign-in, with
+  `frame-ancestors 'none'`. `onMachineConnected` is where a real site emails the user.
+- **`src/App.tsx`** — one `createUncageClient({ baseUrl: '/uncage' })` (cookies, same origin) and the
+  pages: `/` `<AgentChat>`, `/uncage/pair` `<PairPage>`, `/machines` `<MachineList>` +
+  `<ConnectHeadless>` (also the target of the hub's "Not you? Disconnect" link).
+- **`e2e/`** — the browser suite (below).
+
+## End-to-end suite
+
+```sh
+pnpm --filter web-chat e2e                     # fake runtime: runs anywhere, CI included
+UNCAGE_LIVE=1 pnpm --filter web-chat e2e:live  # the real Claude Code in the real OS sandbox
+```
+
+Neither is part of `pnpm test` (root: `pnpm e2e`, `pnpm e2e:live`). Playwright starts `server.ts`
+in test mode on port 4317 (`WEB_CHAT_E2E_PORT`) with an in-memory store; every test signs in as a
+fresh user and pairs a fresh agent home through the **real loopback flow**: the agent's
+`openBrowser` opens the pair page in a new tab, the test clicks **Connect this computer**, the page
+follows the hub's redirect to the agent's `127.0.0.1` callback, and the agent accepts the grant by
+the manifest hash the site serves (no dialog). The agent then runs with the real grant guard and
+`sandboxedRunEnvironment` (the fake project uses the `weak` sandbox so it runs on any CI; the live
+project uses what the OS has, Seatbelt on macOS).
+
+| Spec | Fake runtime | Live (Claude Code, Haiku picked in the Model menu) |
+| --- | --- | --- |
+| pair via loopback page | pair page shows the account and manifest; chat and Computers show the computer | same |
+| send a prompt and see streamed output | partial text while live, then the full answer | "Reply with exactly the word NONCE-…" |
+| approve a tool | amber card for `touch shell-ran` → Allow once → the file exists in the site workspace | `printf %s <nonce> > e2e-<nonce>.txt` via Bash → card → Allow → file with the nonce |
+| attach a file | upload a .txt; the runtime reads it from the run's attachment dir | Claude reads the attached file and repeats its secret word |
+| cancel | streaming run → Stop → "Stopped — you cancelled this run." | a 120 s shell loop via Bash, allowed → Stop → cancelled |
+| reconnect after a dropped stream | `/__test/drop-streams` mid-reply; shown text equals `message.completed`, once | same, with a long numbers reply |
+| headless ticket shows notice and disconnect | ticket from the page redeemed by the agent's ticket exchange; notice → Disconnect | same |
+| runtime availability shown on machines page | Ready, Unavailable with reason and hint, "Weaker isolation on this computer" | Claude Code Ready under Seatbelt (no weaker-isolation note) |
+
+Without `UNCAGE_LIVE=1` the live project skips every test with that reason. Live results are
+recorded in [`docs/compatibility.md`](../../docs/compatibility.md). The live runs need Claude Code
+installed and signed in on this computer; on macOS the agent's keychain broker hands the login to
+the sandboxed run (or set `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`).
