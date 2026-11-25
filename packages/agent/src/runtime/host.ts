@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
 import {
   MAX_EXTENSIONS_BYTES,
   MAX_REPORTS_BODY_BYTES,
@@ -112,6 +113,8 @@ type ActiveRun = {
   mcp?: { close(): Promise<void> };
   /** Next `chunkIndex` per message id. */
   chunks: Map<string, number>;
+  /** The files attached to this run (in its scratch dir), once downloaded: path → its real path then. */
+  attachmentPaths?: Map<string, string>;
   /** An `extensions_dropped` warning was reported for this run. */
   extensionsDropped: boolean;
   /** Resolves when the terminal event is enqueued and the run is removed from state. */
@@ -732,6 +735,7 @@ export class RuntimeHost {
     if (refs.length > 0 && this.files) {
       try {
         attachments = await downloadAttachments(this.files, refs, join(prepared.scratchDir, 'attachments'), caps.attachments.maxBytes, run.ac.signal);
+        run.attachmentPaths = new Map(await Promise.all(attachments.map(async (f): Promise<[string, string]> => [f.path, await realpath(f.path)])));
       } catch (e) {
         run.settle();
         if (run.ended) return;
@@ -974,6 +978,12 @@ export class RuntimeHost {
       runtime: run.runtime,
       ...(Object.keys(target).length > 0 && { target }),
     };
+    // The user attached these files to this very run: reading them needs neither the workspace
+    // grant (they live in the run's scratch dir) nor another question.
+    if (req.kind === 'read' && req.path !== undefined && (await isOwnAttachment(run, req.path))) {
+      await this.audit.append({ ...ids, action: 'approval.auto', grantRef: null, decision: 'allow', detail: { kind, attachment: true } });
+      return 'allow';
+    }
     const d = await this.check({ kind: 'runtimeAction', ...ids, ...request }, ids);
     if (!d.allow) return 'deny';
     if (run.ended || run.cancelled) throw abortError();
@@ -1167,5 +1177,20 @@ export class RuntimeHost {
         return false;
       },
     );
+  }
+}
+
+/**
+ * Whether `path` is one of the files the host downloaded for `run`, still a regular file (not a
+ * symlink the run put in its place) resolving where it did when downloaded (no swapped parent dir).
+ */
+async function isOwnAttachment(run: ActiveRun, path: string): Promise<boolean> {
+  const real = isAbsolute(path) ? run.attachmentPaths?.get(path) : undefined;
+  if (real === undefined) return false;
+  try {
+    const st = await lstat(path);
+    return st.isFile() && (await realpath(path)) === real;
+  } catch {
+    return false;
   }
 }

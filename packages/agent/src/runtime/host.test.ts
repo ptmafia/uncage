@@ -1,9 +1,9 @@
 /* eslint-disable require-yield -- scripted runtimes that only call host services are still async generators */
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {
@@ -1712,6 +1712,52 @@ describe('RuntimeHost: attachments', () => {
     });
     expect(rt.inputs).toEqual([]);
     expect(h.env.prepared).toEqual([]);
+  });
+
+  it('reading its own attachment is allowed without asking, even outside the workspace grant', async () => {
+    // Live finding (Task 11): Claude Code asks before reading a file outside its cwd; the run's
+    // attachments live in its scratch dir, so the workspace-only grant denied every attached file.
+    const answers: string[] = [];
+    const seen: unknown[] = [];
+    const rt = scripted('fake', async function* (input, ctx) {
+      const own = input.attachments[0]!.path;
+      answers.push(await ctx.requestApproval({ kind: 'read', title: 'Read notes', path: own }));
+      // Anything else outside the workspace is still the guard's call (here: denied).
+      answers.push(await ctx.requestApproval({ kind: 'read', title: 'Read other', path: join(dirname(own), '..', 'other.txt') }));
+      yield { type: 'run.ended', outcome: 'completed' };
+    }, takesFiles);
+    const guard: GrantGuard = {
+      check: (_s, action) => {
+        seen.push(action);
+        return action.kind === 'runtimeAction' ? { allow: false, grantRef: 'g1', code: 'grant_denied', message: 'path is outside the site workspace' } : { allow: true, grantRef: 'g1' };
+      },
+    };
+    const h = await setup([rt], { files, guard });
+    await h.start({ attachments: [att()] });
+    await h.ended();
+    expect(answers).toEqual(['allow', 'deny']);
+    expect(h.types()).not.toContain('approval.requested');
+    expect(seen.filter((a) => (a as { kind: string }).kind === 'runtimeAction')).toHaveLength(1);
+    const audits = await h.auditEntries();
+    expect(audits.find((a) => a.action === 'approval.auto')).toMatchObject({ runId: 'r1', decision: 'allow', detail: { kind: 'read', attachment: true } });
+  });
+
+  it('a symlink in place of an attachment is not read without the guard', async () => {
+    const answers: string[] = [];
+    const rt = scripted('fake', async function* (input, ctx) {
+      const own = input.attachments[0]!.path;
+      await rm(own);
+      await symlink('/etc/hosts', own);
+      answers.push(await ctx.requestApproval({ kind: 'read', title: 'Read notes', path: own }));
+      yield { type: 'run.ended', outcome: 'completed' };
+    }, takesFiles);
+    const guard: GrantGuard = {
+      check: (_s, action) => (action.kind === 'runtimeAction' ? { allow: false, grantRef: 'g1', code: 'grant_denied', message: 'outside' } : { allow: true, grantRef: 'g1' }),
+    };
+    const h = await setup([rt], { files, guard });
+    await h.start({ attachments: [att()] });
+    await h.ended();
+    expect(answers).toEqual(['deny']);
   });
 
   it('unreadable startRun attachments fail the run (never run without them)', async () => {
