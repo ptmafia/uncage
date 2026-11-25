@@ -188,7 +188,7 @@ export function connectCommand(d: CommandDeps = {}): Command {
         io.err(`Not allowed: this computer is not connected to ${origin}.`);
         return EXIT.error;
       }
-      const linked = await reloadDaemon(ctx.home);
+      const linked = await reloadDaemon(ctx.home, d.control);
       if (result.status === 'pending') {
         const hash = (await ctx.grants.getPending(result.siteKey))?.manifestHash ?? '<hash>';
         io.out(`Connected this computer to ${origin} as "${name}".\n${pendingFollowUp(origin, hash)}`);

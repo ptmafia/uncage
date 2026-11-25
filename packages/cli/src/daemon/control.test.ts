@@ -4,7 +4,19 @@ import { connect, createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { controlClient, controlSocketPath, controlTokenFile, helloProof, startControlServer, type ControlServer } from './control.js';
+import { STOP_WAIT_MS } from '@uncage/protocol/node';
+import {
+  CONTROL_CALL_TIMEOUT_MS,
+  CONTROL_CHANGE_TIMEOUT_MS,
+  HUB_CALL_TIMEOUT_MS,
+  controlClient,
+  controlOpTimeoutMs,
+  controlSocketPath,
+  controlTokenFile,
+  helloProof,
+  startControlServer,
+  type ControlServer,
+} from './control.js';
 
 let home: string;
 let server: ControlServer | undefined;
@@ -186,11 +198,52 @@ describe.skipIf(process.platform === 'win32')('control handshake (the client aut
       await new Promise<void>((resolve) => sq.server.close(() => resolve()));
       fake = undefined;
     }
-    // One that just hangs up.
+    // One that just hangs up: no reply at all, so silent (not a wrong proof).
     const sq = await squatter(() => null);
     fake = sq.server;
-    expect(await tryClient()).toMatchObject({ code: 'control_untrusted' });
+    expect(await tryClient()).toMatchObject({ code: 'control_silent' });
     expect(sq.received()).not.toContain(TOKEN);
+  });
+
+  it('a listener that accepts and never replies is silent, not untrusted, once the hello wait ends', async () => {
+    await mkdir(join(home, '.uncage'), { recursive: true, mode: 0o700 });
+    await writeFile(controlTokenFile(home), `${TOKEN}\n`, { mode: 0o600 });
+    let received = '';
+    fake = createServer((s) => {
+      s.setEncoding('utf8');
+      s.on('error', () => undefined);
+      s.on('data', (d: string) => void (received += d));
+    });
+    await new Promise<void>((resolve) => fake!.listen(controlSocketPath(home), resolve));
+    const started = Date.now();
+    await expect(controlClient(home, { helloTimeoutMs: 300 })).rejects.toMatchObject({ code: 'control_silent' });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(250);
+    expect(received).toContain('"op":"hello"');
+    expect(received).not.toContain(TOKEN);
+  });
+
+  it('a call the daemon never answers fails with control_timeout after its wait', async () => {
+    await mkdir(join(home, '.uncage'), { recursive: true, mode: 0o700 });
+    await writeFile(controlTokenFile(home), `${TOKEN}\n`, { mode: 0o600 });
+    // Proves the handshake, then stalls on every op.
+    const sq = await squatter((l) =>
+      l.op === 'hello' ? JSON.stringify({ id: 0, ok: true, result: { proof: helloProof(TOKEN, (l.args as { nonce: string }).nonce) } }) : '',
+    );
+    fake = sq.server;
+    const client = (await controlClient(home, { callTimeoutMs: 300 }))!;
+    expect(client).not.toBeNull();
+    await expect(client.call('revoke', { siteKey: 'x' })).rejects.toMatchObject({ code: 'control_timeout', message: expect.stringContaining('revoke') });
+    await expect(client.call('status')).rejects.toMatchObject({ code: 'daemon_gone' });
+    client.close();
+  });
+
+  it('every op has a bounded default wait; revoke and accept outlast stopping runs', () => {
+    expect(controlOpTimeoutMs('status')).toBe(CONTROL_CALL_TIMEOUT_MS);
+    for (const op of ['revoke', 'accept']) {
+      expect(controlOpTimeoutMs(op)).toBe(CONTROL_CHANGE_TIMEOUT_MS);
+      expect(controlOpTimeoutMs(op)).toBeGreaterThan(STOP_WAIT_MS + HUB_CALL_TIMEOUT_MS);
+    }
+    expect(controlOpTimeoutMs('toString')).toBe(CONTROL_CALL_TIMEOUT_MS);
   });
 
   it('the real server answers hello with the HMAC of the nonce, without a token', async () => {

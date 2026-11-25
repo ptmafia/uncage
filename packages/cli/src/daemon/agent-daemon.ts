@@ -28,7 +28,7 @@ import { showNotice, type Notice } from '../notice.js';
 import { CliError, createLogger, errorMessage } from '../output.js';
 import { runtimeMetas, runtimeSources } from '../runtimes.js';
 import { CLI_VERSION } from '../version.js';
-import { startControlServer, type ControlHandler, type ControlServer } from './control.js';
+import { HUB_CALL_TIMEOUT_MS, startControlServer, type ControlHandler, type ControlServer } from './control.js';
 
 /**
  * Variables the daemon keeps besides what runs may get anyway (`minimalAgentEnv`): where its state
@@ -166,6 +166,12 @@ export type DaemonOptions = {
   test?: DaemonTestOptions;
 };
 
+/** `fetch` for the hub calls of `revoke` / `accept`: each ends within `HUB_CALL_TIMEOUT_MS`, so the CLI's wait covers it. */
+const hubFetch: typeof fetch = (input, init) => {
+  const timeout = AbortSignal.timeout(HUB_CALL_TIMEOUT_MS);
+  return fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout });
+};
+
 const stringArg = (args: Record<string, unknown>, name: string): string => {
   const v = args[name];
   if (typeof v !== 'string' || v === '') throw new CliError('bad_request', `"${name}" must be a non-empty string.`);
@@ -257,7 +263,7 @@ export async function startDaemon(o: DaemonOptions): Promise<Daemon> {
       return serial(async () => {
         await agent.removeSite(key);
         try {
-          await revokeSite({ home, siteKey: key, secrets: ctx.secrets, grants: ctx.grants });
+          await revokeSite({ home, siteKey: key, secrets: ctx.secrets, grants: ctx.grants, fetch: hubFetch });
         } catch (e) {
           // The site is still (partly) connected here: link it again rather than leave it down.
           const site = (await loadSiteOptions(home, ctx.secrets).catch(() => [])).find((s) => siteKey(s.hubUrl) === key);
@@ -286,6 +292,7 @@ export async function startDaemon(o: DaemonOptions): Promise<Daemon> {
             ...(acceptHash !== undefined && { acceptHash }),
             runtimes: [],
             sandbox,
+            fetch: hubFetch,
           });
           return { outcome };
         } finally {

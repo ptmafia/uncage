@@ -22,7 +22,7 @@ import {
 } from '@uncage/agent';
 import type { CapabilityManifest } from '@uncage/protocol';
 import { openContext, type CliContext } from '../context.js';
-import { controlClient, type ControlClient } from '../daemon/control.js';
+import { controlClient, type ControlClient, type ControlClientOptions } from '../daemon/control.js';
 import { CliError, errorMessage, type Io } from '../output.js';
 import { streamTerminal, type Terminal } from '../prompt.js';
 import { runtimeSources } from '../runtimes.js';
@@ -53,6 +53,8 @@ export type CommandDeps = {
   logger?: AgentLogger;
   /** This computer's name as the site shows it (default the host name). */
   hostname?: string;
+  /** Waits of the running agent's control channel (default: the control client's own). */
+  control?: Pick<ControlClientOptions, 'helloTimeoutMs' | 'callTimeoutMs'>;
 };
 
 export const ctxOf = (d: CommandDeps): Promise<CliContext> => (d.context ? d.context() : openContext(d.env ? { env: d.env } : {}));
@@ -93,20 +95,44 @@ export function findSite(arg: string, sites: SiteEntry[]): SiteEntry {
 
 export const NOT_ANSWERING = 'The agent is running but not answering; stop it with uncage service stop';
 
+/** The not-answering error, naming the agent's process. */
+export const notAnswering = (pid: number): CliError => new CliError('agent_not_answering', `${NOT_ANSWERING} (agent process ${pid}).`);
+
+/** Control errors that mean a live agent is hung or stopped (not an impostor, not a refusal). */
+const SILENT_CODES = new Set(['control_silent', 'control_timeout']);
+
 /**
  * Runs a change to a site where the agent lives: through the running agent's control socket when
  * one holds this home's lock (it stops or links the site itself), else in this process while
  * holding the agent lock (so no agent starts meanwhile). A lock held by a live process whose socket
- * does not answer → `CliError('agent_not_answering')`.
+ * does not answer, sends no handshake, or does not answer the op in time →
+ * `CliError('agent_not_answering')` naming its pid.
  */
-export async function withAgent<T>(home: string, o: { daemon: (c: ControlClient) => Promise<T>; local: () => Promise<T> }): Promise<T> {
+export async function withAgent<T>(
+  home: string,
+  o: { daemon: (c: ControlClient) => Promise<T>; local: () => Promise<T>; control?: CommandDeps['control'] },
+): Promise<T> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const holder = await agentLockHolder(home);
     if (holder !== null) {
-      const client = await controlClient(home);
-      if (!client) throw new CliError('agent_not_answering', NOT_ANSWERING);
+      let client: ControlClient | null;
+      try {
+        client = await controlClient(home, o.control ?? {});
+      } catch (e) {
+        if ((e as { code?: unknown }).code === 'control_silent') throw notAnswering(holder);
+        throw e;
+      }
+      if (!client) {
+        // The agent may have exited (or be starting) between the two reads: look again.
+        const now = await agentLockHolder(home);
+        if (now === holder) throw notAnswering(holder);
+        continue;
+      }
       try {
         return await o.daemon(client);
+      } catch (e) {
+        if (SILENT_CODES.has((e as { code?: unknown }).code as string)) throw notAnswering(holder);
+        throw e;
       } finally {
         client.close();
       }
@@ -122,9 +148,9 @@ export async function withAgent<T>(home: string, o: { daemon: (c: ControlClient)
   throw new CliError('agent_lock_busy', 'Could not take the agent lock of this computer; try again.');
 }
 
-/** Asks the running agent to link newly connected sites (nothing when none runs). */
-export async function reloadDaemon(home: string): Promise<boolean> {
-  const client = await controlClient(home).catch(() => null);
+/** Asks the running agent to link newly connected sites (nothing when none runs or it does not answer). */
+export async function reloadDaemon(home: string, control: CommandDeps['control'] = {}): Promise<boolean> {
+  const client = await controlClient(home, control).catch(() => null);
   if (!client) return false;
   try {
     await client.call('reload');

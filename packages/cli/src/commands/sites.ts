@@ -70,8 +70,8 @@ export type SiteRow = {
 };
 
 /** The running agent's link states by site key, or null when no agent answers. */
-async function linkStates(home: string): Promise<Map<string, SiteStatus['state']> | null> {
-  const client = await controlClient(home).catch(() => null);
+async function linkStates(home: string, control: CommandDeps['control'] = {}): Promise<Map<string, SiteStatus['state']> | null> {
+  const client = await controlClient(home, control).catch(() => null);
   if (!client) return null;
   try {
     const st = (await client.call('status')) as DaemonStatus;
@@ -84,11 +84,11 @@ async function linkStates(home: string): Promise<Map<string, SiteStatus['state']
 }
 
 /** `pending` when a manifest other than the accepted one awaits confirmation, else what the agent's link says. */
-export async function siteRows(ctx: CliContext): Promise<{ rows: SiteRow[]; agentRunning: boolean }> {
-  const states = await linkStates(ctx.home);
+export async function siteRows(ctx: CliContext, control: CommandDeps['control'] = {}): Promise<{ rows: SiteRow[]; agentRunning: boolean }> {
+  const states = await linkStates(ctx.home, control);
   const rows: SiteRow[] = [];
   for (const s of await listSites(ctx.home)) {
-    const [grant, pending] = await Promise.all([ctx.grants.get(s.siteKey).catch(() => null), ctx.grants.getPending(s.siteKey).catch(() => null)]);
+    const [grant, pending] = await Promise.all([ctx.grants.get(s.siteKey), ctx.grants.getPending(s.siteKey)]);
     const state = states?.get(s.siteKey);
     const status: SiteRow['status'] =
       (pending && pending.manifestHash !== grant?.manifestHash) || !grant
@@ -110,7 +110,7 @@ function table(rows: string[][]): string {
 
 async function list(d: CommandDeps, io: Io, json: boolean): Promise<number> {
   const ctx = await ctxOf(d);
-  const { rows, agentRunning } = await siteRows(ctx);
+  const { rows, agentRunning } = await siteRows(ctx, d.control);
   if (json) {
     io.out(JSON.stringify({ agentRunning, sites: rows }, null, 2));
     return EXIT.ok;
@@ -136,6 +136,7 @@ async function revokeEntry(ctx: CliContext, entry: SiteEntry, d: CommandDeps): P
   await withAgent(ctx.home, {
     daemon: async (c) => void (await c.call('revoke', { siteKey: entry.siteKey })),
     local: () => revokeSite({ home: ctx.home, siteKey: entry.siteKey, secrets: ctx.secrets, grants: ctx.grants, ...(d.fetch && { fetch: d.fetch }) }),
+    ...(d.control && { control: d.control }),
   });
 }
 
@@ -180,6 +181,7 @@ async function accept(d: CommandDeps, io: Io, arg: string, acceptHash: string | 
           sandbox: 'weak',
           ...(d.fetch && { fetch: d.fetch }),
         }),
+      ...(d.control && { control: d.control }),
     });
 
   if (!pending || pending.manifestHash === current?.manifestHash) {

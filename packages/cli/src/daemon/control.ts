@@ -3,6 +3,7 @@ import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/pr
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { agentDir, silentLogger, type AgentLogger } from '@uncage/agent';
+import { STOP_WAIT_MS } from '@uncage/protocol/node';
 import { CliError, errorMessage } from '../output.js';
 
 /**
@@ -25,6 +26,24 @@ export const HELLO_OP = 'hello';
 
 /** How long the client waits for the server's proof (ms). */
 export const HELLO_TIMEOUT_MS = 5000;
+
+/** How long the daemon may take to contact a site's hub while revoking or accepting (ms). */
+export const HUB_CALL_TIMEOUT_MS = 15_000;
+
+/** How long the client waits for the answer to a quick op (`status`, `reload`, …) (ms). */
+export const CONTROL_CALL_TIMEOUT_MS = 15_000;
+
+/**
+ * How long the client waits for `revoke` / `accept` (ms): the site's runs must stop (each at most
+ * `STOP_WAIT_MS`) and the daemon may call the hub (at most `HUB_CALL_TIMEOUT_MS`), plus a margin.
+ */
+export const CONTROL_CHANGE_TIMEOUT_MS = STOP_WAIT_MS + HUB_CALL_TIMEOUT_MS + 10_000;
+
+/** The wait of each op whose answer may take longer than `CONTROL_CALL_TIMEOUT_MS`. */
+const OP_TIMEOUT_MS: Record<string, number> = { revoke: CONTROL_CHANGE_TIMEOUT_MS, accept: CONTROL_CHANGE_TIMEOUT_MS };
+
+/** The default wait for the answer to `op` (ms). */
+export const controlOpTimeoutMs = (op: string): number => (Object.hasOwn(OP_TIMEOUT_MS, op) ? OP_TIMEOUT_MS[op]! : CONTROL_CALL_TIMEOUT_MS);
 
 const NONCE = /^[0-9a-f]{32,128}$/;
 
@@ -182,13 +201,28 @@ export async function startControlServer(o: {
 }
 
 export type ControlClient = {
-  /** Sends `op` and resolves with its result; rejects with a `CliError` carrying the daemon's error code. */
+  /**
+   * Sends `op` and resolves with its result; rejects with a `CliError` carrying the daemon's error
+   * code, or `control_timeout` when no answer came within the op's wait (the connection is then closed).
+   */
   call(op: string, args?: Record<string, unknown>): Promise<unknown>;
   close(): void;
 };
 
-/** Connects to `home`'s daemon; null when none runs (no token, no socket, or nobody listening). */
-export async function controlClient(home: string, o: { platform?: NodeJS.Platform } = {}): Promise<ControlClient | null> {
+export type ControlClientOptions = {
+  platform?: NodeJS.Platform;
+  /** How long to wait for the daemon's proof (default `HELLO_TIMEOUT_MS`). */
+  helloTimeoutMs?: number;
+  /** How long every call waits for its answer (default per op, `controlOpTimeoutMs`). */
+  callTimeoutMs?: number;
+};
+
+/**
+ * Connects to `home`'s daemon; null when none runs (no token, no socket, or nobody listening).
+ * Something listening that sends no proof in time (or closes) → `CliError('control_silent')` (a hung
+ * or stopped agent); one that answers with a wrong proof → `CliError('control_untrusted')`.
+ */
+export async function controlClient(home: string, o: ControlClientOptions = {}): Promise<ControlClient | null> {
   let token: string;
   try {
     token = (await readFile(controlTokenFile(home), 'utf8')).trim();
@@ -245,19 +279,25 @@ export async function controlClient(home: string, o: { platform?: NodeJS.Platfor
   });
   // Authenticate the server before the token leaves this process.
   const nonce = randomBytes(32).toString('hex');
+  // `silent` when no line came before the wait ended or the socket closed.
+  const silent = Symbol('silent');
   const proof = await new Promise<unknown>((resolve) => {
-    const timer = setTimeout(() => resolve(undefined), HELLO_TIMEOUT_MS);
+    const timer = setTimeout(() => done(silent), o.helloTimeoutMs ?? HELLO_TIMEOUT_MS);
     const done = (p: unknown) => {
       clearTimeout(timer);
       socket.off('close', onClose);
       resolve(p);
     };
-    const onClose = () => done(undefined);
+    const onClose = () => done(silent);
     socket.once('close', onClose);
     hello = { resolve: done };
     socket.write(`${JSON.stringify({ id: 0, op: HELLO_OP, args: { nonce } })}\n`);
   });
   hello = undefined;
+  if (proof === silent) {
+    socket.destroy();
+    throw new CliError('control_silent', `The process listening at ${path} did not answer.`);
+  }
   const expected = Buffer.from(helloProof(token, nonce), 'hex');
   const given = typeof proof === 'string' && /^[0-9a-f]{64}$/.test(proof) ? Buffer.from(proof, 'hex') : null;
   if (!given || !timingSafeEqual(given, expected)) {
@@ -275,7 +315,22 @@ export async function controlClient(home: string, o: { platform?: NodeJS.Platfor
           reject(new CliError('daemon_gone', 'The connection to the running agent is closed.'));
           return;
         }
-        pending.set(id, { resolve, reject });
+        const waitMs = o.callTimeoutMs ?? controlOpTimeoutMs(op);
+        const timer = setTimeout(() => {
+          if (!pending.delete(id)) return;
+          reject(new CliError('control_timeout', `The running agent did not answer ${op} within ${Math.round(waitMs / 1000)} s.`));
+          socket.destroy();
+        }, waitMs);
+        pending.set(id, {
+          resolve: (v) => {
+            clearTimeout(timer);
+            resolve(v);
+          },
+          reject: (e) => {
+            clearTimeout(timer);
+            reject(e);
+          },
+        });
         socket.write(`${JSON.stringify({ id, token, op, args } satisfies ControlRequest)}\n`);
       });
     },

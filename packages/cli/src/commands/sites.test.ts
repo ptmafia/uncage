@@ -1,8 +1,12 @@
 import { existsSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { createServer, type Server, type Socket } from 'node:net';
+import { join } from 'node:path';
 import { grantFile, listSites, siteDir, siteKey, takeAgentLock, agentLockHolder, tokenAccount } from '@uncage/agent';
 import { manifestHash, type CapabilityManifest } from '@uncage/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startDaemon, type Daemon } from '../daemon/agent-daemon.js';
+import { controlSocketPath, controlTokenFile, helloProof } from '../daemon/control.js';
 import { main } from '../main.js';
 import { captureIo, cliWorld, fakeTerminal, TEST_MANIFEST } from '../test-site.js';
 import { connectCommand } from './connect.js';
@@ -122,7 +126,7 @@ describe('uncage sites revoke', () => {
     expect(release).not.toBeNull();
     await expect(sitesCommand(w.deps()).run(['revoke', w.site.origin, '--yes'], captureIo())).rejects.toMatchObject({
       code: 'agent_not_answering',
-      message: 'The agent is running but not answering; stop it with uncage service stop',
+      message: `The agent is running but not answering; stop it with uncage service stop (agent process ${process.pid}).`,
     });
     expect(NOT_ANSWERING).toBe('The agent is running but not answering; stop it with uncage service stop');
     const listed = captureIo();
@@ -130,6 +134,68 @@ describe('uncage sites revoke', () => {
     expect(listed.stdout.join('\n')).toContain(NOT_ANSWERING);
     expect((await listSites(w.home)).length).toBe(1);
     expect(await revokedOnHub(machineId)).toBeNull();
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('a hung or stopped agent', () => {
+  const TOKEN = 'a'.repeat(64);
+  let fake: Server | undefined;
+  afterEach(async () => {
+    await new Promise<void>((resolve) => (fake ? fake.close(() => resolve()) : resolve()));
+    fake = undefined;
+  });
+
+  /** Holds the lock (as the agent would) and listens on its socket with `onLine` answering each line. */
+  async function hungAgent(onLine: (line: Record<string, unknown>, s: Socket) => void): Promise<void> {
+    release = await takeAgentLock(w.home);
+    expect(release).not.toBeNull();
+    await mkdir(join(w.home, '.uncage'), { recursive: true, mode: 0o700 });
+    await writeFile(controlTokenFile(w.home), `${TOKEN}\n`, { mode: 0o600 });
+    fake = createServer((s) => {
+      s.setEncoding('utf8');
+      s.on('error', () => undefined);
+      s.on('data', (d: string) => {
+        for (const line of d.split('\n').filter(Boolean)) onLine(JSON.parse(line) as Record<string, unknown>, s);
+      });
+    });
+    await new Promise<void>((resolve) => fake!.listen(controlSocketPath(w.home), resolve));
+  }
+
+  const control = { helloTimeoutMs: 300, callTimeoutMs: 300 };
+  const notAnsweringMessage = `${NOT_ANSWERING} (agent process ${process.pid}).`;
+
+  it('an agent that accepts and never replies is "not answering", naming uncage service stop and its pid', async () => {
+    const machineId = await connect();
+    await hungAgent(() => undefined);
+    await expect(sitesCommand(w.deps({ control })).run(['revoke', w.site.origin, '--yes'], captureIo())).rejects.toMatchObject({
+      code: 'agent_not_answering',
+      message: notAnsweringMessage,
+    });
+    // sites list does not hang either, and says the same.
+    const listed = captureIo();
+    expect(await sitesCommand(w.deps({ control })).run([], listed)).toBe(0);
+    expect(listed.stdout.join('\n')).toContain(NOT_ANSWERING);
+    expect((await listSites(w.home)).length).toBe(1);
+    expect(await revokedOnHub(machineId)).toBeNull();
+  });
+
+  it('an agent that proves itself and then stalls mid-op makes revoke and accept fail as "not answering"', async () => {
+    await connect();
+    const ops: string[] = [];
+    await hungAgent((l, s) => {
+      if (l.op === 'hello') s.write(`${JSON.stringify({ id: 0, ok: true, result: { proof: helloProof(TOKEN, (l.args as { nonce: string }).nonce) } })}\n`);
+      else ops.push(l.op as string);
+    });
+    await expect(sitesCommand(w.deps({ control })).run(['revoke', w.site.origin, '--yes'], captureIo())).rejects.toMatchObject({
+      code: 'agent_not_answering',
+      message: notAnsweringMessage,
+    });
+    await expect(sitesCommand(w.deps({ control })).run(['accept', w.site.origin], captureIo())).rejects.toMatchObject({
+      code: 'agent_not_answering',
+      message: notAnsweringMessage,
+    });
+    expect(ops).toEqual(['revoke', 'accept']);
+    expect((await listSites(w.home)).length).toBe(1);
   });
 });
 

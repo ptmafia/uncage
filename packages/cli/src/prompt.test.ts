@@ -33,6 +33,16 @@ describe('the terminal prompt', () => {
     t.input.write('abc\u0003');
     await expect(answer).rejects.toMatchObject({ code: 'cancelled' });
     expect(t.echoed()).not.toContain('abc');
+    expect(t.input.rawModes).toEqual([true, false]);
+  });
+
+  it('hidden: stdin ending before Enter cancels and restores the terminal', async () => {
+    const t = tty();
+    const answer = streamTerminal({ input: t.input, output: t.output }).ask('Ticket: ', { hidden: true });
+    t.input.write('abc');
+    t.input.end();
+    await expect(answer).rejects.toMatchObject({ code: 'cancelled' });
+    expect(t.input.rawModes).toEqual([true, false]);
   });
 
   it('visible: reads one line', async () => {

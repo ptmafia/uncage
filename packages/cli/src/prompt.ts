@@ -39,6 +39,8 @@ function askHidden(input: TtyIn, output: TtyOut, question: string, signal?: Abor
     input.setEncoding('utf8');
     const finish = (err: Error | null) => {
       input.off('data', onData);
+      input.off('end', onEnd);
+      input.off('close', onEnd);
       signal?.removeEventListener('abort', onAbort);
       input.setRawMode?.(wasRaw);
       input.pause();
@@ -47,6 +49,8 @@ function askHidden(input: TtyIn, output: TtyOut, question: string, signal?: Abor
       else resolve(line);
     };
     const onAbort = () => finish(new CliError('cancelled', 'No answer in time.'));
+    // The terminal went away before Enter: restore it and give up rather than wait forever.
+    const onEnd = () => finish(new CliError('cancelled', 'The terminal closed before an answer.'));
     const onData = (chunk: string) => {
       const chars = [...chunk];
       for (const [i, ch] of chars.entries()) {
@@ -72,6 +76,8 @@ function askHidden(input: TtyIn, output: TtyOut, question: string, signal?: Abor
     if (signal?.aborted) return onAbort();
     signal?.addEventListener('abort', onAbort, { once: true });
     input.on('data', onData);
+    input.once('end', onEnd);
+    input.once('close', onEnd);
     input.resume();
   });
 }
