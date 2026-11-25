@@ -233,7 +233,11 @@ downloads it (`GET /agent/files/:id`, over HTTP) to `<scratchDir>/attachments/<n
 created exclusively; `n` counts from 1; the name is the basename with control, bidi and zero-width
 characters removed, at most 240 bytes), verifying its size and SHA-256. The runtime gets them as
 `RunInput.attachments` (`{ name, mediaType, path }`). The scratch dir is read-write inside the
-sandbox (Seatbelt, bubblewrap, Landlock) and removed with the run. Nothing is silently dropped: an
+sandbox (Seatbelt, bubblewrap, Landlock) and removed with the run. A runtime that asks before reading one of
+those files (Claude Code asks for any path outside its cwd) is answered `allow` without a question
+and without the workspace grant: it is exactly a file the user attached to this run, still a regular
+file at the real path it had when downloaded (audited `approval.auto`, `attachment: true`); every
+other path goes to the guard. Nothing is silently dropped: an
 attachment the runtime cannot take, one that does not match its size or hash, one the hub does not
 serve, or `attachments` the agent cannot read in the command (malformed, more than 20) fail the run
 `run.failed` with `invalid_request` (`internal` when the hub cannot be reached) and a reason naming the attachment (and the runtime).
