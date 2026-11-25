@@ -29,7 +29,7 @@ finishes the pairing. The computer confirms the site's access locally before any
 | `PORT` | `3000` | Listens on `127.0.0.1`. |
 | `PUBLIC_URL` | `http://127.0.0.1:<PORT>` | The origin browsers use (the hub refuses browser POSTs from any other). |
 | `DATA_DIR` | `.data` | The PGlite directory; `memory` keeps nothing. |
-| `WEB_CHAT_TEST_MODE` | unset | `1` only for the e2e suite: adds `POST /__test/drop-streams`. |
+| `WEB_CHAT_TEST_MODE` | unset | `1` only for the e2e suite: adds `POST /__test/drop-streams` and has the UI log what each event subscription delivered (`window.__webChat`). |
 
 ## What is where
 
@@ -65,11 +65,11 @@ project uses what the OS has, Seatbelt on macOS).
 | Spec | Fake runtime | Live (Claude Code, Haiku picked in the Model menu) |
 | --- | --- | --- |
 | pair via loopback page | pair page shows the account and manifest; chat and Computers show the computer | same |
-| send a prompt and see streamed output | partial text while live, then the full answer | "Reply with exactly the word NONCE-…" |
+| send a prompt and see streamed output | `count 12 hold`: held after `w6`, exactly `w1 … w6` shown while live, then the full answer | the nonce word plus numbers 1–40; several deltas arrived before completion |
 | approve a tool | amber card for `touch shell-ran` → Allow once → the file exists in the site workspace | `printf %s <nonce> > e2e-<nonce>.txt` via Bash → card → Allow → file with the nonce |
 | attach a file | upload a .txt; the runtime reads it from the run's attachment dir | Claude reads the attached file and repeats its secret word |
-| cancel | streaming run → Stop → "Stopped — you cancelled this run." | a 120 s shell loop via Bash, allowed → Stop → cancelled |
-| reconnect after a dropped stream | `/__test/drop-streams` mid-reply; shown text equals `message.completed`, once | same, with a long numbers reply |
+| cancel | streaming run → Stop → "Stopped — you cancelled this run." | a 120 s shell loop via Bash writing ticks, allowed → ticks seen → Stop → cancelled, no more ticks |
+| reconnect after a dropped stream | `count 40 hold`: held after `w20`, streams cut, released; with `message.completed` still held the shown text is exactly `w1 … w40` and the UI's event log has every `seq` once, contiguous, resumed after a reconnect | a long numbers reply, streams cut while streaming; the event log shows deltas before and after the reconnect, every `seq` once; text equals `message.completed` |
 | headless ticket shows notice and disconnect | ticket from the page redeemed by the agent's ticket exchange; notice → Disconnect | same |
 | runtime availability shown on machines page | Ready, Unavailable with reason and hint, "Weaker isolation on this computer" | Claude Code Ready under Seatbelt (no weaker-isolation note) |
 

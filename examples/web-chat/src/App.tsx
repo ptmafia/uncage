@@ -1,9 +1,12 @@
 import { createUncageClient } from '@uncage/client';
 import { AgentChat, ConnectHeadless, MachineList, PairPage } from '@uncage/react-ui';
 import { useEffect, useState, type JSX, type ReactNode } from 'react';
+import { withSubscriptionLog } from './test-mode';
 
 /** The hub is mounted at `/uncage` on this origin; the browser's cookie signs every call. */
-const client = createUncageClient({ baseUrl: '/uncage' });
+const hubClient = createUncageClient({ baseUrl: '/uncage' });
+/** The e2e suite's server marks the page; then the UI also logs what its subscriptions delivered. */
+const client = document.querySelector('meta[name="web-chat-test-mode"]') ? withSubscriptionLog(hubClient) : hubClient;
 
 type Me = { id: string; label?: string };
 

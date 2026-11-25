@@ -26,6 +26,7 @@ import {
 } from '@uncage/agent';
 import type { HubEvent, RunContext, RunInput, Runtime, RuntimeEvent } from '@uncage/protocol';
 import { fakeRuntime, fakeRuntimeSource, withUserInstallPaths } from '@uncage/testkit';
+import type { SubscriptionLog } from '../src/test-mode.ts';
 
 /** Where playwright.config.ts starts server.ts (test mode). */
 export const PORT = Number(process.env.WEB_CHAT_E2E_PORT ?? 4317);
@@ -48,8 +49,9 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * environment) and its scenarios by first word: `simple`, `shell` (asks to run `touch shell-ran`;
  * on Allow the backend creates `shell-ran` in the workspace), `slow` (streams until cancelled),
  * anything else echoes (`echo: <prompt>`). Two more for this suite, played in process:
- * `attached` (replies with the attached files' text) and `count <n>` (streams `w1 … wn`, one word per
- * 120 ms, then completes).
+ * `attached` (replies with the attached files' text) and `count <n> [hold]` (streams `w1 … wn`, one
+ * word per 120 ms, then completes; with `hold` it stops at the {@link holds} `mid` after word n/2 and
+ * `end` after the last word, before `message.completed`, until the test releases them).
  */
 export function fakeChatRuntime(): Runtime {
   const inner = fakeRuntime({ capabilities: { attachments: { images: true, files: true, maxBytes: 10 * 1024 * 1024 } } });
@@ -58,7 +60,7 @@ export function fakeChatRuntime(): Runtime {
     run(input: RunInput, ctx: RunContext) {
       const [word = '', arg] = input.prompt.trim().split(/\s+/);
       if (word === 'attached') return attachedRun(input);
-      if (word === 'count') return countRun(input, ctx, Number(arg ?? 40));
+      if (word === 'count') return countRun(input, ctx, Number(arg ?? 40), input.prompt.includes('hold'));
       return inner.run(input, ctx);
     },
   };
@@ -74,15 +76,52 @@ async function* attachedRun(input: RunInput): AsyncGenerator<RuntimeEvent> {
   yield { type: 'run.ended', outcome: 'completed' };
 }
 
-async function* countRun(input: RunInput, ctx: RunContext, n: number): AsyncGenerator<RuntimeEvent> {
+/**
+ * Points where a `count … hold` run waits for the test (the agent runs in the test's process): the
+ * test awaits `reached(name)`, acts (asserts the streamed text, cuts the streams), then `release(name)`.
+ */
+export const holds = (() => {
+  const gates = new Map<string, { reached: () => void; reachedP: Promise<void>; release: () => void; releasedP: Promise<void> }>();
+  const gate = (name: string) => {
+    let g = gates.get(name);
+    if (!g) {
+      let reached!: () => void;
+      let release!: () => void;
+      const reachedP = new Promise<void>((r) => (reached = r));
+      const releasedP = new Promise<void>((r) => (release = r));
+      g = { reached, reachedP, release, releasedP };
+      gates.set(name, g);
+    }
+    return g;
+  };
+  return {
+    /** Resolves when the run waits at `name`. */
+    reached: (name: string) => gate(name).reachedP,
+    /** Lets the run go on past `name`. */
+    release: (name: string) => gate(name).release(),
+    /** Forgets every gate (between tests). */
+    reset: () => gates.clear(),
+    /** Run side: wait at `name` until released (or the run is cancelled). */
+    async wait(name: string, signal: AbortSignal) {
+      const g = gate(name);
+      g.reached();
+      await Promise.race([g.releasedP, new Promise<void>((r) => signal.addEventListener('abort', () => r(), { once: true }))]);
+    },
+  };
+})();
+
+async function* countRun(input: RunInput, ctx: RunContext, n: number, hold: boolean): AsyncGenerator<RuntimeEvent> {
   const messageId = `msg_${input.runId}`;
   const words = Array.from({ length: n }, (_, i) => `w${i + 1}`);
   yield { type: 'message.started', messageId };
   for (const [i, w] of words.entries()) {
     if (ctx.signal.aborted) return;
     yield { type: 'message.delta', messageId, text: i === 0 ? w : ` ${w}` };
+    if (hold && i + 1 === Math.floor(n / 2)) await holds.wait('mid', ctx.signal);
     await sleep(120);
   }
+  if (hold) await holds.wait('end', ctx.signal);
+  if (ctx.signal.aborted) return;
   yield { type: 'message.completed', messageId, text: words.join(' ') };
   yield { type: 'run.ended', outcome: 'completed' };
 }
@@ -181,7 +220,9 @@ export async function connectComputer(
       },
     });
     await Promise.race([tabOpened, pairing]);
-    const page = tab!;
+    // Pairing settled before the browser opened (an early error): report that, not a missing tab.
+    if (!tab) throw new Error(`pairing ended before the pair page opened: ${JSON.stringify(await pairing)}`);
+    const page = tab;
     if (o.onPairPage) await o.onPairPage(page);
     await page.getByRole('button', { name: 'Connect this computer' }).click();
     // The hub's one-time redirect lands on the agent's loopback callback.
@@ -258,6 +299,11 @@ export async function sessions(context: BrowserContext): Promise<Array<{ id: str
   const res = await context.request.get(`${BASE}/uncage/api/sessions`);
   expect(res.status()).toBe(200);
   return ((await res.json()) as { sessions: Array<{ id: string; status: string }> }).sessions;
+}
+
+/** What the page's subscriptions to `sessionId` delivered (test mode's `window.__webChat`). */
+export async function deliveredLog(page: Page, sessionId: string): Promise<SubscriptionLog[]> {
+  return page.evaluate((id) => (window.__webChat?.subscriptions ?? []).filter((s) => s.sessionId === id), sessionId);
 }
 
 // --- Fixtures ----------------------------------------------------------------------------------------

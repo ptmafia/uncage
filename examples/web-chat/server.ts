@@ -12,7 +12,8 @@
  *
  * Environment: `PORT` (default 3000), `DATA_DIR` (PGlite directory, default `.data`; `memory` keeps
  * nothing), `PUBLIC_URL` (default `http://127.0.0.1:<PORT>`). `WEB_CHAT_TEST_MODE=1` (the e2e suite
- * only) adds `POST /__test/drop-streams`, which cuts every open event stream like a proxy would.
+ * only) adds `POST /__test/drop-streams`, which cuts every open event stream like a proxy would, and
+ * marks the page so the UI logs the events each subscription delivered (`window.__webChat`).
  */
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -118,7 +119,9 @@ const PAGES = [/^\/$/, /^\/machines$/, /^\/uncage\/pair$/, /^\/uncage\/machines\
 
 async function sendIndex(res: ServerResponse): Promise<void> {
   try {
-    const html = await readFile(join(DIST, 'index.html'));
+    let html = await readFile(join(DIST, 'index.html'), 'utf8');
+    // Test mode: the UI keeps a log of the events each subscription delivered (`window.__webChat`).
+    if (TEST_MODE) html = html.replace('</head>', '<meta name="web-chat-test-mode" content="1" /></head>');
     // The pair page must never be framed (a click-jacked "Connect this computer").
     res.writeHead(200, { 'content-type': TYPES['.html']!, 'content-security-policy': "frame-ancestors 'none'", 'cache-control': 'no-store' });
     res.end(html);
