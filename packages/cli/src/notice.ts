@@ -1,6 +1,5 @@
-import type { ExecFn } from '@uncage/agent';
+import type { ConfirmLocale, ExecFn } from '@uncage/agent';
 import { findCommand as defaultFindCommand, systemTool } from '@uncage/protocol/node';
-import type { DialogLocale } from './confirm-dialog.js';
 import { plainText } from './text.js';
 
 /** A short native message: how a link-launched `uncage connect` reports its outcome (it has no terminal). */
@@ -14,7 +13,7 @@ export interface Notice {
 export const NOTICE_TIMEOUT_S = 60;
 const MAX_REASON = 300;
 
-const COPY: Record<DialogLocale, { ok(domain: string): [string, string]; failed(domain: string | undefined): string }> = {
+const COPY: Record<ConfirmLocale, { ok(domain: string): [string, string]; failed(domain: string | undefined): string }> = {
   en: {
     ok: (d) => [`Connected to ${d}`, `${d} can now use this computer. See or disconnect it with: uncage dashboard`],
     failed: (d) => (d ? `Not connected to ${d}` : 'Uncage: not connected'),
@@ -30,7 +29,7 @@ const COPY: Record<DialogLocale, { ok(domain: string): [string, string]; failed(
 };
 
 /** The notice for a connect outcome; the reason (English, from the error) is cleaned and capped. */
-export function connectNotice(o: { ok: true; domain: string } | { ok: false; domain?: string; reason: string }, locale: DialogLocale): Notice {
+export function connectNotice(o: { ok: true; domain: string } | { ok: false; domain?: string; reason: string }, locale: ConfirmLocale): Notice {
   const c = COPY[locale];
   if (o.ok) {
     const [title, body] = c.ok(o.domain);

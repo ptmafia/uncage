@@ -217,6 +217,35 @@ importers:
         specifier: workspace:^
         version: link:../hub
 
+  packages/cli:
+    dependencies:
+      '@uncage/agent':
+        specifier: workspace:^
+        version: link:../agent
+      '@uncage/hub':
+        specifier: workspace:^
+        version: link:../hub
+      '@uncage/protocol':
+        specifier: workspace:^
+        version: link:../protocol
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@uncage/testkit':
+        specifier: workspace:*
+        version: link:../testkit
+    optionalDependencies:
+      '@uncage/runtime-acp':
+        specifier: workspace:^
+        version: link:../runtime-acp
+      '@uncage/runtime-claude':
+        specifier: workspace:^
+        version: link:../runtime-claude
+      '@uncage/runtime-codex':
+        specifier: workspace:^
+        version: link:../runtime-codex
+
   packages/client:
     dependencies:
       '@uncage/protocol':

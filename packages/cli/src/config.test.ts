@@ -1,111 +1,64 @@
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { loadConfig } from './config.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { configFile, loadConfig } from './config.js';
+import { runtimeSources } from './runtimes.js';
 
-/** Tmp dirs created by this file's tests; removed after each test. */
-const madeDirs: string[] = [];
-const mkTmp = async (prefix: string): Promise<string> => {
-  const d = await mkdtemp(join(tmpdir(), prefix));
-  madeDirs.push(d);
-  return d;
-};
+let home: string;
+beforeEach(async () => {
+  home = realpathSync(await mkdtemp(join(tmpdir(), 'uncage-cli-cfg-')));
+  await mkdir(join(home, '.uncage'));
+});
 afterEach(async () => {
-  await Promise.all(madeDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+  await rm(home, { recursive: true, force: true });
 });
 
-const tmp = () => mkTmp('uncage-cfg-');
+const write = (c: unknown) => writeFile(configFile(home), JSON.stringify(c));
 
 describe('loadConfig', () => {
-  it('defaults with no file', async () => {
-    const cwd = await tmp();
-    const c = await loadConfig(cwd, {});
-    expect(c.server.port).toBe(4783);
-    expect(c.server.eventRetentionDays).toBe(7);
-    expect(c.security).toEqual({ allowedOrigins: [], approvalTtlMs: 600_000, allowBypass: false });
-    expect(c.workspace).toEqual({ allowedRoots: [cwd], default: cwd });
-    expect(c.runtimes.claude.enabled).toBe(true);
-    expect(c.runtimes.codex.enabled).toBe(true);
-    expect(c.runtimes.acp).toEqual({ presets: 'auto', autoDetect: true, enable: [], consented: {}, disable: [], agents: [] });
+  it('defaults without a file', async () => {
+    const c = await loadConfig(home);
+    expect(c.runtimes).toEqual({ claude: { enabled: true }, codex: { enabled: true }, acp: [{ preset: 'gemini' }, { preset: 'opencode' }], extra: [] });
+    expect(runtimeSources(c).map((s) => s.id)).toEqual(['claude', 'codex', 'acp-gemini', 'acp-opencode']);
   });
 
-  it('runtimes.acp (Local Mode) uses the agent.yaml schema', async () => {
-    const cwd = await tmp();
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'runtimes:\n  acp:\n    presets: off\n    autoDetect: false\n    agents:\n      - id: mine\n        command: [node, agent.js]\n');
-    expect((await loadConfig(cwd, {})).runtimes.acp).toEqual({
-      presets: 'off',
-      autoDetect: false,
-      enable: [],
-      consented: {},
-      disable: [],
-      agents: [{ id: 'mine', command: ['node', 'agent.js'], mcp: 'auto', enabled: true }],
+  it('reads runtimes and rejects unknown keys and bad entries', async () => {
+    await write({
+      runtimes: {
+        claude: { enabled: false },
+        acp: [{ preset: 'claude' }, { id: 'acp-mine', displayName: 'Mine', command: ['mine', '--acp'] }],
+        extra: [{ id: 'fake', module: '@uncage/testkit/fake-runtime' }],
+      },
     });
-    // A project file cannot consent to downloads: enable/consented are ignored, loudly.
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'runtimes:\n  acp:\n    enable: [gemini]\n    consented: { gemini: { runner: npx, package: "@google/gemini-cli", args: [--acp] } }\n');
-    const warnings: string[] = [];
-    const c = await loadConfig(cwd, {}, (w) => warnings.push(w));
-    expect(c.runtimes.acp).toMatchObject({ enable: [], consented: {} });
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toMatch(/uncage\.config\.yaml: runtimes\.acp\.enable\/consented are ignored.*uncage runtimes enable gemini/);
-    // It says what applies in Local Mode instead of promising that `uncage runtimes enable` helps there.
-    expect(warnings[0]).toMatch(/only in Connected Mode/);
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'runtimes:\n  acp:\n    agents:\n      - id: mine\n');
-    await expect(loadConfig(cwd, {})).rejects.toThrow(/preset or a command/);
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'runtimes:\n  acp:\n    prests: off\n');
-    await expect(loadConfig(cwd, {})).rejects.toThrow(/runtimes\.acp\.prests/);
+    const c = await loadConfig(home);
+    expect(runtimeSources(c, { home }).map((s) => s.id)).toEqual(['codex', 'acp-claude', 'acp-mine', 'fake']);
+
+    await write({ runtimes: { claude: { enabled: true, extra: 1 } } });
+    await expect(loadConfig(home)).rejects.toMatchObject({ code: 'config_invalid', message: expect.stringContaining('unknown key "runtimes.claude.extra"') });
+    await write({ runtimes: { acp: [{ id: 'mine', displayName: 'x', command: ['x'] }] } });
+    await expect(loadConfig(home)).rejects.toMatchObject({ code: 'config_invalid', message: expect.stringContaining('acp-<name>') });
+    await writeFile(configFile(home), '{ not json');
+    await expect(loadConfig(home)).rejects.toMatchObject({ code: 'config_invalid' });
   });
 
-  it('reads yaml and merges with defaults', async () => {
-    const cwd = await tmp();
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'server:\n  port: 5000\nruntimes:\n  codex:\n    enabled: false\n');
-    const c = await loadConfig(cwd, {});
-    expect(c.server.port).toBe(5000);
-    expect(c.server.eventRetentionDays).toBe(7);
-    expect(c.runtimes.codex.enabled).toBe(false);
-  });
-
-  it('rejects unknown key naming it', async () => {
-    const cwd = await tmp();
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'security:\n  bypassPermissions: true\n');
-    await expect(loadConfig(cwd, {})).rejects.toThrow(/security\.bypassPermissions/);
-  });
-
-  it('rejects unknown top-level key', async () => {
-    const cwd = await tmp();
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'telemetry: true\n');
-    await expect(loadConfig(cwd, {})).rejects.toThrow(/telemetry/);
-  });
-
-  it('env UNCAGE_PORT overrides', async () => {
-    const cwd = await tmp();
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'server:\n  port: 5000\n');
-    expect((await loadConfig(cwd, { UNCAGE_PORT: '6001' })).server.port).toBe(6001);
-  });
-
-  it('security.allowBypass default false', async () => {
-    expect((await loadConfig(await tmp(), {})).security.allowBypass).toBe(false);
-  });
-
-  it('reads security.allowBypass from yaml', async () => {
-    const cwd = await tmp();
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'security:\n  allowBypass: true\n');
-    expect((await loadConfig(cwd, {})).security.allowBypass).toBe(true);
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'security:\n  allowBypass: "yes"\n');
-    await expect(loadConfig(cwd, {})).rejects.toThrow(/security\.allowBypass/);
-  });
-
-  it('UNCAGE_ALLOW_BYPASS=1 → true', async () => {
-    const cwd = await tmp();
-    expect((await loadConfig(cwd, { UNCAGE_ALLOW_BYPASS: '1' })).security.allowBypass).toBe(true);
-    await writeFile(join(cwd, 'uncage.config.yaml'), 'security:\n  allowBypass: false\n');
-    expect((await loadConfig(cwd, { UNCAGE_ALLOW_BYPASS: '1' })).security.allowBypass).toBe(true);
-    for (const v of ['', '0', 'true', 'no']) {
-      expect((await loadConfig(cwd, { UNCAGE_ALLOW_BYPASS: v })).security.allowBypass, v).toBe(false);
-    }
-  });
-
-  it('rejects an invalid UNCAGE_PORT', async () => {
-    await expect(loadConfig(await tmp(), { UNCAGE_PORT: 'abc' })).rejects.toThrow(/UNCAGE_PORT/);
+  it('an extra runtime module loads (package name, absolute path); a missing one fails only its own load', async () => {
+    await write({
+      runtimes: {
+        claude: { enabled: false },
+        codex: { enabled: false },
+        acp: [],
+        extra: [
+          { id: 'fake', module: '@uncage/testkit/fake-runtime' },
+          { id: 'other', module: '@uncage/testkit/fake-runtime', options: { id: 'other' } },
+          { id: 'gone', module: join(home, 'missing.js') },
+        ],
+      },
+    });
+    const [fake, other, gone] = runtimeSources(await loadConfig(home), { home });
+    expect((await fake!.load()).meta.id).toBe('fake');
+    expect((await other!.load()).meta.id).toBe('other');
+    await expect(gone!.load()).rejects.toThrow();
   });
 });

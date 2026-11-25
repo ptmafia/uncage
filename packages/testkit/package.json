@@ -16,6 +16,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./fake-runtime": {
+      "types": "./dist/fake-runtime-module.d.ts",
+      "import": "./dist/fake-runtime-module.js"
     }
   },
   "scripts": {

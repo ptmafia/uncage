@@ -1,6 +1,6 @@
 # Rebuild: which phase brings each package back
 
-On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit`, (from phase 2) `agent` and (from phase 3) `runtime-claude`, `runtime-codex`, `runtime-acp` and (from phase 5) `client`, `react` and `react-ui` and the examples `connected-expo` and `connected-extension`. Everything else stays on disk untouched but is outside `pnpm-workspace.yaml` until its phase. Old 0.4 code stays on `main` and in history; later phases port from there.
+On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit`, (from phase 2) `agent` and (from phase 3) `runtime-claude`, `runtime-codex`, `runtime-acp` and (from phase 5) `client`, `react` and `react-ui` and the examples `connected-expo` and `connected-extension` and (from phase 6) `cli`. Everything else stays on disk untouched but is outside `pnpm-workspace.yaml` until its phase. Old 0.4 code stays on `main` and in history; later phases port from there.
 
 | Package / app | Phase |
 | --- | --- |
@@ -16,7 +16,7 @@ On `design/1.0` the pnpm workspace contains `protocol`, `hub`, `testkit`, (from 
 | `packages/react-ui` | 5 (Task 8; back on design/1.0, ported onto `@uncage/react` 1.0 with the Kumi CSS kept; devDepends on `@uncage/hub` and `@uncage/testkit` for its real-hub tests and `demo`; `ConnectMachine` stays until the pairing UI, Task 9) |
 | `examples/connected-expo` | 5 (Task 10; back in the workspace on `@uncage/client` / `@uncage/react` 1.0 with `@uncage/react/native`, bearer app tokens; preview, not verified on device; the site routes it signs in with come with `connected-demo` in phase 6) |
 | `examples/connected-extension` | 5 (Task 10; back in the workspace on `@uncage/react-ui` 1.0 with the site cookie and `createHub({ trustedOrigins })`; preview, not verified on device; its `extension-mock` e2e returns with `e2e` in phase 6) |
-| `packages/cli` | 6 |
+| `packages/cli` | 6 (Task 2; back on design/1.0, rewritten: the 1.0 foundation and the `uncage agent` daemon with its control socket; the runtime packages are optional dependencies loaded with `importRuntime`; the other commands return in Tasks 3-7, the 0.4 service and dashboard are ported from `main` in Tasks 5 and 6) |
 | `examples/connected-cloudflare`, `connected-demo`, `nextjs-default-chat`, `react-headless-chat` | 6 |
 | `e2e` | 6 |
 | `packages/core` | deleted, not coming back |

@@ -9,6 +9,7 @@ packages:
   - 'packages/client'
   - 'packages/react'
   - 'packages/react-ui'
+  - 'packages/cli'
   - 'examples/connected-expo'
   - 'examples/connected-extension'
   - 'examples/web-chat'
