@@ -218,3 +218,32 @@ export function planSandbox(a: PlanArgs): SandboxPlan {
     allowLoopbackPorts: uniq((a.loopbackPorts ?? []).map(String)).map(Number),
   };
 }
+
+/**
+ * Checks a workspace a site gets instead of its default `~/Uncage/<site>` (`AgentOptions.workspaceOf`,
+ * `uncage serve --workspace`) and returns its real path. Refused (throws, with the reason) when it is
+ * not absolute, is the home or an ancestor of it, contains a tree every run is denied (`~/.uncage`,
+ * `~/Uncage`, `~/.ssh`, `~/Documents`, cloud credential dirs, `~/Library/Keychains`, Homebrew's
+ * `var`, …), or lies inside one (another site's workspace, the agent's own state, personal files): the
+ * sandbox would otherwise give a run read-write access to them.
+ */
+export function checkWorkspaceDir(home: string, dir: string, o: { platform?: NodeJS.Platform; fs?: PlanFs } = {}): string {
+  if (!isAbsolute(dir)) throw new Error(`the workspace ${JSON.stringify(dir)} is not an absolute path`);
+  const fs = o.fs ?? nodePlanFs;
+  const platform = o.platform ?? process.platform;
+  const real = (p: string): string => fs.realpath(p) ?? resolve(p);
+  const realHome = real(home);
+  const ws = real(dir);
+  if (within(ws, realHome) || within(resolve(dir), resolve(home))) {
+    throw new Error(`the workspace ${JSON.stringify(dir)} is the home directory or contains it`);
+  }
+  const denied = [...DENY_UNDER_HOME, ...(platform === 'darwin' ? ['Library/Keychains'] : [])]
+    .flatMap((d) => [join(realHome, d), join(resolve(home), d)])
+    .concat(SYSTEM_DENY_UNDER[platform] ?? []);
+  for (const d of uniq(denied)) {
+    const dr = real(d);
+    if (within(ws, d) || within(ws, dr)) throw new Error(`the workspace ${JSON.stringify(dir)} contains ${JSON.stringify(d)}, which no run may use`);
+    if (within(d, ws) || within(dr, ws)) throw new Error(`the workspace ${JSON.stringify(dir)} is inside ${JSON.stringify(d)}, which no run may use`);
+  }
+  return ws;
+}

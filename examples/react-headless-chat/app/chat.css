@@ -4,12 +4,34 @@ body {
   color: #1f2328;
   background: #fafafa;
 }
+.layout {
+  display: flex;
+  min-height: 100dvh;
+}
+.sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 220px;
+  padding: 16px 8px;
+  border-right: 1px solid #d0d7de;
+  background: #fff;
+}
+.sessions button {
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sessions button[aria-current='true'] {
+  border-color: #1f6feb;
+}
 .chat {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 12px;
   max-width: 720px;
-  min-height: 100dvh;
   margin: 0 auto;
   padding: 16px;
   box-sizing: border-box;
@@ -18,6 +40,7 @@ body {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  gap: 12px;
 }
 .chat h1 {
   margin: 0;
@@ -32,34 +55,9 @@ body {
   flex-direction: column;
   gap: 10px;
 }
-.msg-user-wrap {
-  align-self: flex-end;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-  max-width: 80%;
-}
-.msg-attachments {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 4px;
-}
-.sent-image {
-  width: 64px;
-  height: 64px;
-  object-fit: cover;
-  border-radius: 6px;
-}
-.file-chip {
-  padding: 2px 8px;
-  border: 1px solid #d0d7de;
-  border-radius: 6px;
-  background: #fff;
-  font-size: 13px;
-}
 .msg-user {
+  align-self: flex-end;
+  max-width: 80%;
   padding: 8px 12px;
   border-radius: 12px;
   background: #e8eefc;
@@ -68,9 +66,8 @@ body {
 .msg-assistant {
   white-space: pre-wrap;
 }
-.tools {
+.tool {
   margin: 0;
-  padding-left: 16px;
   color: #6e7781;
   font-size: 13px;
 }
@@ -89,90 +86,28 @@ body {
   padding: 6px 8px;
   background: #fff;
   border-radius: 4px;
+  white-space: pre-wrap;
 }
 .approval-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
 }
-.approval-line {
-  margin: 0;
-  color: #6e7781;
-  font-size: 13px;
-}
+.approval-line,
 .run-status {
   margin: 0;
   color: #6e7781;
   font-size: 13px;
 }
-.run-status[data-state='interrupted'],
+.run-status[data-state='incomplete'],
 .run-status[data-state='failed'] {
   color: #9a6700;
 }
 .error {
+  margin: 0;
   padding: 8px 12px;
   border-radius: 8px;
   background: #ffebe9;
-  color: #82071e;
-}
-.settings {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  font-size: 13px;
-}
-.settings label {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.settings select {
-  font: inherit;
-}
-.bypass-banner {
-  flex-basis: 100%;
-  margin: 0;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: #ffebe9;
-  color: #82071e;
-}
-.attachments {
-  font-size: 13px;
-}
-.attachment-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 6px 0 0;
-  padding: 0;
-  list-style: none;
-}
-.attachment-chip {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 4px 2px 8px;
-  border: 1px solid #d0d7de;
-  border-radius: 6px;
-  background: #fff;
-}
-.attachment-chip[data-status='error'] {
-  border-color: #cf222e;
-}
-.attachment-chip img {
-  width: 24px;
-  height: 24px;
-  object-fit: cover;
-  border-radius: 4px;
-}
-.attachment-chip button {
-  padding: 0 6px;
-  border: 0;
-}
-.attachment-rejected {
-  margin: 4px 0 0;
   color: #82071e;
 }
 .composer {
@@ -180,6 +115,7 @@ body {
   bottom: 16px;
   display: flex;
   gap: 8px;
+  align-items: flex-start;
 }
 .composer textarea {
   flex: 1;
@@ -189,6 +125,7 @@ body {
   border-radius: 8px;
   resize: vertical;
 }
+select,
 button {
   font: inherit;
   padding: 6px 14px;

@@ -51,6 +51,15 @@ export type AgentOptions = {
    * origin and model hosts reachable).
    */
   environment?: RunEnvironment;
+  /**
+   * A site's workspace (by site key) instead of `<home>/Uncage/<siteKey>`, e.g. the folder
+   * `uncage serve --workspace` names; return the default for sites you do not map. The grant guard's
+   * file checks and the default environment use it; an `environment` you pass must be built with the
+   * same mapping (`sandboxedRunEnvironment({ workspaceOf })`). A dir other than the default must be
+   * an absolute real path and is refused on every run when it is the home or an ancestor of it, or
+   * contains or lies inside a tree no run may use (`checkWorkspaceDir`).
+   */
+  workspaceOf?: (siteKey: string) => string;
   /** Default `os.hostname()`. */
   name?: string;
   /** Default `${process.platform} ${os.release()}`. */
@@ -121,6 +130,7 @@ export function createAgent(opts: AgentOptions): Agent {
   const logger = opts.logger ?? silentLogger;
   const home = opts.home ?? homedir();
   const registry = new RuntimeRegistry(opts.runtimes, logger);
+  const workspaceOf = (key: string): string => opts.workspaceOf?.(key) ?? workspaceDir(home, key);
   const { grantStore, secrets } = opts;
   const guard: GrantGuard | undefined =
     opts.grants ??
@@ -128,14 +138,18 @@ export function createAgent(opts: AgentOptions): Agent {
       createGrantGuard({
         store: grantStore,
         siteKeyOf: (s) => s,
-        workspaceOf: (s) => workspaceDir(home, s),
+        workspaceOf,
         // The model hosts each loaded runtime declares (review B6).
         runtimeHostsOf: (id) => registry.get(id)?.runtime.meta.modelHosts ?? [],
       }));
   if (!guard) throw new Error('createAgent needs grants or grantStore');
   const environment =
     opts.environment ??
-    sandboxedRunEnvironment({ home, grants: { manifest: async (site) => (grantStore ? ((await grantStore.get(site))?.manifest ?? null) : null) } });
+    sandboxedRunEnvironment({
+      home,
+      grants: { manifest: async (site) => (grantStore ? ((await grantStore.get(site))?.manifest ?? null) : null) },
+      ...(opts.workspaceOf && { workspaceOf }),
+    });
   const hello = {
     agentVersion: opts.agentVersion ?? AGENT_VERSION,
     name: opts.name ?? hostname(),

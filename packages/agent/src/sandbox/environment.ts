@@ -46,6 +46,8 @@ export type SandboxedRunEnvironmentOptions = {
   env?: Record<string, string | undefined>;
   extraEnv?: string[];
   grants: ManifestSource;
+  /** A site's workspace instead of `<home>/Uncage/<siteKey>` (see `defaultRunEnvironment`). */
+  workspaceOf?: (siteKey: string) => string;
   /** Default `detectSandbox()` (once, on first use). */
   sandbox?: SandboxKind;
   startProxy?: typeof startEgressProxy;
@@ -292,7 +294,13 @@ export function sandboxedRunEnvironment(o: SandboxedRunEnvironmentOptions): Sand
       }
 
       const shell = manifest?.shell ?? 'none';
-      const base = await defaultRunEnvironment({ home: o.home, env: { ...source, ...credentials }, ...(o.extraEnv && { extraEnv: o.extraEnv }), shell }).prepare(a);
+      const base = await defaultRunEnvironment({
+        home: o.home,
+        env: { ...source, ...credentials },
+        ...(o.extraEnv && { extraEnv: o.extraEnv }),
+        ...(o.workspaceOf && { workspaceOf: o.workspaceOf }),
+        shell,
+      }).prepare(a);
       const profileFile = `${base.scratchDir}.sb`;
       let proxy: EgressProxy | undefined;
       /** bwrap: the private dir of the proxy's and the loopback forwards' Unix sockets. */

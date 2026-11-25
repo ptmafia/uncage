@@ -15,15 +15,17 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && vite build --config ui/vite.config.ts",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p ui",
     "lint": "eslint ."
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.5.15",
     "@uncage/agent": "workspace:^",
     "@uncage/hub": "workspace:^",
     "@uncage/protocol": "workspace:^",
+    "ws": "^8.18.3",
     "zod": "^4.6.7"
   },
   "optionalDependencies": {
@@ -32,7 +34,14 @@
     "@uncage/runtime-codex": "workspace:^"
   },
   "devDependencies": {
-    "@uncage/testkit": "workspace:*"
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@uncage/client": "workspace:*",
+    "@uncage/react-ui": "workspace:*",
+    "@uncage/testkit": "workspace:*",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.3.6"
   },
   "license": "MIT",
   "repository": {

@@ -1,13 +1,10 @@
 'use client';
 
-import { AgentChat, UncageProvider } from '@uncage/react-ui';
-import '@uncage/react-ui/styles.css';
+import dynamic from 'next/dynamic';
 
-// <AgentChat> keeps the open session in `?session=<id>`, so a reload reopens the conversation.
+// The chat keeps state in the browser (localStorage, page visibility): render it on the client only.
+const Chat = dynamic(() => import('./Chat').then((m) => m.Chat), { ssr: false });
+
 export default function Page() {
-  return (
-    <UncageProvider>
-      <AgentChat locale="zh-CN" />
-    </UncageProvider>
-  );
+  return <Chat />;
 }

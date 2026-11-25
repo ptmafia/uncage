@@ -2,7 +2,7 @@
   "name": "react-headless-chat",
   "version": "0.0.0",
   "private": true,
-  "description": "Uncage example: a chat built only from @uncage/react hooks",
+  "description": "Uncage example: a chat built only from @uncage/react hooks (your own markup), against `uncage serve` (Local Mode) or your own hub",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -15,9 +15,8 @@
     "lint": "eslint ."
   },
   "dependencies": {
-    "@uncage/protocol": "workspace:*",
+    "@uncage/client": "workspace:*",
     "@uncage/react": "workspace:*",
-    "@uncage/server": "workspace:*",
     "next": "^16.4.5",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

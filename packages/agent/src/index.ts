@@ -85,6 +85,7 @@ export {
 export { confirmGrant, pickConfirmMode, type ConfirmDeps, type ConfirmMode, type ConfirmOutcome } from './trust/confirm.js';
 export { importRuntime, type RuntimeSource } from './runtime/load.js';
 export { RuntimeRegistry } from './runtime/registry.js';
+export { ensureWorkspaceDir, PathTamperedError } from './runtime/run-dirs.js';
 export {
   BASE_ENV_ALLOW,
   RunUnavailableError,
@@ -94,7 +95,7 @@ export {
   type PrepareArgs,
   type Unavailable,
 } from './runtime/environment.js';
-export { nodePlanFs, planSandbox, type PlanArgs, type PlanFs, type SandboxPlan } from './sandbox/plan.js';
+export { checkWorkspaceDir, nodePlanFs, planSandbox, type PlanArgs, type PlanFs, type SandboxPlan } from './sandbox/plan.js';
 export { SANDBOX_EXEC, SEATBELT_MACH_SERVICES, sbplString, seatbeltProfile, seatbeltWrap } from './sandbox/seatbelt.js';
 export { detectSandbox, type CommandCheck, type DetectOptions } from './sandbox/detect.js';
 export { BWRAP_STOP_SCRIPT, bwrapArgs, bwrapWrap, type BwrapOptions } from './sandbox/bwrap.js';

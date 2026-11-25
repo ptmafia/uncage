@@ -4,6 +4,7 @@ import { connectCommand } from './commands/connect.js';
 import { dashboardCommand } from './commands/dashboard.js';
 import { doctorCommand } from './commands/doctor.js';
 import { runtimesCommand } from './commands/runtimes.js';
+import { serveCommand } from './commands/serve.js';
 import { serviceCommand, serviceStatus } from './commands/service.js';
 import { sitesCommand } from './commands/sites.js';
 import type { Command } from './commands/types.js';
@@ -19,6 +20,7 @@ export const COMMANDS: Command[] = [
   runtimesCommand(),
   doctorCommand(),
   dashboardCommand(),
+  serveCommand(),
   serviceCommand(),
   versionCommand,
 ];

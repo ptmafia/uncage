@@ -5,7 +5,8 @@ import type { RunExec, RunPermission, RuntimeCapabilities, RuntimeMeta } from '@
 import type { AuditInput } from '../audit.js';
 import type { SandboxKind } from '../trust/types.js';
 import { runtimeStateDir, siteDir, workspaceDir } from '../paths.js';
-import { ensureRunDirs, PathTamperedError } from './run-dirs.js';
+import { checkWorkspaceDir } from '../sandbox/plan.js';
+import { ensureRunDirs, ensureWorkspaceDir, PathTamperedError } from './run-dirs.js';
 
 /** What the host tells the run environment about a run it is about to start. */
 export type PrepareArgs = {
@@ -165,6 +166,12 @@ export function defaultRunEnvironment(o: {
   env?: Record<string, string | undefined>;
   extraEnv?: string[];
   shell?: 'none' | 'workspace';
+  /**
+   * A site's workspace instead of `<home>/Uncage/<siteKey>` (`AgentOptions.workspaceOf`). Another
+   * dir is checked on every run (`checkWorkspaceDir`: not the home or an ancestor, no denied tree in
+   * or around it; `ensureWorkspaceDir`: a real directory of this user, given as its real path).
+   */
+  workspaceOf?: (siteKey: string) => string;
 }): RunEnvironment {
   const source = o.env ?? process.env;
   const shell = o.shell ?? 'workspace';
@@ -179,7 +186,9 @@ export function defaultRunEnvironment(o: {
     async prepare(a) {
       const meta = a.runtime;
       const mode = isolation(meta);
-      const workspace = workspaceDir(o.home, a.siteKey);
+      const own = workspaceDir(o.home, a.siteKey);
+      const workspace = o.workspaceOf?.(a.siteKey) ?? own;
+      const custom = workspace !== own;
       const runsDir = join(siteDir(o.home, a.siteKey), 'runs');
       const scratchDir = join(runsDir, randomUUID());
       if (!isInside(runsDir, scratchDir)) throw new Error('scratch dir escapes the site dir');
@@ -191,7 +200,11 @@ export function defaultRunEnvironment(o: {
       // A previous run may have swapped one of these for a link (the next profile would then grant
       // read-write on its target): refuse, and audit it (review A1).
       try {
-        await ensureRunDirs(o.home, [workspace, scratchDir, ...(stateDir !== null ? [stateDir] : [])]);
+        if (custom) {
+          if (checkWorkspaceDir(o.home, workspace) !== workspace) throw new PathTamperedError(workspace, 'not its real path');
+          await ensureWorkspaceDir(workspace);
+        }
+        await ensureRunDirs(o.home, [...(custom ? [] : [workspace]), scratchDir, ...(stateDir !== null ? [stateDir] : [])]);
       } catch (e) {
         if (e instanceof PathTamperedError) {
           a.audit?.({ sessionId: a.sessionId, runId: a.runId, action: 'sandbox.path_tampered', grantRef: null, decision: 'deny', detail: { path: e.path, runtime: meta.id } });

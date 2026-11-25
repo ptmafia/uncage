@@ -1,6 +1,6 @@
 import type { RuntimeMeta } from '@uncage/protocol';
 import { describe, expect, it } from 'vitest';
-import { planSandbox, type PlanArgs, type PlanFs } from './plan.js';
+import { checkWorkspaceDir, planSandbox, type PlanArgs, type PlanFs } from './plan.js';
 
 const HOME = '/home/u';
 const meta = (over: Partial<RuntimeMeta> = {}): RuntimeMeta => ({
@@ -205,5 +205,31 @@ describe('planSandbox', () => {
       for (const d of p.denyUnder) expect(inside(r, d)).toBe(false);
     }
     expect(p.readOnly).not.toContain('/opt');
+  });
+});
+
+describe('checkWorkspaceDir', () => {
+  const fs: PlanFs = { realpath: () => null, exists: () => false };
+  const check = (dir: string, platform: NodeJS.Platform = 'darwin') => () => checkWorkspaceDir('/Users/u', dir, { fs, platform });
+  it('accepts a folder outside the denied trees, as its real path', () => {
+    expect(check('/tmp/project')()).toBe('/tmp/project');
+    expect(check('/Users/u/code/site')()).toBe('/Users/u/code/site');
+  });
+  it('refuses the home, an ancestor, a relative path, a denied tree and anything inside one', () => {
+    expect(check('/Users/u')).toThrow('home directory');
+    expect(check('/Users')).toThrow('home directory');
+    expect(check('/')).toThrow('home directory');
+    expect(check('code/site')).toThrow('not an absolute path');
+    for (const d of ['.ssh', '.ssh/keys', 'Documents/p', 'Uncage/other.site', '.uncage', '.uncage/sites', 'Library/Keychains', '.aws/x']) {
+      expect(check(`/Users/u/${d}`), d).toThrow('no run may use');
+    }
+    // Homebrew's var (brew services data) and a tree containing it.
+    expect(check('/opt/homebrew/var/postgres')).toThrow('no run may use');
+    expect(check('/opt/homebrew')).toThrow('no run may use');
+    expect(check('/opt/homebrew', 'linux')()).toBe('/opt/homebrew');
+  });
+  it('resolves links before checking', () => {
+    const linked: PlanFs = { realpath: (p) => (p === '/tmp/link' ? '/Users/u/.ssh' : null), exists: () => true };
+    expect(() => checkWorkspaceDir('/Users/u', '/tmp/link', { fs: linked, platform: 'darwin' })).toThrow('no run may use');
   });
 });

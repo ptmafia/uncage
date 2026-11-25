@@ -137,6 +137,31 @@ describe('sandboxedRunEnvironment', () => {
     expect(await exists(profileFile)).toBe(false);
   });
 
+  it('workspaceOf: the run works in the mapped dir, read-write in the profile; the default one is not used', async () => {
+    const h = await home();
+    const ws = join(await realpath(await mkdtemp(join(tmpdir(), 'uncage-sbws-'))), 'proj');
+    const env = sandboxedRunEnvironment({
+      home: h,
+      env: { PATH: '/usr/bin', X_KEY: 'k' },
+      grants: granted(manifest()),
+      sandbox: 'seatbelt',
+      platform: 'darwin',
+      startProxy: fakeProxy().startProxy,
+      workspaceOf: (key) => (key === 'site.test' ? ws : join(h, 'Uncage', key)),
+    });
+    const run = await env.prepare(args(meta()));
+    expect(run.workspace).toBe(ws);
+    expect(await exists(ws)).toBe(true);
+    expect(await exists(join(h, 'Uncage', 'site.test'))).toBe(false);
+    const profile = await readFile(run.wrap!({ file: '/bin/echo', args: [] }).args[1]!, 'utf8');
+    expect(profile).toContain(`(subpath "${ws}")`);
+    expect(profile).not.toContain(`(subpath "${join(h, 'Uncage', 'site.test')}")`);
+    await run.cleanup();
+    // The home itself is refused.
+    const bad = sandboxedRunEnvironment({ home: h, env: { PATH: '/usr/bin', X_KEY: 'k' }, grants: granted(manifest()), sandbox: 'seatbelt', platform: 'darwin', startProxy: fakeProxy().startProxy, workspaceOf: () => h });
+    await expect(bad.prepare(args(meta()))).rejects.toThrow('home directory');
+  });
+
   it('a read run keeps the workspace read-only in the profile', async () => {
     const env = sandboxedRunEnvironment({ home: await home(), env: { X_KEY: 'k' }, grants: granted(manifest()), sandbox: 'seatbelt', platform: 'darwin', startProxy: fakeProxy().startProxy });
     const run = await env.prepare(args(meta(), { permission: 'read' }));

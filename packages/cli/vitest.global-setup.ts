@@ -20,7 +20,8 @@ function newest(dir: string): number {
 
 const stale = (dir: string, entry: string): boolean => {
   const built = existsSync(join(dir, entry)) ? statSync(join(dir, entry)).mtimeMs : 0;
-  return built < Math.max(newest(join(dir, 'src')), statSync(join(dir, 'package.json')).mtimeMs);
+  // The CLI's built-in page (`ui/`) is part of its build too.
+  return built < Math.max(newest(join(dir, 'src')), newest(join(dir, 'ui')), statSync(join(dir, 'package.json')).mtimeMs);
 };
 
 /**
@@ -34,6 +35,10 @@ export default function setup(): void {
     ['hub', 'dist/index.js'],
     ['agent', 'dist/index.js'],
     ['testkit', 'dist/fake-runtime-module.js'],
+    // The built-in page of `uncage serve` (bundled into dist/ui by the CLI build).
+    ['client', 'dist/index.js'],
+    ['react', 'dist/index.js'],
+    ['react-ui', 'dist/index.js'],
     ['cli', 'dist/bin.js'],
   ] as const) {
     const dir = join(packagesDir, name);

@@ -1,270 +1,165 @@
 'use client';
 
-import type { ApprovalRequest, Attachment, EffortLevel, PermissionMode, Run } from '@uncage/protocol';
 import {
-  isDraft,
-  useApprovalActions,
+  UncageProvider,
   useApprovals,
-  useAttachments,
-  useAttachmentUrl,
-  useMessages,
-  useRun,
-  useRuntimes,
+  useMachines,
   useSession,
   useSessions,
-  useSessionSettings,
-  usePersistSession,
   useStoreSelector,
   useUncageError,
   useUncageStore,
-  type AttachmentRejection,
+  type ApprovalItem,
+  type RunPermission,
+  type SessionItem,
+  type StoreState,
+  type UncageStore,
 } from '@uncage/react';
+import { webAdapters } from '@uncage/react/web';
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react';
 
-const RUN_LABEL: Record<Run['state'], string> = {
-  queued: '正在启动…',
-  running: '运行中…',
-  waiting_approval: '等你确认…',
-  completed: '完成',
-  failed: '没成功，可以重新发送。',
-  cancelled: '已停止：你取消了这次运行。',
-  interrupted: '已中断：运行时停止了。可以重新发送。',
+const RUN_LABEL: Record<string, string> = {
+  queued: 'Starting…',
+  running: 'Working…',
+  completed: 'Done',
+  failed: 'That did not work; you can send it again.',
+  cancelled: 'Stopped.',
+  incomplete: 'Interrupted (the computer stopped the run); you can send it again.',
 };
+const PERMISSION_LABEL: Record<RunPermission, string> = { read: 'Read only', write: 'Edit files', grant: 'Full access' };
 
-const RESOLVED_LABEL: Partial<Record<ApprovalRequest['state'], (a: ApprovalRequest) => string>> = {
-  approved: () => '已允许',
-  denied: (a) => `没继续：你拒绝了「${a.title}」`,
-  expired: () => '确认已过期',
-  cancelled: () => '已取消',
-};
+/** Where the command, path or host an approval is about is, when the runtime named it. */
+function approvalTarget(detail: unknown): string | undefined {
+  if (!detail || typeof detail !== 'object') return undefined;
+  const d = detail as Record<string, unknown>;
+  for (const k of ['command', 'path', 'host', 'url']) if (typeof d[k] === 'string') return d[k] as string;
+  return undefined;
+}
 
-function Approval({ approval }: { approval: ApprovalRequest }) {
-  const { decide, pending } = useApprovalActions();
-  const resolved = RESOLVED_LABEL[approval.state];
-  if (resolved) {
+function Approval({ approval, sessionId }: { approval: ApprovalItem; sessionId: string }) {
+  const { decide, deciding } = useApprovals(sessionId);
+  if (approval.state !== 'pending') {
+    const text = approval.state === 'allow' ? 'Allowed' : approval.state === 'deny' ? 'Denied' : approval.state === 'expired' ? 'Expired' : approval.state;
     return (
       <p className="approval-line" data-state={approval.state}>
-        {resolved(approval)}
+        {text}: {approval.title}
       </p>
     );
   }
-  const busy = pending[approval.id] !== undefined || approval.state !== 'pending';
+  const busy = deciding[approval.id] !== undefined;
+  const target = approvalTarget(approval.detail);
   return (
-    <section className="approval-card" data-state={approval.state} aria-label={`需要你确认：${approval.title}`}>
-      <strong>需要你确认：{approval.title}</strong>
-      {approval.target.command !== undefined && <pre>{approval.target.command}</pre>}
-      {approval.description && <p>{approval.description}</p>}
+    <section className="approval-card" aria-label={`Approve: ${approval.title}`}>
+      <strong>{approval.title}</strong>
+      {target && <pre>{target}</pre>}
       <div className="approval-actions">
         <button type="button" disabled={busy} onClick={() => void decide(approval.id, 'deny')}>
-          拒绝
+          Deny
         </button>
         <button type="button" className="primary" disabled={busy} onClick={() => void decide(approval.id, 'allow')}>
-          允许执行
+          Allow once
         </button>
       </div>
     </section>
   );
 }
 
-const EFFORT_LABEL: Record<EffortLevel, string> = { low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
-const MODE_LABEL: Record<PermissionMode, string> = {
-  default: '每次询问',
-  acceptEdits: '自动接受编辑',
-  plan: '计划模式',
-  auto: '自动模式',
-  bypassPermissions: '完全放行',
-};
-const REJECTED_LABEL: Record<AttachmentRejection['reason'], string> = {
-  type: '不支持的文件类型',
-  size: '文件太大',
-  count: '每条消息最多 10 个附件',
-};
-
-/**
- * Model, effort and permission-mode pickers over `useSessionSettings`. Before the first prompt they
- * edit the draft (applied when the session is created); afterwards they apply from the next run.
- * Only what the runtime (and the server's allowBypass policy) offers is listed.
- */
-function SettingsBar({ disabled }: { disabled: boolean }) {
-  const { settings, capabilities, update, pendingForNextRun } = useSessionSettings();
-  const models = capabilities?.models ?? [];
-  const efforts = capabilities?.efforts ?? [];
-  const modes = capabilities?.permissionModes ?? [];
-  const model = settings.model ?? (models.some((m) => m.id === 'default') ? 'default' : '');
-  return (
-    <div className="settings">
-      {models.length > 0 && (
-        <label>
-          模型
-          <select aria-label="模型" value={model} disabled={disabled} onChange={(e) => void update({ model: e.target.value })}>
-            {model === '' && <option value="">默认</option>}
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      {efforts.length > 0 && (
-        <label>
-          推理强度
-          <select
-            aria-label="推理强度"
-            value={settings.effort ?? ''}
-            disabled={disabled}
-            onChange={(e) => void update({ effort: e.target.value as EffortLevel })}
-          >
-            {settings.effort === undefined && <option value="">默认</option>}
-            {efforts.map((e) => (
-              <option key={e} value={e}>
-                {EFFORT_LABEL[e]}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      {modes.length > 0 && (
-        <label>
-          权限
-          <select
-            aria-label="权限"
-            value={settings.permissionMode}
-            disabled={disabled}
-            onChange={(e) => {
-              const mode = e.target.value as PermissionMode;
-              // Bypass is only listed when the server allows it, and still needs an explicit yes.
-              if (mode === 'bypassPermissions' && !window.confirm('Agent 将不经询问执行任何命令，确定开启？')) return;
-              void update({ permissionMode: mode });
-            }}
-          >
-            {modes.map((m) => (
-              <option key={m} value={m}>
-                {MODE_LABEL[m]}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-      {pendingForNextRun && <span className="muted">下一次运行生效</span>}
-      {settings.permissionMode === 'bypassPermissions' && (
-        <p className="bypass-banner" role="status">
-          已开启完全放行：Agent 会不经询问执行任何命令。
+function Item({ item, sessionId }: { item: SessionItem; sessionId: string }) {
+  switch (item.kind) {
+    case 'user':
+      return <div className="msg-user">{item.text}</div>;
+    case 'assistant':
+      return (
+        <div className="msg-assistant" data-streaming={item.streaming || undefined}>
+          {item.text}
+        </div>
+      );
+    case 'tool':
+      return (
+        <p className="tool" data-status={item.status}>
+          {item.title ?? item.name} · {item.status}
         </p>
-      )}
-    </div>
-  );
+      );
+    case 'approval':
+      return <Approval approval={item} sessionId={sessionId} />;
+    default:
+      return null;
+  }
 }
 
-/** Pending attachments (picker + chips) over `useAttachments`. */
-function AttachmentPicker({ disabled }: { disabled: boolean }) {
-  const { capabilities } = useSessionSettings();
-  const { items, add, remove, rejected } = useAttachments();
-  const caps = capabilities?.attachments;
-  if (!caps || (!caps.images && !caps.files)) return null;
-  return (
-    <div className="attachments">
-      <input
-        type="file"
-        aria-label="添加附件"
-        multiple
-        disabled={disabled}
-        onChange={(e) => {
-          add(Array.from(e.target.files ?? []));
-          e.target.value = '';
-        }}
-      />
-      {items.length > 0 && (
-        <ul className="attachment-list" aria-label="附件">
-          {items.map((item) => (
-            <li key={item.localId} className="attachment-chip" data-status={item.status}>
-              {item.previewUrl && <img src={item.previewUrl} alt="" />}
-              <span>{item.name}</span>
-              <button type="button" aria-label={`移除 ${item.name}`} disabled={disabled} onClick={() => remove(item.localId)}>
-                ×
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {rejected.map((r, i) => (
-        <p key={i} className="attachment-rejected" role="status">
-          {REJECTED_LABEL[r.reason]}：{r.name}
-        </p>
-      ))}
-    </div>
-  );
-}
+const statusOf = (s: StoreState, id: string) => s.live[id]?.session?.status ?? s.sessions.find((x) => x.id === id)?.status;
 
-function SentImage({ attachment }: { attachment: Attachment }) {
-  const url = useAttachmentUrl(attachment.id);
-  return <img className="sent-image" src={url} alt={attachment.name} />;
-}
-
-/** The attachments a run was sent with (persisted with the run, so they survive a reload). */
-function SentAttachments({ runId }: { runId: string }) {
-  const attachments = useStoreSelector((s) => s.active?.runs[runId]?.attachments);
-  if (!attachments || attachments.length === 0) return null;
-  return (
-    <div className="msg-attachments">
-      {attachments.map((a) =>
-        a.kind === 'image' ? (
-          <SentImage key={a.id} attachment={a} />
-        ) : (
-          <span key={a.id} className="file-chip">
-            {a.name}
-          </span>
-        ),
-      )}
-    </div>
-  );
+/** Resolves once the new session's computer confirmed it (`ready`), or with what stopped it. */
+function waitReady(store: UncageStore, id: string, ms = 60_000): Promise<'ready' | 'failed' | 'timeout'> {
+  return new Promise((resolve) => {
+    let unsubscribe: () => void = () => undefined;
+    // eslint-disable-next-line prefer-const -- assigned after `finish`, which clears it
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (outcome: 'ready' | 'failed' | 'timeout') => {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve(outcome);
+    };
+    const check = () => {
+      const st = statusOf(store.getState(), id);
+      if (st === 'ready') finish('ready');
+      else if (st === 'failed') finish('failed');
+    };
+    unsubscribe = store.subscribe(check);
+    timer = setTimeout(() => finish('timeout'), ms);
+    check();
+  });
 }
 
 /** A complete chat built only from `@uncage/react` hooks, with its own markup and plain CSS. */
-export function Chat() {
-  // Opens `?session=<id>` on load and mirrors the open session into the URL (reload-safe).
-  usePersistSession('url');
+function Chat() {
   const store = useUncageStore();
-  const { runtimes } = useRuntimes();
-  const { activeSessionId, select } = useSessions();
-  const { session } = useSession();
-  const { run, isActive, send, cancel } = useRun();
-  const { timeline, messages, tools } = useMessages();
-  const { all: approvals } = useApprovals();
+  const { machines } = useMachines({ poll: 5000 });
+  const { sessions, current, select, create } = useSessions();
+  const { items, activeRun, runs } = useSession(current);
   const { error, dismiss } = useUncageError();
+  const composerError = useStoreSelector((s) => (current ? s.composers[current]?.error : undefined));
+  const maxPermission = useStoreSelector((s) => s.site?.manifest.maxPermission);
   const [text, setText] = useState('');
-  const [sending, setSending] = useState(false);
-  const { ready: attachmentsReady } = useAttachments();
-  const draft = useStoreSelector(isDraft);
-  const draftRuntime = useStoreSelector((s) => s.draft.runtimeId);
+  const [permission, setPermission] = useState<RunPermission>('write');
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string>();
 
-  const runtime = runtimes.find((r) => r.status === 'available');
-  const loading = activeSessionId !== undefined && session === undefined;
-  const canSend =
-    !loading && !isActive && !sending && attachmentsReady && text.trim() !== '' && (session !== undefined || runtime !== undefined);
-
-  // No session open: a draft on the first available runtime, so settings and files can be picked
-  // before the first prompt. Not while sending: the committed draft is closed until the new session
-  // is selected, and reopening it then would drop the files moving to that session.
   useEffect(() => {
-    if (draft && !sending && runtime && draftRuntime !== runtime.id && activeSessionId === undefined) {
-      store.actions.openDraft(runtime.id);
-    }
-  }, [store, draft, sending, runtime, draftRuntime, activeSessionId]);
+    void store.actions.loadSite();
+  }, [store]);
+
+  const machine = machines.find((m) => m.online);
+  const runtime = machine?.runtimes?.find((r) => r.available);
+  const permissions = (['read', 'write', 'grant'] as const).filter((p, i, all) => !maxPermission || i <= all.indexOf(maxPermission));
+  const lastRun = runs[runs.length - 1];
+  const canSend = !busy && !activeRun && text.trim() !== '' && (current !== undefined || runtime !== undefined);
 
   const submit = async (e?: FormEvent) => {
     e?.preventDefault();
     if (!canSend) return;
-    setSending(true);
+    setBusy(true);
+    setNote(undefined);
     try {
-      const prompt = text.trim();
-      // A draft: create the session (applying the draft's settings, uploading its files), open it, send.
-      if (draft) await select(await store.actions.commitDraft());
-      if (await send(prompt)) setText('');
+      let id = current;
+      if (!id) {
+        // A new conversation: its computer confirms the session before the first message runs.
+        const s = await create({ machineId: machine!.id, runtime: runtime!.id });
+        id = s.id;
+        select(id);
+        const ready = await waitReady(store, id);
+        if (ready !== 'ready') {
+          setNote(ready === 'failed' ? 'Your computer could not start this conversation.' : 'Your computer did not answer in time.');
+          return;
+        }
+      }
+      store.actions.setDraft(id, text.trim());
+      store.actions.setPermission(id, permission);
+      if (await store.actions.send(id)) setText('');
     } catch {
-      // Recorded in the store's lastError and shown below.
+      // Shown below from the store's lastError.
     } finally {
-      setSending(false);
+      setBusy(false);
     }
   };
 
@@ -274,91 +169,75 @@ export function Chat() {
     void submit();
   };
 
-  const approvalsById = new Map(approvals.map((a) => [a.id, a]));
-
+  const shown = composerError ?? error;
   return (
-    <main className="chat">
-      <header>
-        <h1>Uncage headless chat</h1>
-        <span className="muted">{session ? session.runtimeId : (runtime?.displayName ?? '没有可用的运行时')}</span>
-      </header>
-
-      <div className="timeline" role="log" aria-label="对话">
-        {timeline.map((item) => {
-          if (item.kind === 'message') {
-            const m = messages[item.id];
-            if (!m) return null;
-            if (m.role === 'assistant') {
-              return (
-                <div key={item.id} className="msg-assistant" data-streaming={m.streaming || undefined}>
-                  {m.text}
-                </div>
-              );
-            }
-            return (
-              <div key={item.id} className="msg-user-wrap">
-                <SentAttachments runId={m.runId} />
-                <div className="msg-user">{m.text}</div>
-              </div>
-            );
-          }
-          if (item.kind === 'tools') {
-            return (
-              <ul key={`tools-${item.runId}-${item.toolIds[0]}`} className="tools">
-                {item.toolIds.map((id) => {
-                  const t = tools[id];
-                  return t ? (
-                    <li key={id} className="tool" data-status={t.status}>
-                      {t.title} · {t.status}
-                    </li>
-                  ) : null;
-                })}
-              </ul>
-            );
-          }
-          const a = approvalsById.get(item.id);
-          return a ? <Approval key={item.id} approval={a} /> : null;
-        })}
-      </div>
-
-      {error && (
-        <div className="error" role="alert">
-          {error.message} {error.hint}
-          <button type="button" onClick={dismiss}>
-            关闭
+    <div className="layout">
+      <nav className="sessions" aria-label="Conversations">
+        <button type="button" onClick={() => select(undefined)}>
+          New chat
+        </button>
+        {[...sessions].reverse().map((s) => (
+          <button key={s.id} type="button" aria-current={s.id === current ? 'true' : undefined} onClick={() => select(s.id)}>
+            {s.title ?? `${s.runtime} · ${new Date(s.createdAt).toLocaleTimeString()}`}
           </button>
+        ))}
+      </nav>
+      <main className="chat">
+        <header>
+          <h1>Uncage headless chat</h1>
+          <span className="muted">
+            {machine ? `${machine.name} · ${runtime?.displayName ?? runtime?.id ?? 'no runtime available'}` : 'No computer online. Run: uncage serve'}
+          </span>
+        </header>
+
+        <div className="timeline" role="log" aria-label="Conversation">
+          {current && items.map((item) => <Item key={`${item.kind}:${item.id}`} item={item} sessionId={current} />)}
         </div>
-      )}
 
-      {run && (
-        <p className="run-status" data-state={run.state} role="status">
-          {RUN_LABEL[run.state]}
-        </p>
-      )}
-
-      <SettingsBar disabled={loading || sending} />
-      <AttachmentPicker disabled={loading || sending} />
-
-      <form className="composer" onSubmit={(e) => void submit(e)}>
-        <textarea
-          aria-label="消息"
-          rows={2}
-          placeholder="输入消息，Enter 发送"
-          value={text}
-          disabled={loading}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={onKeyDown}
-        />
-        {isActive ? (
-          <button type="button" onClick={() => void cancel()}>
-            停止
-          </button>
-        ) : (
-          <button type="submit" className="primary" disabled={!canSend}>
-            发送
-          </button>
+        {lastRun && RUN_LABEL[lastRun.state] && (
+          <p className="run-status" data-state={lastRun.state} role="status">
+            {RUN_LABEL[lastRun.state]}
+          </p>
         )}
-      </form>
-    </main>
+        {note && <p className="error">{note}</p>}
+        {shown && (
+          <div className="error" role="alert">
+            {shown.message}
+            <button type="button" onClick={dismiss}>
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <form className="composer" onSubmit={(e) => void submit(e)}>
+          <textarea aria-label="Message" rows={2} placeholder="Ask your computer… (Enter sends)" value={text} onChange={(e) => setText(e.target.value)} onKeyDown={onKeyDown} />
+          <select aria-label="Permission" value={permission} onChange={(e) => setPermission(e.target.value as RunPermission)}>
+            {permissions.map((p) => (
+              <option key={p} value={p}>
+                {PERMISSION_LABEL[p]}
+              </option>
+            ))}
+          </select>
+          {activeRun ? (
+            <button type="button" onClick={() => current && void store.actions.stop(current)}>
+              Stop
+            </button>
+          ) : (
+            <button type="submit" className="primary" disabled={!canSend}>
+              Send
+            </button>
+          )}
+        </form>
+      </main>
+    </div>
+  );
+}
+
+/** The hub, through this app's proxy route (`app/uncage/[...path]/route.ts`), which adds the token. */
+export function App() {
+  return (
+    <UncageProvider baseUrl="/uncage" adapters={webAdapters()}>
+      <Chat />
+    </UncageProvider>
   );
 }

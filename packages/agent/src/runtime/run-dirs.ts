@@ -12,10 +12,10 @@ const samePath = (a: string, b: string): boolean => (posix ? a === b : a.toLower
  * have replaced it to widen the next run's sandbox profile (review A1): the run is refused.
  */
 export class PathTamperedError extends Error {
-  /** The offending path, relative to the home. */
+  /** The offending path, relative to the home (absolute for a workspace outside it). */
   readonly path: string;
   constructor(path: string, why: string) {
-    super(`run dir ~/${path} was tampered with (${why}); move it aside to run this site again`);
+    super(`run dir ${isAbsolute(path) ? path : `~/${path}`} was tampered with (${why}); move it aside to run this site again`);
     this.name = 'PathTamperedError';
     this.path = path;
   }
@@ -67,4 +67,20 @@ export async function ensureRunDirs(home: string, dirs: string[]): Promise<void>
   for (const dir of dirs) await mkdir(join(realHome, relative(home, dir)), { recursive: true, mode: 0o700 });
   await check(realHome, home, dirs, true);
   if (posix) for (const dir of dirs) await chmod(join(realHome, relative(home, dir)), 0o700);
+}
+
+/**
+ * Creates (mode 0700) or checks a workspace that is not the default one below the home
+ * (`AgentOptions.workspaceOf`): it must be a real directory of this user, not a link, whose real
+ * path is `dir` itself (callers pass `checkWorkspaceDir`'s result). An existing directory keeps its
+ * mode. Throws `PathTamperedError` otherwise.
+ */
+export async function ensureWorkspaceDir(dir: string): Promise<void> {
+  if (!isAbsolute(dir)) throw new Error(`workspace ${JSON.stringify(dir)} is not absolute`);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const st = await lstat(dir);
+  if (st.isSymbolicLink()) throw new PathTamperedError(dir, 'a symbolic link');
+  if (!st.isDirectory()) throw new PathTamperedError(dir, 'not a directory');
+  if (posix && process.getuid && st.uid !== process.getuid()) throw new PathTamperedError(dir, 'owned by another user');
+  if (!samePath(await realpath(dir), dir)) throw new PathTamperedError(dir, 'resolves elsewhere');
 }

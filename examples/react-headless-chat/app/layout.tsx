@@ -6,7 +6,7 @@ export const metadata: Metadata = { title: 'Uncage · headless chat' };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="zh-CN">
+    <html lang="en">
       <body>{children}</body>
     </html>
   );

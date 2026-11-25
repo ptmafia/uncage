@@ -15,6 +15,7 @@ import {
   revokeSite,
   sandboxedRunEnvironment,
   siteKey,
+  workspaceDir,
   type Agent,
   type AgentLogger,
   type AgentOptions,
@@ -143,10 +144,19 @@ export function grantPendingNotice(e: GrantPendingEvent): Notice {
  */
 export function buildAgent(
   ctx: CliContext,
-  o: { sites: SiteOptions[]; name?: string; logger?: AgentLogger; fetch?: typeof fetch } & Pick<DaemonTestOptions, 'sandbox' | 'link' | 'notify'>,
+  o: {
+    sites: SiteOptions[];
+    name?: string;
+    logger?: AgentLogger;
+    fetch?: typeof fetch;
+    /** Workspaces by site key instead of `~/Uncage/<site>` (`uncage serve --workspace`). */
+    workspaces?: Record<string, string>;
+  } & Pick<DaemonTestOptions, 'sandbox' | 'link' | 'notify'>,
 ): Agent {
   const logger = o.logger ?? createLogger();
   const notify = o.notify ?? defaultNotify;
+  const mapped = new Map(Object.entries(o.workspaces ?? {}));
+  const workspaceOf = mapped.size > 0 ? (key: string) => mapped.get(key) ?? workspaceDir(ctx.home, key) : undefined;
   return createAgent({
     home: ctx.home,
     sites: o.sites,
@@ -157,7 +167,9 @@ export function buildAgent(
       home: ctx.home,
       grants: { manifest: async (site) => (await ctx.grants.get(site))?.manifest ?? null },
       ...(o.sandbox && { sandbox: o.sandbox }),
+      ...(workspaceOf && { workspaceOf }),
     }),
+    ...(workspaceOf && { workspaceOf }),
     onGrantPending: (e) => {
       logger.warn('a site asks for new permissions; they wait for: uncage sites accept', { site: e.site, version: e.version, hash: e.hash });
       void notify(grantPendingNotice(e)).catch(() => undefined);
@@ -194,8 +206,12 @@ export type DaemonOptions = {
   ctx: CliContext;
   /** In a terminal (`uncage agent --foreground`, `uncage serve`) rather than under the service. */
   foreground: boolean;
-  /** Sites linked besides `sites.json` (`uncage serve`'s local hub); `reload` leaves them alone. */
+  /** Sites linked besides `sites.json`; `reload` leaves them alone. */
   extraSites?: SiteOptions[];
+  /** Only these site keys of `sites.json` are linked (`uncage serve --only-local`). Default: all. */
+  onlySites?: string[];
+  /** Workspaces by site key instead of `~/Uncage/<site>` (`uncage serve --workspace`). */
+  workspaces?: Record<string, string>;
   logger?: AgentLogger;
   test?: DaemonTestOptions;
 };
@@ -236,6 +252,7 @@ export async function startDaemon(o: DaemonOptions): Promise<Daemon> {
     sites: [],
     logger,
     sandbox,
+    ...(o.workspaces && { workspaces: o.workspaces }),
     ...(o.test?.link && { link: o.test.link }),
     ...(o.test?.notify && { notify: o.test.notify }),
   });
@@ -259,7 +276,10 @@ export async function startDaemon(o: DaemonOptions): Promise<Daemon> {
 
   const reload = () =>
     serial(async () => {
-      const wanted = new Map((await loadSiteOptions(home, ctx.secrets)).map((s) => [siteKey(s.hubUrl), s] as const));
+      const only = o.onlySites && new Set(o.onlySites);
+      const wanted = new Map(
+        (await loadSiteOptions(home, ctx.secrets)).map((s) => [siteKey(s.hubUrl), s] as const).filter(([key]) => !only || only.has(key)),
+      );
       const current = new Map(agent.status().map((s) => [s.site, s.state] as const));
       const added: string[] = [];
       const removed: string[] = [];

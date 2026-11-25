@@ -13,3 +13,5 @@ packages:
   - 'examples/connected-expo'
   - 'examples/connected-extension'
   - 'examples/web-chat'
+  - 'examples/nextjs-default-chat'
+  - 'examples/react-headless-chat'

@@ -433,3 +433,53 @@ describe('createAgent: one guard from the grant store (review A12)', () => {
     expect(await net('api.model.test', 'other')).toMatchObject({ allow: false });
   });
 });
+
+describe('createAgent: workspaceOf (uncage serve --workspace)', () => {
+  it('the guard, the default environment and the run dirs use the mapped workspace; home and denied trees are refused', async () => {
+    const { realpathSync } = await import('node:fs');
+    const { GrantStore } = await import('./trust/grant-store.js');
+    const { loadSigningKey } = await import('./trust/signing.js');
+    const { fileSecretStore } = await import('./secrets/file.js');
+    const { manifestHash } = await import('@uncage/protocol');
+    const { TEST_CAPABILITIES } = await import('./runtime/test-support.js');
+    const home = realpathSync(await mkdtemp(join(tmpdir(), 'uncage-agent-')));
+    const custom = join(realpathSync(await mkdtemp(join(tmpdir(), 'uncage-ws-'))), 'project');
+    const store = new GrantStore({ home, key: await loadSigningKey(fileSecretStore(home)) });
+    const manifest = { version: 1 as const, files: 'workspace' as const, network: { allow: [] }, shell: 'workspace' as const, tools: [], skills: [], maxPermission: 'write' as const };
+    await store.save('a.test', { siteOrigin: 'https://a.test', manifest, manifestHash: await manifestHash(manifest), acceptedAt: new Date().toISOString() });
+    let mapped = custom;
+    createAgent({
+      home,
+      sites: [{ hubUrl: 'https://a.test/uncage', token: 't' }],
+      runtimes: [],
+      grantStore: store,
+      workspaceOf: (key) => (key === 'a.test' ? mapped : join(home, 'Uncage', key)),
+      logger: quiet,
+    });
+    const { guard } = made[0]!;
+    const ids = { sessionId: 's1', runId: 'r1' };
+    const edit = (path: string) => guard.check('a.test', { kind: 'runtimeAction', category: 'edit', runtime: 'fake', ...ids, target: { path } }, { origin: 'https://a.test' });
+    expect(await edit(join(custom, 'a.txt'))).toMatchObject({ allow: true });
+    expect(await edit(join(home, 'Uncage', 'a.test', 'a.txt'))).toMatchObject({ allow: false, message: expect.stringContaining('outside the site workspace') });
+
+    // The agent's default (sandboxed) environment prepares runs in the mapped dir, creating it.
+    const meta = { id: 'x', displayName: 'X', stateEnv: 'X_HOME', credentialEnv: ['X_KEY'], requiredEnv: [], modelHosts: [] };
+    const prepareArgs = { site: 'a.test', siteKey: 'a.test', origin: 'https://a.test', runtime: meta, caps: TEST_CAPABILITIES, sessionId: 's1', runId: 'r1', permission: 'write' as const };
+    const env = defaultRunEnvironment({ home, workspaceOf: () => mapped });
+    const run = await env.prepare(prepareArgs);
+    expect(run.workspace).toBe(custom);
+    expect(existsSync(custom)).toBe(true);
+    expect(existsSync(join(home, 'Uncage', 'a.test'))).toBe(false);
+    await run.cleanup();
+
+    // Refused: the home, an ancestor of it, a denied tree or inside one, a link.
+    for (const bad of [home, tmpdir() === home ? '/' : join(home, '..'), join(home, '.ssh', 'x'), join(home, 'Uncage', 'other'), join(home, '.uncage')]) {
+      mapped = bad;
+      await expect(env.prepare(prepareArgs), bad).rejects.toThrow(/home directory|no run may use/);
+    }
+    const { symlink } = await import('node:fs/promises');
+    mapped = join(custom, '..', 'link');
+    await symlink(join(home, '.uncage'), mapped);
+    await expect(env.prepare(prepareArgs)).rejects.toThrow();
+  });
+});
