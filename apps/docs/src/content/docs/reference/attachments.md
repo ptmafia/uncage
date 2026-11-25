@@ -41,9 +41,9 @@ The computer downloads the attachments of a run into a per-run folder before it 
 
 ## Large tool output
 
-When one string field of a tool call (its input or its output) is larger than 256 KiB, the agent uploads the whole value as a file and sends the event with a preview of the first 64 KiB plus a reference to the file. The event log stays small and the full text is still there.
+When one string field of an event (a tool call's input or output, or the final text of an assistant answer) is larger than 256 KiB, the agent uploads the whole value as a file and sends the event with a preview of the first 64 KiB plus a reference to the file. The event log stays small and the full text is still there.
 
-In `@uncage/react` the item keeps the preview and carries `file`; `<AgentChat>` shows it as **Full output (size)**. To link it yourself:
+In `@uncage/react` the item keeps the preview and carries `file`; `<AgentChat>` shows it as **Full output (size)**, under the tool step or under the answer. To link it yourself:
 
 ```ts
 import { createUncageClient } from '@uncage/client';
@@ -83,4 +83,11 @@ export const hub = createHub({
 });
 ```
 
-`@uncage/hub/s3` uses only `fetch` and Web Crypto, so it runs on Workers too. File metadata stays in the database; blobs are written before the metadata transaction (an orphan after a failure is harmless), and a blob is deleted only when no file or chunk still names its hash. The credentials need `s3:ListBucket`, because `has` relies on it.
+`@uncage/hub/s3` uses only `fetch` and Web Crypto, so it runs on Workers too. File metadata stays in the database; blobs are written before the metadata transaction (an orphan after a failure is harmless). The credentials need `s3:ListBucket`, because `has` relies on it.
+
+Blobs are shared by hash across files and users. In the default table a blob is deleted only when no file or chunk still names it, checked under the blob's row lock, which an upload of the same bytes also takes: a concurrent upload of identical bytes never ends up pointing at deleted bytes. A bucket cannot be locked that way, so the hub never deletes from S3 or R2 itself; unused chunk blobs stay until a grace-period sweep arrives (phase 6).
+
+## Limits you own
+
+- The hub has no per-user file quota and no route to delete a file yet. Rate limit or quota `POST /api/sessions/:id/files` and the `/agent/files` routes at your edge. Files are kept until phase 6 adds deletion.
+- An upload is held in memory whole, and completing an agent file holds its chunks plus the joined bytes (about twice the file). On Cloudflare Workers (128 MB per isolate) set `maxFileBytes` to 8 MiB or less.
