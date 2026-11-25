@@ -525,6 +525,7 @@ The reference site (`examples/web-chat`: `@uncage/hub` on PGlite behind a Node s
 
 - Fake runtime (`pnpm --filter web-chat e2e`, the testkit fake runtime, `weak` sandbox), 2026-11-25: **8/8 passed**, in seven consecutive runs (19–26 s each); after the review fixes (reconnect proven before completion, see case 6), again in four consecutive runs (19 s each).
 - Live (`UNCAGE_LIVE=1 pnpm --filter web-chat e2e:live`), 2026-11-25: **8/8 passed** in two consecutive full runs (36 s and 42 s), after the fix below; after the review fixes, again in two consecutive full runs (39 s each; times below from those runs).
+- Final phase-5 verification (after the final review fix wave), 2026-11-25: fake **8/8** (19.0 s) and live **8/8** (38.7 s) in one run each — Claude Code 2.1.332, Node 24.15.0, macOS 26.6.2, Seatbelt sandbox.
 - In test mode the UI logs what each event subscription delivered (`window.__webChat`: `seq`s, types, connection states). The chat specs check it against the hub's stored log: every `seq` exactly once, contiguous from the subscription's cursor, same types.
 - Environment: macOS 26.6.2 (arm64, build 25G83), Node 24.15.0, pnpm 10.33.0, Playwright 1.65.1 with Chrome Headless Shell 159.0.8154.6, Claude Code CLI 2.1.332 (`claude --version`), `@anthropic-ai/claude-agent-sdk` 0.3.327. Sandbox: **Seatbelt** (`detectSandbox()`), egress proxy in front, Claude login handed to the run by the agent's keychain broker. Model: Haiku, picked in the composer's Model menu (`Haiku 5.5`), permission tier `write` ("Edit files").
 
