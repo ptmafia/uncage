@@ -1,0 +1,38 @@
+{
+  "name": "web-chat",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Uncage reference app: a Node server with @uncage/hub (PGlite) and a Vite + React UI with @uncage/react-ui (chat, pair page, computers), plus the Playwright browser end-to-end suite (fake runtime; real Claude Code with UNCAGE_LIVE=1)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "vite build",
+    "start": "node server.ts",
+    "dev": "vite build && node server.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "e2e": "vite build && playwright test --project=fake",
+    "e2e:live": "vite build && playwright test --project=live"
+  },
+  "dependencies": {
+    "@uncage/client": "workspace:*",
+    "@uncage/hub": "workspace:*",
+    "@uncage/protocol": "workspace:*",
+    "@uncage/react-ui": "workspace:*",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@uncage/agent": "workspace:*",
+    "@uncage/runtime-claude": "workspace:*",
+    "@uncage/testkit": "workspace:*",
+    "vite": "^8.3.6"
+  }
+}

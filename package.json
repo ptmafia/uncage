@@ -20,7 +20,8 @@
     "live": "turbo run live --concurrency=1",
     "changeset": "changeset",
     "version-packages": "changeset version",
-    "release": "pnpm build && changeset publish"
+    "release": "pnpm build && changeset publish",
+    "e2e": "turbo run e2e"
   },
   "devDependencies": {
     "@changesets/cli": "^3.0.3",

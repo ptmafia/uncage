@@ -11,3 +11,4 @@ packages:
   - 'packages/react-ui'
   - 'examples/connected-expo'
   - 'examples/connected-extension'
+  - 'examples/web-chat'
