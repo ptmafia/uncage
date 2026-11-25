@@ -4,7 +4,7 @@
   "description": "The `uncage` command: connect this computer to websites, run the Uncage agent, and serve Local Mode",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.15.0"
   },
   "bin": {
     "uncage": "./dist/bin.js"

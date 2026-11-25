@@ -16,10 +16,15 @@ export type CliContext = {
 };
 
 /**
- * `UNCAGE_SECRET_STORE=file` keeps secrets in the 0600 file store even where an OS keychain exists
- * (CI, containers, tests). An explicit choice: never a fallback from a keychain that failed.
+ * `UNCAGE_SECRET_STORE=file` together with `UNCAGE_TEST=1` keeps secrets in the 0600 file store even
+ * where an OS keychain exists, so tests and CI never touch the user's keychain. Without
+ * `UNCAGE_TEST=1` it is ignored (spec §6.2: the file store only when there is no OS store), and it is
+ * never a fallback from a keychain that failed.
  */
 export const SECRET_STORE_ENV = 'UNCAGE_SECRET_STORE';
+
+/** Whether `env` asks for the file store through the test/CI hook (both variables set). */
+export const testFileStoreRequested = (env: NodeJS.ProcessEnv): boolean => env[SECRET_STORE_ENV] === 'file' && env.UNCAGE_TEST === '1';
 
 /** `UNCAGE_HOME` (absolute) or the user's home directory. */
 export function resolveHome(env: NodeJS.ProcessEnv = process.env): string {
@@ -55,7 +60,7 @@ export async function openContext(
   const home = o.home ?? resolveHome(env);
   const config = await loadConfig(home);
   const platform = o.platform ?? process.platform;
-  const preferFile = env[SECRET_STORE_ENV] === 'file';
+  const preferFile = testFileStoreRequested(env);
   let secrets: SecretStore;
   let grants: GrantStore;
   try {

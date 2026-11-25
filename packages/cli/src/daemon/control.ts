@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmod, lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { join } from 'node:path';
@@ -13,7 +13,23 @@ import { CliError, errorMessage } from '../output.js';
  * read the user's `~/.uncage` may drive the daemon (a pipe has no file mode of its own).
  *
  * Request `{id, token, op, args}` → `{id, ok: true, result}` or `{id, ok: false, error: {code, message}}`.
+ *
+ * The client authenticates the server before it sends the token (a pipe name another local user
+ * created first must not receive it): its first request is `{id, op: 'hello', args: {nonce}}` (no
+ * token; 32 random bytes, hex), answered with `{proof: hex HMAC-SHA256(token, nonce)}`; the client
+ * checks the proof (constant time) and only then sends requests carrying the token.
  */
+
+/** The handshake op: proves to the client that the server knows the token (no token needed). */
+export const HELLO_OP = 'hello';
+
+/** How long the client waits for the server's proof (ms). */
+export const HELLO_TIMEOUT_MS = 5000;
+
+const NONCE = /^[0-9a-f]{32,128}$/;
+
+/** The server's answer to a client's `hello` nonce: hex HMAC-SHA256 keyed with the token. */
+export const helloProof = (token: string, nonce: string): string => createHmac('sha256', token).update(nonce, 'utf8').digest('hex');
 
 /** Longest request or response line (bytes); a longer one closes the connection. */
 export const MAX_LINE_BYTES = 1024 * 1024;
@@ -114,6 +130,15 @@ export async function startControlServer(o: {
         return;
       }
       const id = typeof req.id === 'number' || typeof req.id === 'string' ? req.id : null;
+      if (req.op === HELLO_OP) {
+        const nonce = (req.args as { nonce?: unknown } | undefined)?.nonce;
+        if (typeof nonce !== 'string' || !NONCE.test(nonce)) {
+          send(socket, { id, ok: false, error: { code: 'bad_request', message: 'hello needs a hex nonce of 16 to 64 bytes.' } });
+          return;
+        }
+        send(socket, { id, ok: true, result: { proof: helloProof(token, nonce) } });
+        return;
+      }
       if (!tokenMatches(req.token, token)) {
         logger.warn('control request without the right token refused');
         send(socket, { id, ok: false, error: { code: 'unauthorized', message: 'The control token is missing or wrong.' } });
@@ -185,6 +210,7 @@ export async function controlClient(home: string, o: { platform?: NodeJS.Platfor
     s.once('error', onError);
   });
   if (!socket) return null;
+  let hello: { resolve(proof: unknown): void } | undefined;
   let seq = 0;
   const pending = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
   const failAll = (e: Error) => {
@@ -200,6 +226,13 @@ export async function controlClient(home: string, o: { platform?: NodeJS.Platfor
     } catch {
       return;
     }
+    if (hello) {
+      // Before the handshake the only expected line is the proof; anything else fails it.
+      const h = hello;
+      hello = undefined;
+      h.resolve(r.id === 0 && r.ok ? (r.result as { proof?: unknown } | null)?.proof : undefined);
+      return;
+    }
     const waiting = typeof r.id === 'number' ? pending.get(r.id) : undefined;
     if (!waiting) {
       // An answer to no request (the token was refused before the id could be read): fail everything.
@@ -210,6 +243,30 @@ export async function controlClient(home: string, o: { platform?: NodeJS.Platfor
     if (r.ok) waiting.resolve(r.result);
     else waiting.reject(new CliError(r.error.code, r.error.message));
   });
+  // Authenticate the server before the token leaves this process.
+  const nonce = randomBytes(32).toString('hex');
+  const proof = await new Promise<unknown>((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), HELLO_TIMEOUT_MS);
+    const done = (p: unknown) => {
+      clearTimeout(timer);
+      socket.off('close', onClose);
+      resolve(p);
+    };
+    const onClose = () => done(undefined);
+    socket.once('close', onClose);
+    hello = { resolve: done };
+    socket.write(`${JSON.stringify({ id: 0, op: HELLO_OP, args: { nonce } })}\n`);
+  });
+  hello = undefined;
+  const expected = Buffer.from(helloProof(token, nonce), 'hex');
+  const given = typeof proof === 'string' && /^[0-9a-f]{64}$/.test(proof) ? Buffer.from(proof, 'hex') : null;
+  if (!given || !timingSafeEqual(given, expected)) {
+    socket.destroy();
+    throw new CliError(
+      'control_untrusted',
+      `The process listening at ${path} could not prove it is this computer's Uncage agent (it does not know the control token); nothing was sent to it. Stop whatever holds that name, then start the agent again.`,
+    );
+  }
   return {
     call(op, args = {}) {
       const id = ++seq;

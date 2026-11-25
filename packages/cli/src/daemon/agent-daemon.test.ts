@@ -10,7 +10,7 @@ import { startNodeHub, type NodeHub } from '@uncage/testkit';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configFile } from '../config.js';
 import { openContext, type CliContext } from '../context.js';
-import { startDaemon, type Daemon, type DaemonStatus } from './agent-daemon.js';
+import { reexecDaemon, runDaemon, startDaemon, type Daemon, type DaemonStatus } from './agent-daemon.js';
 import { controlClient, controlSocketPath, type ControlClient } from './control.js';
 
 const BIN = fileURLToPath(new URL('../../dist/bin.js', import.meta.url));
@@ -39,7 +39,7 @@ beforeEach(async () => {
   home = realpathSync(await mkdtemp(join(tmpdir(), 'uncage-dmn-')));
   await mkdir(join(home, '.uncage'), { recursive: true });
   await writeFile(configFile(home), JSON.stringify(CONFIG));
-  ctx = await openContext({ home, env: { UNCAGE_SECRET_STORE: 'file' } });
+  ctx = await openContext({ home, env: { UNCAGE_SECRET_STORE: 'file', UNCAGE_TEST: '1' } });
   logs.length = 0;
 });
 
@@ -55,18 +55,18 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true, maxRetries: 3 });
 });
 
-async function hub(): Promise<NodeHub> {
-  nh = await startNodeHub({ capabilities: MANIFEST, longPollMs: 300, pollIntervalMs: 50 });
+async function hub(capabilities: CapabilityManifest = MANIFEST): Promise<NodeHub> {
+  nh = await startNodeHub({ capabilities, longPollMs: 300, pollIntervalMs: 50 });
   return nh;
 }
 
 /** What `uncage connect` leaves behind: the token, the signed grant and the `sites.json` entry. */
-async function registerSite(hubUrl: string, token: string): Promise<string> {
+async function registerSite(hubUrl: string, token: string, o: { grant?: boolean } = {}): Promise<string> {
   const key = siteKey(hubUrl);
   // The grant's origin names the site key (the hub is served from 127.0.0.1 here).
   const origin = new URL(hubUrl).origin;
   await ctx.secrets.set(tokenAccount(key), token);
-  await ctx.grants.save(key, { siteOrigin: origin, manifest: MANIFEST, manifestHash: await manifestHash(MANIFEST), acceptedAt: new Date().toISOString() });
+  if (o.grant !== false) await ctx.grants.save(key, { siteOrigin: origin, manifest: MANIFEST, manifestHash: await manifestHash(MANIFEST), acceptedAt: new Date().toISOString() });
   const sites = [...(await listSites(home)), { siteKey: key, origin, hubUrl, machineId: 'm1', connectedAt: new Date().toISOString() }];
   await writeFile(sitesFile(home), JSON.stringify({ sites }), { mode: 0o600 });
   return key;
@@ -197,6 +197,73 @@ describe('the agent daemon', () => {
     await expect(c.call('revoke', {})).rejects.toMatchObject({ code: 'bad_request' });
     // The debug op exists only under UNCAGE_TEST=1 (not set in this process).
     await expect(c.call('debug.env')).rejects.toMatchObject({ code: 'unknown_op' });
+  });
+
+  it('accept: a pending manifest is accepted through the control op only with its exact hash', async () => {
+    const n = await hub();
+    const h = n.harness;
+    // Connected, but the manifest was never accepted (a site with a pending grant still links).
+    const key = await registerSite(n.urls[0]!, h.machineToken, { grant: false });
+    const d = await start();
+    await vi.waitFor(() => expect(siteState(d, key)).toBe('online'), WAIT);
+    await vi.waitFor(async () => expect(await ctx.grants.getPending(key)).not.toBeNull(), WAIT);
+    const hash = await manifestHash(MANIFEST);
+    expect((await ctx.grants.getPending(key))?.manifestHash).toBe(hash);
+
+    // Until it is accepted, the site's sessions are refused.
+    const browser = h.fetchAs(USER);
+    const post = (path: string, body: unknown) => browser(`${h.baseUrl}${path}`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body) });
+    const sessionStatus = async (id: string) => (await h.store.tx((t) => t.getSession(id)))?.status;
+    const newSession = async () => ((await (await post('/api/sessions', { machineId: h.machineId, runtime: 'fake' })).json()) as { session: { id: string } }).session.id;
+    const refused = await newSession();
+    await vi.waitFor(async () => expect(await sessionStatus(refused)).not.toBe('creating'), WAIT);
+    expect(await sessionStatus(refused)).not.toBe('ready');
+
+    const c = await client();
+    // A wrong hash or none: nothing is accepted.
+    expect(await c.call('accept', { siteKey: key, acceptHash: 'f'.repeat(64) })).toEqual({ outcome: 'pending' });
+    expect(await c.call('accept', { siteKey: key })).toEqual({ outcome: 'pending' });
+    expect(await ctx.grants.get(key)).toBeNull();
+    expect(await ctx.grants.getPending(key)).not.toBeNull();
+
+    // Exactly the pending manifest's hash: the grant is saved and the pending manifest cleared.
+    expect(await c.call('accept', { siteKey: key, acceptHash: hash })).toEqual({ outcome: 'accepted' });
+    expect((await ctx.grants.get(key))?.manifestHash).toBe(hash);
+    expect(await ctx.grants.getPending(key)).toBeNull();
+    expect(siteState(d, key)).toBe('online');
+
+    // Runs are allowed now.
+    const ok = await newSession();
+    await vi.waitFor(async () => expect(await sessionStatus(ok)).toBe('ready'), WAIT);
+    const started = await post(`/api/sessions/${ok}/runs`, { prompt: 'simple', idempotencyKey: 'k1' });
+    expect(started.status).toBe(202);
+    const runId = ((await started.json()) as { run: { id: string } }).run.id;
+    await vi.waitFor(async () => expect((await h.store.tx((t) => t.getRun(runId)))?.state).toBe('completed'), WAIT);
+  });
+
+  it('a revoke that fails after the link stopped links the site again and returns the error', async () => {
+    // A hub nobody answers: the hub revoke is best-effort, the local delete then fails.
+    const key = await registerSite('http://127.0.0.1:9/hub', 'tok-1');
+    const d = await start();
+    expect(d.status().sites.map((s) => s.site)).toEqual([key]);
+    const del = vi.spyOn(ctx.secrets, 'delete').mockRejectedValueOnce(new Error('the keychain is locked'));
+    const c = await client();
+    await expect(c.call('revoke', { siteKey: key })).rejects.toMatchObject({ message: 'the keychain is locked' });
+    expect(del).toHaveBeenCalled();
+    // Still connected here, and linked again.
+    expect((await listSites(home)).map((s) => s.siteKey)).toEqual([key]);
+    expect(d.status().sites.map((s) => s.site)).toEqual([key]);
+  });
+
+  it('the daemon refuses to start on a Node without process.execve', async () => {
+    await expect(reexecDaemon({ home, config: ctx.config, execve: null })).rejects.toMatchObject({
+      code: 'node_too_old',
+      message: expect.stringContaining('Node 22.15.0 or later'),
+    });
+    await expect(runDaemon({ ctx, foreground: true, logger, test: { sandbox: 'weak', watch: false, execve: null } })).rejects.toMatchObject({ code: 'node_too_old' });
+    // Nothing was started.
+    expect(existsSync(controlSocketPath(home))).toBe(false);
+    expect(await controlClient(home)).toBeNull();
   });
 
   it('daemon re-execs with a minimal env', async () => {

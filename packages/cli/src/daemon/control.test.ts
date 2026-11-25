@@ -1,10 +1,10 @@
 import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
-import { connect } from 'node:net';
+import { connect, createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { controlClient, controlSocketPath, controlTokenFile, startControlServer, type ControlServer } from './control.js';
+import { controlClient, controlSocketPath, controlTokenFile, helloProof, startControlServer, type ControlServer } from './control.js';
 
 let home: string;
 let server: ControlServer | undefined;
@@ -128,6 +128,80 @@ describe.skipIf(process.platform === 'win32')('control socket', () => {
     await mkdir(join(home, '.uncage'), { recursive: true });
     await writeFile(join(home, '.uncage', 'agent.sock'), 'not a socket');
     await expect(startControlServer({ home, handlers })).rejects.toMatchObject({ code: 'control_path_taken' });
+  });
+});
+
+/**
+ * Another process holding the daemon's socket or pipe name first (on Windows: another local user
+ * creating the pipe): it answers each line with `answer(line)` (or closes when that is null) and
+ * records everything it was sent.
+ */
+async function squatter(answer: (line: Record<string, unknown>) => string | null): Promise<{ server: Server; received: () => string }> {
+  await mkdir(join(home, '.uncage'), { recursive: true, mode: 0o700 });
+  let received = '';
+  const srv = createServer((s) => {
+    s.setEncoding('utf8');
+    s.on('error', () => undefined);
+    s.on('data', (d: string) => {
+      received += d;
+      for (const line of d.split('\n').filter(Boolean)) {
+        const a = answer(JSON.parse(line) as Record<string, unknown>);
+        if (a === null) s.destroy();
+        else s.write(`${a}\n`);
+      }
+    });
+  });
+  await new Promise<void>((resolve) => srv.listen(controlSocketPath(home), resolve));
+  return { server: srv, received: () => received };
+}
+
+describe.skipIf(process.platform === 'win32')('control handshake (the client authenticates the server)', () => {
+  const TOKEN = 'a'.repeat(64);
+  let fake: Server | undefined;
+  afterEach(async () => {
+    await new Promise<void>((resolve) => (fake ? fake.close(() => resolve()) : resolve()));
+    fake = undefined;
+  });
+
+  /** Connects to whatever listens and, if a client comes back, makes it send a request. */
+  async function tryClient(): Promise<unknown> {
+    const r = await controlClient(home).catch((e: unknown) => e);
+    if (r && typeof r === 'object' && 'call' in r) {
+      const c = r as Awaited<ReturnType<typeof controlClient>> & object;
+      await Promise.race([c.call('status').catch(() => undefined), new Promise((res) => setTimeout(res, 200))]);
+      c.close();
+    }
+    return r;
+  }
+
+  it('the token is never sent to a server that cannot prove it knows it', async () => {
+    await mkdir(join(home, '.uncage'), { recursive: true, mode: 0o700 });
+    await writeFile(controlTokenFile(home), `${TOKEN}\n`, { mode: 0o600 });
+    for (const proof of ['0'.repeat(64), helloProof('b'.repeat(64), 'c'.repeat(64)), 'zz', 42]) {
+      const sq = await squatter((l) => JSON.stringify({ id: l.id ?? 0, ok: true, result: { proof } }));
+      fake = sq.server;
+      expect(await tryClient()).toMatchObject({ code: 'control_untrusted' });
+      expect(sq.received()).not.toContain(TOKEN);
+      expect(sq.received()).toContain('"op":"hello"');
+      await new Promise<void>((resolve) => sq.server.close(() => resolve()));
+      fake = undefined;
+    }
+    // One that just hangs up.
+    const sq = await squatter(() => null);
+    fake = sq.server;
+    expect(await tryClient()).toMatchObject({ code: 'control_untrusted' });
+    expect(sq.received()).not.toContain(TOKEN);
+  });
+
+  it('the real server answers hello with the HMAC of the nonce, without a token', async () => {
+    server = await startControlServer({ home, handlers });
+    const token = (await readFile(controlTokenFile(home), 'utf8')).trim();
+    const nonce = 'd'.repeat(64);
+    const { answers } = await raw([JSON.stringify({ id: 0, op: 'hello', args: { nonce } }), JSON.stringify({ id: 1, op: 'hello', args: { nonce: 'short' } })]);
+    expect(answers).toEqual([
+      { id: 0, ok: true, result: { proof: helloProof(token, nonce) } },
+      { id: 1, ok: false, error: { code: 'bad_request', message: expect.any(String) } },
+    ]);
   });
 });
 

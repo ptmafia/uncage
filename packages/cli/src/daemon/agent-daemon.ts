@@ -17,6 +17,7 @@ import {
   type Agent,
   type AgentLogger,
   type AgentOptions,
+  type Execve,
   type GrantPendingEvent,
   type SandboxKind,
   type SiteOptions,
@@ -49,17 +50,26 @@ export const DAEMON_ENV_KEEP = [
 /** `UNCAGE_TEST=1`: the test-only control op `debug.env` answers and desktop notices are not shown. */
 const testMode = (): boolean => process.env.UNCAGE_TEST === '1';
 
+/** The first Node with `process.execve`, which the daemon's re-exec needs (D-17). */
+export const NODE_WITH_EXECVE = '22.15.0';
+
 /**
  * D-17: replaces this process (same pid and argv) with one whose environment is only what runs may
  * get (`minimalAgentEnv` with the configured runtimes' variables) plus `DAEMON_ENV_KEEP`, so a
  * sandboxed run that reads this process's environment (macOS `KERN_PROCARGS2`) finds no shell
- * secrets. Returns only when it did not re-exec: already minimal, or a Node without `process.execve`.
- * Call it first, before any state is opened.
+ * secrets. Returns only when this process already has the minimal environment. A Node without
+ * `process.execve` cannot re-exec: it rejects with `CliError('node_too_old')` rather than run the
+ * agent with the full environment. Call it first, before any state is opened.
  */
-export async function reexecDaemon(o: { home: string; config: CliConfig }): Promise<'already-minimal' | 'unsupported'> {
+export async function reexecDaemon(o: { home: string; config: CliConfig; execve?: Execve | null }): Promise<'already-minimal'> {
   if (process.env[MINIMAL_ENV_MARKER] === '1') return 'already-minimal';
   const runtimes = await runtimeMetas(runtimeSources(o.config, { home: o.home }));
-  return reexecWithMinimalEnv({ runtimes, extra: DAEMON_ENV_KEEP }).reason;
+  const r = reexecWithMinimalEnv({ runtimes, extra: DAEMON_ENV_KEEP, ...(o.execve !== undefined && { execve: o.execve }) });
+  if (r.reason === 'already-minimal') return r.reason;
+  throw new CliError(
+    'node_too_old',
+    `The Uncage agent needs Node ${NODE_WITH_EXECVE} or later (it restarts itself with process.execve so runs cannot read your shell's environment); this is Node ${process.versions.node}. Install a newer Node, then start the agent again.`,
+  );
 }
 
 /** Test seams of the daemon and its agent (never set by the commands). */
@@ -69,6 +79,8 @@ export type DaemonTestOptions = {
   notify?: (n: Notice) => Promise<void>;
   /** Watch `sites.json` (default true). */
   watch?: boolean;
+  /** `runDaemon`: stands in for `process.execve` (null: a Node without it). */
+  execve?: Execve | null;
 };
 
 const defaultNotify = (n: Notice): Promise<void> =>
@@ -244,7 +256,15 @@ export async function startDaemon(o: DaemonOptions): Promise<Daemon> {
       const key = stringArg(args, 'siteKey');
       return serial(async () => {
         await agent.removeSite(key);
-        await revokeSite({ home, siteKey: key, secrets: ctx.secrets, grants: ctx.grants });
+        try {
+          await revokeSite({ home, siteKey: key, secrets: ctx.secrets, grants: ctx.grants });
+        } catch (e) {
+          // The site is still (partly) connected here: link it again rather than leave it down.
+          const site = (await loadSiteOptions(home, ctx.secrets).catch(() => [])).find((s) => siteKey(s.hubUrl) === key);
+          if (site) await agent.addSite(site).catch((err: unknown) => logger.warn('could not link the site again', { site: key, error: errorMessage(err) }));
+          logger.warn('revoke failed; the site stays connected', { site: key, error: errorMessage(e) });
+          throw e;
+        }
         logger.info('site revoked', { site: key });
         return { revoked: key };
       });
@@ -321,15 +341,12 @@ export async function startDaemon(o: DaemonOptions): Promise<Daemon> {
 
 /**
  * The daemon of `uncage agent` and `uncage serve`: re-execs with the minimal environment if the
- * command has not already, starts it (`startDaemon`), and on SIGINT / SIGTERM stops the agent,
- * removes the socket and exits 0.
+ * command has not already (refusing to start on a Node that cannot), starts it (`startDaemon`), and
+ * on SIGINT / SIGTERM stops the agent, removes the socket and exits 0.
  */
 export async function runDaemon(o: DaemonOptions): Promise<never> {
   const logger = o.logger ?? createLogger();
-  const env = await reexecDaemon({ home: o.ctx.home, config: o.ctx.config });
-  if (env === 'unsupported') {
-    logger.warn('this Node cannot re-exec itself (process.execve needs Node 22.15 or later): the environment this agent was started with stays readable by runs');
-  }
+  await reexecDaemon({ home: o.ctx.home, config: o.ctx.config, ...(o.test?.execve !== undefined && { execve: o.test.execve }) });
   const daemon = await startDaemon({ ...o, logger });
   const st = daemon.status();
   logger.info('agent running', { pid: st.pid, version: st.version, sites: st.sites.map((s) => s.site), sandbox: st.sandbox, foreground: o.foreground });

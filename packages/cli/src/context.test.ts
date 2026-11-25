@@ -17,6 +17,21 @@ afterEach(async () => {
 
 const fileStoreDir = () => join(home, '.uncage', 'secrets');
 
+/** A working macOS keychain (`security`) over `items`. */
+const keychainExec =
+  (items: Map<string, string>): SecretExec =>
+  async (_file, args, stdin) => {
+    if (args[0] === 'default-keychain') return { code: 0, stdout: 'login\n', stderr: '' };
+    if (args[0] === 'find-generic-password') {
+      const v = items.get(args[args.indexOf('-a') + 1]!);
+      return v === undefined ? { code: 44, stdout: '', stderr: 'not found' } : { code: 0, stdout: `${v}\n`, stderr: '' };
+    }
+    // `security -i` with `add-generic-password … -X <hex>` on stdin.
+    const m = /-a "([^"]+)" -X "([0-9a-f]+)"/.exec(stdin);
+    if (m) items.set(m[1]!, Buffer.from(m[2]!, 'hex').toString('utf8'));
+    return { code: 0, stdout: '', stderr: '' };
+  };
+
 describe('openContext', () => {
   it('openContext surfaces a failing store', async () => {
     // The keychain is there but does not answer (a hidden prompt, a hung daemon): the command times out.
@@ -68,27 +83,29 @@ describe('openContext', () => {
     expect(ctx.config.runtimes.claude.enabled).toBe(true);
   });
 
-  it('UNCAGE_SECRET_STORE=file uses the file store without asking the OS store', async () => {
+  it('UNCAGE_SECRET_STORE=file with UNCAGE_TEST=1 uses the file store without asking the OS store', async () => {
     const exec = vi.fn<SecretExec>();
-    const ctx = await openContext({ home, env: { UNCAGE_SECRET_STORE: 'file' }, platform: 'darwin', secretExec: exec });
+    const ctx = await openContext({ home, env: { UNCAGE_SECRET_STORE: 'file', UNCAGE_TEST: '1' }, platform: 'darwin', secretExec: exec });
     expect(ctx.secrets.kind).toBe('file');
     expect(ctx.secretWarning).toBe(FILE_STORE_WARNING);
     expect(exec).not.toHaveBeenCalled();
   });
 
+  it('UNCAGE_SECRET_STORE=file without UNCAGE_TEST=1 is ignored: the OS keychain is used', async () => {
+    for (const env of [{ UNCAGE_SECRET_STORE: 'file' }, { UNCAGE_SECRET_STORE: 'file', UNCAGE_TEST: 'yes' }]) {
+      const items = new Map<string, string>();
+      const exec = vi.fn<SecretExec>(keychainExec(items));
+      const ctx = await openContext({ home, env, platform: 'darwin', secretExec: exec });
+      expect(ctx.secrets.kind).toBe('keychain');
+      expect(ctx.secretWarning).toBeUndefined();
+      expect(exec).toHaveBeenCalled();
+      expect(existsSync(fileStoreDir())).toBe(false);
+    }
+  });
+
   it('the OS store, when it answers, is used without a warning', async () => {
     const items = new Map<string, string>();
-    const keychain: SecretExec = async (_file, args, stdin) => {
-      if (args[0] === 'default-keychain') return { code: 0, stdout: 'login\n', stderr: '' };
-      if (args[0] === 'find-generic-password') {
-        const v = items.get(args[args.indexOf('-a') + 1]!);
-        return v === undefined ? { code: 44, stdout: '', stderr: 'not found' } : { code: 0, stdout: `${v}\n`, stderr: '' };
-      }
-      // `security -i` with `add-generic-password … -X <hex>` on stdin.
-      const m = /-a "([^"]+)" -X "([0-9a-f]+)"/.exec(stdin);
-      if (m) items.set(m[1]!, Buffer.from(m[2]!, 'hex').toString('utf8'));
-      return { code: 0, stdout: '', stderr: '' };
-    };
+    const keychain = keychainExec(items);
     const ctx = await openContext({ home, env: {}, platform: 'darwin', secretExec: keychain });
     expect(ctx.secrets.kind).toBe('keychain');
     expect(ctx.secretWarning).toBeUndefined();
