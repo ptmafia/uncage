@@ -1,6 +1,7 @@
 import type { AssistantMessageItem } from '@uncage/react';
 import type { JSX, ReactNode } from 'react';
 import { cx, useNow, useRuntimeInfo, useTarget, useUi } from '../context.js';
+import { FullFile } from './FullFile.js';
 import { Markdown } from './Markdown.js';
 
 /**
@@ -36,7 +37,10 @@ export function Byline({ live, status, elapsed }: { live: boolean; status?: Reac
   );
 }
 
-/** An assistant answer: byline (name, and elapsed time while streaming) and Markdown body. No bubble. */
+/**
+ * An assistant answer: byline (name, and elapsed time while streaming) and Markdown body. No bubble.
+ * An answer too long for the event log shows its preview and a link to the whole text.
+ */
 export function AssistantMessage({ message }: { message: AssistantMessageItem }): JSX.Element {
   const { t } = useUi();
   const now = useNow(message.streaming);
@@ -44,6 +48,7 @@ export function AssistantMessage({ message }: { message: AssistantMessageItem })
     <div className="uc-assistant">
       <Byline live={message.streaming} {...(message.streaming ? { elapsed: t.elapsed(now - Date.parse(message.at)) } : {})} />
       <Markdown text={message.text} />
+      <FullFile item={message} fields={['text']} className="uc-step-file uc-message-file" />
     </div>
   );
 }

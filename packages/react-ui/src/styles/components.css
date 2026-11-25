@@ -2208,6 +2208,11 @@ a.uc-file-chip:focus-visible {
   outline: none;
 }
 
+/* The whole text of an answer (or prompt) too long for the event log, under its preview. */
+.uc-message-file {
+  margin-top: 6px;
+}
+
 /* A pill with a leading icon ("Weaker isolation on this computer"). */
 .uc-pill-icon {
   gap: 4px;

@@ -3,6 +3,7 @@ import { FileText } from 'lucide-react';
 import type { JSX } from 'react';
 import { useUi } from '../context.js';
 import { formatBytes } from '../i18n.js';
+import { FullFile } from './FullFile.js';
 
 /** An image sent with the prompt: a thumbnail that opens the full image in a new tab. */
 function ImageThumb({ attachment }: { attachment: AttachmentRef }): JSX.Element {
@@ -38,6 +39,7 @@ export function UserMessage({ message }: { message: UserMessageItem }): JSX.Elem
         </div>
       )}
       <div className="uc-user-bubble">{message.text}</div>
+      <FullFile item={message} fields={['text']} className="uc-step-file uc-message-file" />
     </div>
   );
 }

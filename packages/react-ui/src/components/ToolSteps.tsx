@@ -1,8 +1,9 @@
-import { useApprovals, useUncageStore, type ToolItem } from '@uncage/react';
-import { Check, ChevronRight, Download, Minus, X } from 'lucide-react';
+import { useApprovals, type ToolItem } from '@uncage/react';
+import { Check, ChevronRight, Minus, X } from 'lucide-react';
 import { useEffect, useId, useState, type JSX } from 'react';
 import { cx, useChatController, useNow, useUi } from '../context.js';
-import { formatBytes, type Strings } from '../i18n.js';
+import { type Strings } from '../i18n.js';
+import { FullFile } from './FullFile.js';
 
 type Mark = 'running' | 'waiting' | 'completed' | 'failed' | 'declined';
 
@@ -22,20 +23,6 @@ function StatusMark({ mark, label }: { mark: Mark; label: string }): JSX.Element
         <Check strokeWidth={2.5} aria-hidden />
       )}
     </span>
-  );
-}
-
-/** "Full output (3.0 MB)": the whole value of a step's output the agent spilled to a file. */
-function FullOutput({ tool }: { tool: ToolItem }): JSX.Element | null {
-  const { t } = useUi();
-  const client = useUncageStore().client;
-  const file = tool.spilled?.find((s) => s.field === 'output' || s.field === 'error')?.file ?? tool.file;
-  if (!file) return null;
-  return (
-    <a className="uc-step-file" href={client.fileUrl(file.fileId)} download={file.name}>
-      <Download aria-hidden />
-      {t.fullOutput(formatBytes(file.bytes))}
-    </a>
   );
 }
 
@@ -91,7 +78,7 @@ export function ToolSteps({ tools, running }: { tools: ToolItem[]; running: bool
                 <span className="uc-step-title" title={tool.error ?? title}>
                   {title}
                 </span>
-                <FullOutput tool={tool} />
+                <FullFile item={tool} fields={['output', 'error']} className="uc-step-file" />
                 <span className="uc-step-status">
                   {mark === 'completed' ? (tool.durationMs !== undefined && tool.durationMs >= 1000 ? t.elapsed(tool.durationMs) : '') : markLabel(t, mark)}
                 </span>

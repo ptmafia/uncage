@@ -61,6 +61,7 @@ function ToolRow({ tool }: { tool: ToolItem }): JSX.Element {
   const icon = tool.status === 'completed' ? '✓' : tool.status === 'declined' ? '⊘' : '✕';
   const color = tool.status === 'completed' ? t.success : t.danger;
   const detail = tool.error ?? tool.output;
+  const full = tool.spilled?.find((s) => s.field === 'output' || s.field === 'error')?.file;
   return (
     <Pressable onPress={() => detail && setOpen((o) => !o)} accessibilityRole="button" style={styles.toolRow}>
       <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
@@ -74,8 +75,8 @@ function ToolRow({ tool }: { tool: ToolItem }): JSX.Element {
           {detail.length > 4000 ? `${detail.slice(0, 4000)}\n…` : detail}
         </Text>
       ) : null}
-      {open && tool.file ? (
-        <Text style={{ color: t.muted, fontSize: 12, marginTop: 4 }}>The full output is a file ({Math.round(tool.file.bytes / 1024)} KB): open this chat on the website to download it.</Text>
+      {open && full ? (
+        <Text style={{ color: t.muted, fontSize: 12, marginTop: 4 }}>The full output is a file ({Math.round(full.bytes / 1024)} KB): open this chat on the website to download it.</Text>
       ) : null}
     </Pressable>
   );
@@ -143,13 +144,22 @@ function Item({ item, sessionId }: { item: SessionItem; sessionId: string }): JS
           ) : null}
         </View>
       );
-    case 'assistant':
+    case 'assistant': {
+      const full = item.spilled?.find((s) => s.field === 'text')?.file;
       return (
-        <Text style={{ color: t.text, fontSize: 15, lineHeight: 22, marginVertical: 6 }} selectable>
-          {item.text}
-          {item.streaming ? ' ▍' : ''}
-        </Text>
+        <View style={{ marginVertical: 6 }}>
+          <Text style={{ color: t.text, fontSize: 15, lineHeight: 22 }} selectable>
+            {item.text}
+            {item.streaming ? ' ▍' : ''}
+          </Text>
+          {full ? (
+            <Text style={{ color: t.muted, fontSize: 12, marginTop: 4 }}>
+              This answer is longer than shown; the full text is a file ({Math.round(full.bytes / 1024)} KB): open this chat on the website to download it.
+            </Text>
+          ) : null}
+        </View>
       );
+    }
     case 'tool':
       return (
         <View style={[styles.toolGroup, { borderColor: t.border }]}>

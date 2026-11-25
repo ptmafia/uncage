@@ -206,7 +206,11 @@ function reduce(s: SessionState, e: HubEvent): SessionState {
       const next = ensureAssistant(s, messageId, e);
       const { [messageId]: _done, ...chunks } = next.chunks;
       void _done;
-      return patchItem<AssistantMessageItem>({ ...next, chunks }, 'assistant', messageId, (m) => withSpilled({ ...m, text, streaming: false }, p));
+      // A spilled text is only a preview of the answer: keep a longer streamed text that it begins.
+      const spilledText = spilledOf(p).spilled?.some((x) => x.field === 'text') === true;
+      return patchItem<AssistantMessageItem>({ ...next, chunks }, 'assistant', messageId, (m) =>
+        withSpilled({ ...m, text: spilledText && m.text.length > text.length && m.text.startsWith(text) ? m.text : text, streaming: false }, p),
+      );
     }
 
     case 'tool.started': {

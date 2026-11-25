@@ -38,6 +38,17 @@ const script: FakeScript = {
         { kind: 'event', type: 'run.completed', payload: { runId: cmd.runId, durationMs: 5 } },
       ];
     }
+    if (cmd.prompt === 'long answer') {
+      return [
+        { kind: 'event', type: 'run.started', payload: { run: { id: cmd.runId, sessionId: cmd.sessionId, prompt: cmd.prompt } } },
+        // A spilled tool input is not output: no "Full output" link for it.
+        { kind: 'event', type: 'tool.started', payload: { toolId: `tool_${cmd.runId}`, name: 'Write', title: 'write big.txt', input: 'in…', spilled: [{ field: 'input', file: spilled }] } },
+        { kind: 'event', type: 'tool.completed', payload: { toolId: `tool_${cmd.runId}`, output: 'ok' } },
+        { kind: 'event', type: 'message.started', payload: { messageId: m, role: 'assistant' } },
+        { kind: 'event', type: 'message.completed', payload: { messageId: m, text: 'The first part of a long answer', spilled: [{ field: 'text', file: spilled }] } },
+        { kind: 'event', type: 'run.completed', payload: { runId: cmd.runId, durationMs: 5 } },
+      ];
+    }
     if (cmd.prompt === 'quick') {
       return [
         { kind: 'event', type: 'run.started', payload: { run: { id: cmd.runId, sessionId: cmd.sessionId, prompt: cmd.prompt } } },
@@ -341,6 +352,28 @@ describe('<AgentChat> against a real hub and agent', () => {
     const newLog = screen.getByRole('log', { name: 'Conversation' });
     await within(newLog).findByText('quick', undefined, TIMEOUT);
     expect(within(newLog).queryByRole('alert')).toBeNull();
+  });
+
+  it('a spilled answer shows its preview and a download link for the whole text', { timeout: 30_000 }, async () => {
+    const { client, a, h } = await setup();
+    const sessionId = await startSession(client, 'quick');
+    await waitFor(() => expect(document.querySelector('.uc-runstatus')?.textContent).toMatch(/^Done/), TIMEOUT);
+    const big = new TextEncoder().encode('y'.repeat(300 * 1024));
+    spilled = await a.uploadFile({ fileId: 'fil_answer1', sessionId, name: 'message-text.md', mediaType: 'text/markdown', data: big });
+
+    fireEvent.change(textbox(), { target: { value: 'long answer' } });
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Send' })));
+    const log = screen.getByRole('log', { name: 'Conversation' });
+    const answer = (await within(log).findByText('The first part of a long answer', undefined, TIMEOUT)).closest('.uc-assistant') as HTMLElement;
+    const link = within(answer).getByRole('link', { name: 'Full output (300.0 KB)' }) as HTMLAnchorElement;
+    expect(link.href).toBe(client.fileUrl('fil_answer1'));
+    expect(link.hasAttribute('download')).toBe(true);
+    expect((await (await h.fetchAs(USER)(link.href)).arrayBuffer()).byteLength).toBe(big.byteLength);
+
+    const steps = log.querySelectorAll('.uc-steps');
+    const last = steps[steps.length - 1] as HTMLElement;
+    fireEvent.click(within(last).getByRole('button', { name: /1 step/ }));
+    expect(within(last).queryByRole('link')).toBeNull();
   });
 
   it('Retry of a refused session whose new session cannot be created keeps the message, files and Retry', { timeout: 30_000 }, async () => {

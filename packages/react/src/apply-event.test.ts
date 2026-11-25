@@ -221,6 +221,25 @@ describe('spilled fields', () => {
     expect(item<ToolItem>(s, 'tool', 't1').file).toEqual(ref);
   });
 
+  it('a spilled completed text does not shrink a longer streamed answer to its preview', () => {
+    const s = run(fresh(), [
+      ev(1, 'message.started', { messageId: 'm1', role: 'assistant' }),
+      ev(2, 'message.delta', { messageId: 'm1', chunkIndex: 0, text: 'preview and ' }),
+      ev(3, 'message.delta', { messageId: 'm1', chunkIndex: 1, text: 'the rest' }),
+      ev(4, 'message.completed', { messageId: 'm1', text: 'preview', spilled: [{ field: 'text', file: ref }] }),
+    ]);
+    const m = item<AssistantMessageItem>(s, 'assistant', 'm1');
+    expect(m.text).toBe('preview and the rest');
+    expect(m.streaming).toBe(false);
+    expect(m.file).toEqual(ref);
+    // Without a spill, the completed text is authoritative.
+    const t = run(fresh(), [
+      ev(1, 'message.delta', { messageId: 'm2', chunkIndex: 0, text: 'draft text' }),
+      ev(2, 'message.completed', { messageId: 'm2', text: 'final' }),
+    ]);
+    expect(item<AssistantMessageItem>(t, 'assistant', 'm2').text).toBe('final');
+  });
+
   it('an unreadable spilled entry is dropped', () => {
     const s = applyEvent(fresh(), ev(1, 'tool.started', { toolId: 't1', name: 'Bash', spilled: [{ field: 'output', file: { fileId: 3 } }] }));
     const tool = item<ToolItem>(s, 'tool', 't1');
