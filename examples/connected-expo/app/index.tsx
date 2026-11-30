@@ -5,7 +5,7 @@
  * screen says "Open <site> on your computer to connect it".
  */
 import type { MachineView, SessionView } from '@uncage/react';
-import { useMachines, useSessions, useUncageError } from '@uncage/react';
+import { useMachines, useSessions, useUncageError, useUncageStore } from '@uncage/react';
 import { Stack, useRouter } from 'expo-router';
 import { useEffect, useState, type JSX } from 'react';
 import { FlatList, Pressable, RefreshControl, Share, StyleSheet, Text, View } from 'react-native';
@@ -71,6 +71,7 @@ export default function Home(): JSX.Element {
   const t = useTheme();
   const router = useRouter();
   const { signed, signOut, push, siteUrl } = useAuth();
+  const store = useUncageStore();
   const machines = useMachines({ poll: 5000 });
   const { sessions, loading, current, refresh, create } = useSessions();
   const { error, dismiss } = useUncageError();
@@ -111,7 +112,7 @@ export default function Home(): JSX.Element {
         options={{
           title: 'Uncage',
           headerRight: () => (
-            <Pressable onPress={() => void signOut()} accessibilityRole="button" hitSlop={8}>
+            <Pressable onPress={() => void signOut(store.actions.clearLocal)} accessibilityRole="button" hitSlop={8}>
               <Text style={{ color: t.accent, fontSize: 15 }}>Sign out</Text>
             </Pressable>
           ),

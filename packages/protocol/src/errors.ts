@@ -29,6 +29,7 @@ export const ERROR_CODES = [
   'machine_revoked',
   /** 413: a file is over the hub's `maxFileBytes` (phase 5). */
   'file_too_large',
+  'timeout',
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

@@ -5,6 +5,7 @@ import { ev, fakeFetch, frame, isSse, json, pushStream, sseResponse } from './te
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 const BASE = 'https://site.test/uncage';
@@ -30,6 +31,86 @@ function collect() {
 }
 
 describe('REST (wire shape)', () => {
+  it.each(['fetch', 'body', 'headers'])('times out a hung REST %s even when it ignores abort', async (phase) => {
+    vi.useFakeTimers();
+    const f = fakeFetch(() => phase === 'fetch'
+      ? new Promise<Response>(() => {})
+      : new Response(new ReadableStream<Uint8Array>()));
+    const client = createUncageClient({
+      baseUrl: BASE,
+      fetch: f.fetch,
+      requestTimeoutMs: 100,
+      ...(phase === 'headers' ? { headers: () => new Promise<Record<string, string>>(() => {}) } : {}),
+    });
+    let error: unknown;
+    void client.machines().catch((e: unknown) => { error = e; });
+    await vi.advanceTimersByTimeAsync(99);
+    expect(error).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(error).toBeInstanceOf(UncageClientError);
+    expect(error).toMatchObject({ code: 'timeout', terminal: false });
+    if (phase !== 'headers') expect(f.calls[0]?.signal?.aborted).toBe(true);
+  });
+
+  it.each([false, true])('REST caller abort wins the deadline race (fallback: %s)', async (fallback) => {
+    vi.useFakeTimers();
+    if (fallback) {
+      class LegacyAbortSignal extends AbortSignal {}
+      Object.defineProperty(LegacyAbortSignal, 'any', { value: undefined });
+      vi.stubGlobal('AbortSignal', LegacyAbortSignal);
+    }
+    const controller = new AbortController();
+    const f = fakeFetch(() => new Promise<Response>(() => {}));
+    const client = createUncageClient({ baseUrl: BASE, fetch: f.fetch, requestTimeoutMs: 100 });
+    let error: unknown;
+    void client.machines({ signal: controller.signal }).catch((e: unknown) => { error = e; });
+    await vi.advanceTimersByTimeAsync(50);
+    const reason = new Error('User cancelled');
+    controller.abort(reason);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(error).toBe(reason);
+    expect(f.calls[0]?.signal?.aborted).toBe(true);
+  });
+
+  it('allows a REST deadline of zero', async () => {
+    vi.useFakeTimers();
+    const f = fakeFetch(() => new Promise<Response>((resolve) => setTimeout(() => resolve(json({ machines: [] })), 31_000)));
+    const result = createUncageClient({ baseUrl: BASE, fetch: f.fetch, requestTimeoutMs: 0 }).machines();
+    await vi.advanceTimersByTimeAsync(31_000);
+    await expect(result).resolves.toEqual([]);
+  });
+
+  it.each([
+    { kind: 'REST', deadline: 30_000, call: (client: ReturnType<typeof createUncageClient>) => client.machines() },
+    { kind: 'upload', deadline: 120_000, call: (client: ReturnType<typeof createUncageClient>) => client.uploadFile('ses_1', new File(['hi'], 'a.txt')) },
+  ])('applies the default $kind deadline', async ({ deadline, call }) => {
+    vi.useFakeTimers();
+    const fetch = fakeFetch(() => new Promise<Response>(() => {})).fetch;
+    const client = createUncageClient({ baseUrl: BASE, fetch });
+    let error: unknown;
+    void call(client).catch((e: unknown) => { error = e; });
+    await vi.advanceTimersByTimeAsync(deadline - 1);
+    expect(error).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(error).toMatchObject({ code: 'timeout', terminal: false });
+  });
+
+  it('uploads use their own deadline', async () => {
+    vi.useFakeTimers();
+    const f = fakeFetch((_call, index) => index === 0
+      ? new Promise<Response>((resolve) => setTimeout(() => resolve(json({ file }, 201)), 50))
+      : new Promise<Response>(() => {}));
+    const client = createUncageClient({ baseUrl: BASE, fetch: f.fetch, requestTimeoutMs: 10, uploadTimeoutMs: 100 });
+    const blob = new File(['hi'], 'a b.txt');
+    const result = client.uploadFile('ses_1', blob);
+    await vi.advanceTimersByTimeAsync(50);
+    await expect(result).resolves.toEqual(file);
+    let error: unknown;
+    void client.uploadFile('ses_1', blob).catch((e: unknown) => { error = e; });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(error).toMatchObject({ code: 'timeout', terminal: false });
+  });
+
   it('every method hits its 1.0 route', async () => {
     const answers: Record<string, unknown> = {
       'GET /uncage/api/machines': { machines: [{ id: 'm1' }] },
@@ -221,6 +302,39 @@ describe('REST (wire shape)', () => {
 });
 
 describe('subscribe (fake hub)', () => {
+  it.each(['sse', 'poll'] as const)('exempts %s subscriptions from the REST deadline', async (transport) => {
+    vi.useFakeTimers();
+    const f = fakeFetch(() => new Promise<Response>((resolve) => setTimeout(
+      () => resolve(transport === 'sse' ? sseResponse(frame(ev(1))) : json({ events: [ev(1)] })),
+      100,
+    )));
+    const result = collect();
+    const sub = createUncageClient({ baseUrl: BASE, fetch: f.fetch, requestTimeoutMs: 10, transport }).subscribe('ses_1', result.h);
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(result.events.map((event) => event.seq)).toEqual([1]);
+      expect(result.errors).toEqual([]);
+    } finally {
+      sub.close();
+    }
+  });
+
+  it('resumes polling on a platform without response streams', async () => {
+    vi.useFakeTimers();
+    const f = fakeFetch((call) => isSse(call) ? new Response(null) : json({ events: [] }));
+    const sub = createUncageClient({ baseUrl: BASE, fetch: f.fetch }).subscribe('ses_1', collect().h);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.calls.map(isSse)).toEqual([true, false]);
+      sub.pause();
+      sub.resume();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.calls.map(isSse)).toEqual([true, false, false]);
+    } finally {
+      sub.close();
+    }
+  });
+
   it('streams SSE with Accept, Last-Event-ID and after=; dedupes by seq', async () => {
     const s = pushStream();
     const f = fakeFetch((c) => (isSse(c) ? sseResponse(s.stream) : json({ events: [] })));
@@ -347,6 +461,11 @@ describe('subscribe (fake hub)', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(f.calls.slice(0, 3).map(isSse)).toEqual([true, true, false]);
     expect(r.events[0]?.seq).toBe(1);
+    const beforeResume = f.calls.length;
+    sub.pause();
+    sub.resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.calls.slice(beforeResume).map(isSse)).toEqual([false]);
     sub.close();
   });
 

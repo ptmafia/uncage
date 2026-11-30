@@ -6,6 +6,7 @@ import { AT, caps, ev, fakeClient, machine, runtime, sessionView } from './test-
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   window.localStorage.clear();
 });
@@ -25,6 +26,58 @@ async function openSession(f: Fake, props: Partial<AgentChatProps> = {}) {
 }
 
 describe('AgentChat shell (Kumi)', () => {
+  it('shows progress during session creation and clears the readiness timer on unmount', async () => {
+    vi.useFakeTimers();
+    const f = fakeClient({ sessions: [] });
+    let created!: (session: ReturnType<typeof sessionView>) => void;
+    f.client.createSession.mockImplementationOnce(() => new Promise((resolve) => { created = resolve; }));
+    const warn = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { unmount } = renderChat(f, { sessionStartTimeoutMs: 600 });
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await advance(0);
+    fireEvent.change(textbox(), { target: { value: 'hello' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(textbox().disabled).toBe(true);
+    expect(screen.getByRole('note').textContent).toBe('Creating your session…');
+    await act(async () => created(sessionView({ id: 'ses_new', status: 'pending' })));
+    expect(screen.getByRole('status').textContent).toContain('Waiting for Studio Mac to start the session');
+    unmount();
+    await advance(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await advance(600);
+    expect(f.client.startRun).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('falls back to web adapters when custom adapters are removed', async () => {
+    const f = fakeClient();
+    const visibility = { visible: () => true, subscribe: vi.fn(() => vi.fn()) };
+    const { rerender } = renderChat(f, { adapters: { visibility }, sessionId: 'ses_1' });
+    await screen.findByRole('heading', { name: 'Fix the build' });
+    expect(visibility.subscribe).toHaveBeenCalledTimes(1);
+    rerender(<AgentChat client={f.client} sessionId="ses_1" />);
+    await screen.findByRole('heading', { name: 'Fix the build' });
+    expect(visibility.subscribe.mock.results[0]?.value).toHaveBeenCalledTimes(1);
+    expect(visibility.subscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('announces a computer awaiting its first connection', async () => {
+    const f = fakeClient({ machines: [machine({ online: false, awaitingAgent: true })] });
+    renderChat(f, { sessionId: 'ses_1' });
+    expect(await screen.findByRole('button', { name: 'Computer: Studio Mac (Not connected yet)' })).toBeTruthy();
+  });
+
+  it('identifies the running count as sessions from this visit', async () => {
+    const f = fakeClient();
+    const sub = await openSession(f);
+    act(() => sub.push(ev(1, 'run.queued', { run: { id: 'run_1', state: 'queued' }, prompt: 'Working', permission: 'read' }, 'run_1')));
+    await screen.findByText('Working');
+    fireEvent.click(screen.getByRole('button', { name: 'New session' }));
+    const chip = await screen.findByRole('button', { name: '1 running from this visit' });
+    fireEvent.click(chip);
+    expect(screen.getByRole('menuitem', { name: 'Fix the build' })).toBeTruthy();
+  });
+
   it('renders the sidebar, the conversation column and the composer on the warm root', async () => {
     const f = fakeClient();
     const { container } = renderChat(f, { sessionId: 'ses_1' });

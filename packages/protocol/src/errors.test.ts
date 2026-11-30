@@ -9,6 +9,10 @@ describe('ERROR_CODES', () => {
   it('includes the grant and runtime codes', () => {
     for (const c of ['grant_denied', 'grant_pending', 'runtime_unavailable']) expect(ERROR_CODES).toContain(c);
   });
+
+  it('registers the client deadline code', () => {
+    expect(ERROR_CODES).toContain('timeout');
+  });
 });
 
 describe('pairing error codes', () => {

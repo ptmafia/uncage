@@ -30,7 +30,7 @@ export type {
   UserMessageItem,
 } from './state.js';
 export { createUncageStore, DRAFT_KEY_PREFIX, LAST_SESSION_KEY } from './store.js';
-export type { UncageStore } from './store.js';
+export type { UncageStore, UncageStoreOptions } from './store.js';
 // Client types the hooks speak, so apps need only `@uncage/react`.
 export { UncageClientError } from '@uncage/client';
 export type {

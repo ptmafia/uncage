@@ -47,48 +47,23 @@ pnpm --filter docs check         # type-check every code sample, then build (lin
 
 ## Releasing
 
-Releases are automatic, driven by [Changesets](https://github.com/changesets/changesets).
-All public `@uncage/*` packages share one version (`fixed` group).
+The ten public 1.0 packages share a version in `.changeset/config.json`. Add a changeset
+for user-facing changes. After CI passes on the current `main` commit, the release workflow
+opens a version PR for pending changesets or publishes the versions already in the manifests.
 
-1. In every PR with a user-visible change run `pnpm changeset`, choose the bump, write a
-   short note, and commit the generated `.changeset/*.md` file.
-2. When the PR merges to `main`, `.github/workflows/release.yml` opens (or updates) a
-   "chore: version packages" PR that bumps versions and writes changelogs.
-3. Merging that PR makes the same workflow run `changeset publish`, which publishes every
-   unpublished version to npm (without provenance) and tags the release.
-
-Publishing uses npm trusted publishing (OIDC). There is no `NPM_TOKEN` secret.
-
-### One-time setup
-
-**npm, per public package** (`@uncage/protocol`, `core`, `server`, `client`, `react`,
-`react-ui`, `runtime-claude`, `runtime-codex`, `runtime-acp`, `cli`, `hub`, and `agent`):
-npmjs.com, package, Settings, Trusted publishing, GitHub Actions:
-
-- Organization or user: `ptmafia`
-- Repository: `uncage`
-- Workflow filename: `release.yml`
-- Environment: leave empty
-
-A package that has never been published (new in 0.3: `@uncage/runtime-acp`) has no
-settings page yet. Trusted publishing cannot create a package. Either publish it once by hand (`pnpm build`, then
-`pnpm --filter @uncage/hub publish --access public --no-git-checks` while logged in with
-`npm login`) and configure the trusted publisher afterwards, or create it with the first
-release using a temporary granular access token (write access, bypass 2FA) exposed to the
-workflow as `NODE_AUTH_TOKEN`, then configure trusted publishing and delete the token.
-
-**GitHub:** in the organization (Settings, Actions, General) and then the repository, enable
-"Allow GitHub Actions to create and approve pull requests". Org settings override the repo.
-
-### Without the Version PR permission
-
-If that setting cannot be enabled, the workflow fails when creating the Version PR and
-publishes nothing. Version locally instead:
+The prerelease uses Changesets pre mode and npm's `next` tag. To inspect the registry plan,
+validate the tag and pack locally without publishing, run:
 
 ```sh
-pnpm changeset version     # bumps versions, updates changelogs, consumes changesets
-git commit -am "chore: version packages" && git push   # via a normal PR into main
+pnpm build
+bash scripts/publish-release.sh --dry-run
 ```
 
-When that commit lands on `main` there are no pending changesets and the versions are
-unpublished, so the workflow publishes them directly.
+For the stable version, run `pnpm changeset pre exit` and `pnpm version-packages` in a version
+PR after the [release checks](docs/superpowers/specs/2026-11-16-uncage-1.0-system-design.md#12-验证与发布门槛)
+are complete. The generated stable package versions use `latest`.
+
+Publishing uses npm Trusted Publishing. Each public package registers GitHub Actions with
+owner `ptmafia`, repository `uncage`, workflow `release.yml`, and no environment. Enable GitHub
+Actions pull-request creation for automated version PRs. If that setting is unavailable, apply
+Changesets versioning locally and submit the version files through a regular PR.

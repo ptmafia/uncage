@@ -3,7 +3,7 @@ title: Push notifications and app tokens (1.0)
 description: "Notifying users when a run needs them or ends, and signing in native apps and extensions without cookies, in Uncage 1.0: onAttention and the content-free default, the Expo pusher, app tokens with 15 minute access and 30 day refresh, and the site endpoints the Expo example expects."
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). It replaces the 0.x [Push notifications](/docs/guides/push-notifications/) and [Authenticate apps](/docs/guides/authenticate-apps/) guides. Reference code is in `@uncage/hub/push-expo` and `@uncage/hub/app-tokens`; both use Web-standard APIs only and run on Workers.
+> The APIs are exported by `@uncage/hub/push-expo` and `@uncage/hub/app-tokens`. Both use Web-standard APIs and can run on Workers.
 
 ## When the user is needed: `onAttention`
 
@@ -46,7 +46,7 @@ What the notification says, by default: title **Uncage**, body **Needs your atte
 
 ## App tokens
 
-Browsers use your session cookie. React Native apps and extensions cannot, so they send a bearer token. `@uncage/hub/app-tokens` is a reference for issuing them:
+Browsers use your session cookie. React Native apps use a bearer token. Extensions can use the cookie with `trustedOrigins` configured or use their own bearer token. `@uncage/hub/app-tokens` is a reference for issuing app tokens:
 
 ```ts
 import { createHub } from '@uncage/hub';
@@ -78,7 +78,7 @@ Native requests carry no `Origin`, so the hub's cross-site check lets them throu
 
 ## Endpoints your site provides for the Expo app
 
-`examples/connected-expo` signs in through your own routes; the contract is in [its README](https://github.com/ptmafia/uncage/blob/design/1.0/examples/connected-expo/README.md). Implement these next to the hub:
+`examples/connected-expo` signs in through your own routes; the contract is in [its README](https://github.com/ptmafia/uncage/blob/main/examples/connected-expo/README.md). Implement these next to the hub:
 
 | Route | Request | Response |
 | --- | --- | --- |
@@ -88,4 +88,4 @@ Native requests carry no `Origin`, so the hub's cross-site check lets them throu
 | `POST /api/app/push-tokens` | Bearer; `{ token: 'ExponentPushToken[…]', platform: 'ios' \| 'android' }` | `204`; **upsert by token**: store it for this user and the login's `tokenId`, moving it away from any other user or login that had it |
 | `DELETE /api/app/push-tokens/:token` | Bearer; the token URI-encoded in the path | `204`; remove it |
 
-The app registers its push token once per device login and removes it on sign-out. A push token belongs to the device, not the user: if a sign-out never reached your site (the phone was offline) and someone else signs in on the same device, only an upsert by token keeps the previous user's attentions from going to the new one. Make the token unique in your table. Push and universal links need a development build (not Expo Go); iOS push needs a paid Apple Developer account. React Native and extension support is a preview in 1.0 and has not been verified on a device yet ([compatibility](https://github.com/ptmafia/uncage/blob/design/1.0/docs/compatibility.md)).
+The app registers its push token once per device login and removes it on sign-out. A push token belongs to the device, not the user: if a sign-out never reached your site (the phone was offline) and someone else signs in on the same device, only an upsert by token keeps the previous user's attentions from going to the new one. Make the token unique in your table. Push and universal links need a development build (not Expo Go); iOS push needs a paid Apple Developer account. React Native remains a preview pending physical-device verification. The Chrome extension was verified in Chromium against a fake runtime. See [compatibility](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#uncage-10-candidate).

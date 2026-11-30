@@ -4,10 +4,12 @@
  */
 import { resolve } from 'node:path';
 
+export const CLIENT_IP_HEADER = 'x-uncage-demo-client-ip';
+
 /** Any environment-like map (`process.env`, or a plain object in tests). */
 type Env = Record<string, string | undefined>;
 
-/** Everything the demo writes (hub store, assets, the cookie secret). Default `./.data`. */
+/** Everything the demo writes (hub store, site database and cookie secret). Default `./.data`. */
 export function dataDir(env: Env = process.env): string {
   // turbopackIgnore: a runtime data path, not something Next.js should trace into the build.
   return resolve(/*turbopackIgnore: true*/ env.DEMO_DATA_DIR || '.data');
@@ -25,13 +27,13 @@ export function platformUrl(env: Env = process.env): string | undefined {
 }
 
 /**
- * The URL users open, which is also what `uncage setup <url>` is given. `PUBLIC_URL` wins; then the
- * platform's public URL (Railway, Render, Vercel: `platformUrl`); else `http://localhost:<PORT>`
+ * The URL users open, which is also what `uncage connect <url>` is given. `PUBLIC_URL` wins; then the
+ * platform's public URL (Railway, Render, Vercel: `platformUrl`); else `http://127.0.0.1:<PORT>`
  * (development only: FaaS mode refuses it in production, see `requireFaasEnv`).
  */
 export function publicUrl(env: Env = process.env): string {
   if (env.PUBLIC_URL) return env.PUBLIC_URL.replace(/\/+$/, '');
-  return platformUrl(env) ?? `http://localhost:${env.PORT || 3200}`;
+  return platformUrl(env) ?? `http://127.0.0.1:${env.PORT || 3200}`;
 }
 
 /**
@@ -41,20 +43,4 @@ export function publicUrl(env: Env = process.env): string {
  */
 export function isPublicDemo(env: Env = process.env): boolean {
   return env.DEMO_PUBLIC === '1';
-}
-
-/** Public demo: megabytes of published pages all visitors together may keep (`DEMO_MAX_TOTAL_MB`, default 200). */
-export const DEFAULT_MAX_TOTAL_MB = 200;
-
-/** `DEMO_MAX_TOTAL_MB` in bytes (a positive number; anything else → the default). */
-export function maxTotalBytes(env: Env = process.env): number {
-  const mb = Number(env.DEMO_MAX_TOTAL_MB);
-  return Math.floor((Number.isFinite(mb) && mb > 0 ? mb : DEFAULT_MAX_TOTAL_MB) * 1024 * 1024);
-}
-
-/** Where the banner's "documentation" link points (`DOCS_URL`), if set. */
-export function docsUrl(env: Env = process.env): string | undefined {
-  // Same rule as the help site's SITE_URL: empty counts as unset, trailing slashes collapse (here to one, it is a directory).
-  const url = env.DOCS_URL?.trim().replace(/\/+$/, '');
-  return url ? `${url}/` : undefined;
 }

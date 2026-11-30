@@ -82,6 +82,22 @@ describe('applyEvent: every 1.0 event type', () => {
     expect(item<UserMessageItem>(s, 'user', 'u1')).toMatchObject({ kind: 'user', text: '' });
   });
 
+  it('dedupes and orders user deltas, and ignores them once the user message is complete', () => {
+    const s = run(fresh(), [
+      ev(1, 'message.started', { messageId: 'u', role: 'user' }),
+      ev(2, 'message.delta', { messageId: 'u', chunkIndex: 2, text: 'C' }),
+      ev(3, 'message.delta', { messageId: 'u', chunkIndex: 0, text: 'A' }),
+      ev(4, 'message.delta', { messageId: 'u', chunkIndex: 2, text: 'duplicate' }),
+      ev(5, 'message.delta', { messageId: 'u', chunkIndex: 1, text: 'B' }),
+    ]);
+    expect(item<UserMessageItem>(s, 'user', 'u').text).toBe('ABC');
+    const completed = run(s, [
+      ev(6, 'message.completed', { messageId: 'u', text: 'ABC!' }),
+      ev(7, 'message.delta', { messageId: 'u', chunkIndex: 3, text: 'late' }),
+    ]);
+    expect(item<UserMessageItem>(completed, 'user', 'u').text).toBe('ABC!');
+  });
+
   it('out-of-order chunks are assembled by chunkIndex', () => {
     const s = run(fresh(), [
       ev(1, 'message.delta', { messageId: 'm1', chunkIndex: 1, text: 'B' }),

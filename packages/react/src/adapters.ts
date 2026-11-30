@@ -10,6 +10,8 @@ export interface VisibilityAdapter {
 export interface StorageAdapter {
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
+  /** Remove every stored key that starts with `prefix`. Used on sign-out. */
+  clear?(prefix: string): Promise<void>;
 }
 
 /** A file the client can upload: a browser `File` (`Blob & { name }`) or a React Native `{ uri, name, type }`. */
@@ -40,6 +42,9 @@ export function memoryStorage(): StorageAdapter {
     get: async (k) => map.get(k) ?? null,
     set: async (k, v) => {
       map.set(k, v);
+    },
+    clear: async (prefix) => {
+      for (const key of map.keys()) if (key.startsWith(prefix)) map.delete(key);
     },
   };
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { redisBus, type RedisLike } from './redis.js';
 
 /** An in-process pub/sub pair standing in for two Redis connections. */
@@ -89,6 +89,29 @@ describe('redisBus', () => {
 const url = process.env.UNCAGE_REDIS_URL;
 
 describe.skipIf(!url)('redisBus on a real Redis', () => {
+  it('drops hints offline and resumes delivery after reconnecting', async () => {
+    const { Redis } = await import('ioredis');
+    const pub = new Redis(url!, { enableOfflineQueue: false, commandTimeout: 1000, maxRetriesPerRequest: 0 });
+    const sub = new Redis(url!);
+    const bus = await redisBus({ client: pub, subscriber: sub }, { channel: `uncage:reconnect:${Date.now()}` });
+    try {
+      const log = { kind: 'session' as const, id: 's1' };
+      const received: number[] = [];
+      bus.subscribe(log, (n) => received.push(n));
+      const ended = new Promise<void>((resolve) => pub.once('end', resolve));
+      pub.disconnect();
+      await ended;
+      await expect(bus.notify(log, 1)).rejects.toThrow();
+      await pub.connect();
+      await bus.notify(log, 2);
+      await vi.waitFor(() => expect(received).toEqual([2]));
+    } finally {
+      await bus.close();
+      sub.disconnect();
+      pub.disconnect();
+    }
+  });
+
   it('what goes over the wire is the JSON hint only', async () => {
     const { Redis } = await import('ioredis');
     const raw = new Redis(url!);

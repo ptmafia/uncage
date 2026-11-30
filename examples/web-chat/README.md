@@ -14,21 +14,24 @@ your computer: @uncage/agent ──(machine token)──▶ /uncage/agent/*
 ## Run it
 
 ```sh
-pnpm install && pnpm build                # the workspace packages
-pnpm --filter web-chat build              # the UI (vite build → dist/)
-pnpm --filter web-chat start              # http://127.0.0.1:3000
+pnpm install --frozen-lockfile
+pnpm exec turbo run build --filter='web-chat...' --filter='@uncage/cli...'
+pnpm --filter web-chat start
 ```
 
 Open `http://127.0.0.1:3000/login?user=ada&label=ada@example.com` (the development sign-in). The
 chat then says **Connect your computer** and shows `uncage connect http://127.0.0.1:3000`.
 
-**The 1.0 `uncage` CLI, which provides that command, arrives in phase 6 and is not released yet**
-(the 0.x CLI on npm cannot pair with a 1.0 site). Today a computer pairs through the
-`@uncage/agent` library: `connectLoopback` opens the pair page and waits for its loopback callback,
-and `createAgent` runs the agent. `connectComputer` in [`e2e/stack.ts`](e2e/stack.ts) is the working
-example, and the end-to-end suite below runs the whole flow: the pair page shows who is signed in
-and what the site may ask of the computer, **Connect this computer** finishes the pairing, and the
-computer confirms the site's access locally before anything runs.
+In a second terminal at the repository root, use the CLI built alongside the app:
+
+```sh
+node packages/cli/dist/bin.js connect http://127.0.0.1:3000
+node packages/cli/dist/bin.js agent
+```
+
+Approve the browser prompt while signed in to the intended account, then confirm the site's
+capabilities on the computer before starting the agent. Open the chat and send a prompt using a
+supported runtime installed and signed in on that computer.
 
 | Env | Default | |
 | --- | --- | --- |

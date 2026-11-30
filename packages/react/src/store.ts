@@ -19,10 +19,11 @@ function capPermission(p: RunPermission | undefined, max: RunPermission | undefi
   return RUN_PERMISSIONS.indexOf(p) > RUN_PERMISSIONS.indexOf(max) ? max : p;
 }
 
-/** Storage key of the last selected session id. */
+/** The base storage key of the last selected session id. */
 export const LAST_SESSION_KEY = 'uncage:lastSession';
-/** Storage key prefix of a session's composer draft (`uncage:draft:<sessionId>`). */
+/** The base storage key prefix of a session's composer draft. */
 export const DRAFT_KEY_PREFIX = 'uncage:draft:';
+const LOCAL_KEY_PREFIX = 'uncage:';
 /** Drafts are written this long after the last keystroke (or at once by `flushDrafts`). */
 const DRAFT_SAVE_MS = 400;
 const MACHINES_POLL_MS = 5000;
@@ -58,6 +59,8 @@ export interface UncageStore {
     /** Reads a session's stored draft into the composer, unless something was typed meanwhile. */
     loadDraft(sessionId: string): void;
     setDraft(sessionId: string, text: string): void;
+    /** Deletes saved drafts and the last session on sign-out, and prevents any further local saves from this store. */
+    clearLocal(): Promise<void>;
     /** Turns picked files into uploads (through the file adapter) and starts uploading them at once. */
     addFiles(sessionId: string, refs: unknown[]): Promise<void>;
     /** Drops an attachment, aborting its upload if it is still running. */
@@ -100,9 +103,16 @@ interface Upload {
   revoke?: () => void;
 }
 
-export function createUncageStore(client: UncageClient, adapters: StoreAdapters = {}): UncageStore {
+export interface UncageStoreOptions {
+  /** Stable account ID. Without it, drafts and the current session are kept in memory. */
+  userId?: string;
+}
+
+export function createUncageStore(client: UncageClient, adapters: StoreAdapters = {}, { userId }: UncageStoreOptions = {}): UncageStore {
   const visibility = adapters.visibility ?? alwaysVisible;
-  const storage = adapters.storage ?? memoryStorage();
+  const storage = (userId ? adapters.storage : undefined) ?? memoryStorage();
+  const storagePrefix = userId ? `${LOCAL_KEY_PREFIX}user:${encodeURIComponent(userId)}:` : LOCAL_KEY_PREFIX;
+  const keyFor = (base: string) => `${storagePrefix}${base.slice(LOCAL_KEY_PREFIX.length)}`;
   const files = adapters.files ?? passthroughFiles;
   const now = adapters.now ?? (() => Date.now());
 
@@ -183,7 +193,8 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
   // --- visibility
 
   const machinePolls = new Set<{ intervalMs: number; kick(): void }>();
-  const unlistenVisibility = visibility.subscribe((visible) => {
+  let unlistenVisibility: (() => void) | undefined;
+  const onVisibility = (visible: boolean) => {
     if (disposed || visible === state.visible) return;
     patch({ visible });
     for (const w of watches.values()) {
@@ -191,11 +202,17 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
       else w.sub.pause();
     }
     if (visible) for (const poll of machinePolls) poll.kick();
-  });
+  };
+  const listenVisibility = () => {
+    if (disposed || unlistenVisibility) return;
+    unlistenVisibility = visibility.subscribe(onVisibility);
+    onVisibility(visibility.visible());
+  };
 
   // --- machines polling
 
   let machinesTimer: ReturnType<typeof setTimeout> | undefined;
+  let machinesFailed = false;
   const scheduleMachines = () => {
     if (machinesTimer !== undefined) clearTimeout(machinesTimer);
     machinesTimer = undefined;
@@ -209,19 +226,34 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
 
   // --- persistence
 
-  const save = (key: string, value: string) => {
-    void storage.set(key, value).catch(() => {});
+  let localCleared = false;
+  let clearingLocal: Promise<void> | undefined;
+  let selectedBeforeLoad = false;
+  const pendingWrites = new Map<string, Promise<void>>();
+  const usedKeys = new Set([keyFor(LAST_SESSION_KEY)]);
+  const save = (base: string, value: string): Promise<void> => {
+    if (localCleared) return Promise.resolve();
+    const key = keyFor(base);
+    usedKeys.add(key);
+    const previous = pendingWrites.get(key);
+    const write = () => storage.set(key, value).catch(() => {});
+    const pending = previous ? previous.then(write) : write();
+    pendingWrites.set(key, pending);
+    void pending.then(() => {
+      if (pendingWrites.get(key) === pending) pendingWrites.delete(key);
+    });
+    return pending;
   };
   const ready = storage
-    .get(LAST_SESSION_KEY)
+    .get(keyFor(LAST_SESSION_KEY))
     .then((id) => {
-      if (id && state.currentSessionId === undefined && !disposed) patch({ currentSessionId: id });
+      if (id && !selectedBeforeLoad && !localCleared && !disposed) patch({ currentSessionId: id });
     })
     .catch(() => {});
 
   const writeDraft = (sessionId: string) => {
     draftTimers.delete(sessionId);
-    return storage.set(`${DRAFT_KEY_PREFIX}${sessionId}`, composerOf(sessionId).draft).catch(() => {});
+    return save(`${DRAFT_KEY_PREFIX}${sessionId}`, composerOf(sessionId).draft);
   };
 
   // --- uploads
@@ -254,15 +286,21 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
       if (state.machinesLoading) return;
       patch({ machinesLoading: true });
       try {
-        patch({ machines: await client.machines(), machinesLoaded: true, machinesLoading: false });
+        const machines = await client.machines();
+        machinesFailed = false;
+        patch({ machines, machinesLoaded: true, machinesLoading: false });
       } catch (err) {
         patch({ machinesLoading: false });
-        fail(err);
+        if (!machinesFailed) {
+          machinesFailed = true;
+          fail(err);
+        }
       }
     },
 
     watchMachines(intervalMs = MACHINES_POLL_MS) {
       if (disposed) return () => {};
+      listenVisibility();
       const poll = {
         intervalMs,
         kick: () => {
@@ -318,9 +356,11 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
     },
 
     selectSession(id) {
+      if (localCleared) return;
+      selectedBeforeLoad = true;
       if (state.currentSessionId === id) return;
       patch({ currentSessionId: id });
-      save(LAST_SESSION_KEY, id ?? '');
+      void save(LAST_SESSION_KEY, id ?? '');
     },
 
     async loadSite() {
@@ -333,6 +373,7 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
 
     watchSession(id) {
       if (disposed) return () => {};
+      listenVisibility();
       let w = watches.get(id);
       if (w) w.count++;
       else {
@@ -372,6 +413,8 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
         if (!current || --current.count > 0) return;
         watches.delete(id);
         current.sub.close();
+        const live = liveOf(id);
+        if (live.connection !== 'paused') setLive(id, { ...live, connection: 'paused' });
       };
     },
 
@@ -380,18 +423,21 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
     },
 
     loadDraft(sessionId) {
-      if (state.composers[sessionId] !== undefined) return;
+      if (localCleared || state.composers[sessionId] !== undefined) return;
       setComposer(sessionId, {});
+      const key = keyFor(`${DRAFT_KEY_PREFIX}${sessionId}`);
+      usedKeys.add(key);
       void storage
-        .get(`${DRAFT_KEY_PREFIX}${sessionId}`)
+        .get(key)
         .then((draft) => {
-          if (!draft || disposed || typedBeforeLoad.has(sessionId) || composerOf(sessionId).draft !== '') return;
+          if (!draft || disposed || localCleared || typedBeforeLoad.has(sessionId) || composerOf(sessionId).draft !== '') return;
           setComposer(sessionId, { draft });
         })
         .catch(() => {});
     },
 
     setDraft(sessionId, text) {
+      if (localCleared) return;
       typedBeforeLoad.add(sessionId);
       setComposer(sessionId, { draft: text });
       const t = draftTimers.get(sessionId);
@@ -402,43 +448,78 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
       );
     },
 
+    clearLocal() {
+      if (clearingLocal) return clearingLocal;
+      localCleared = true;
+      for (const timer of draftTimers.values()) clearTimeout(timer);
+      draftTimers.clear();
+      typedBeforeLoad.clear();
+      for (const id of uploads.keys()) dropUpload(id);
+      patch({ currentSessionId: undefined, composers: {} });
+      clearingLocal = Promise.all(pendingWrites.values()).then(async () => {
+        if (storage.clear) {
+          await storage.clear(storagePrefix);
+          // Earlier releases could leave these keys on a shared device without an account ID.
+          if (userId) await Promise.all([storage.clear(LAST_SESSION_KEY), storage.clear(DRAFT_KEY_PREFIX)]);
+        } else {
+          await Promise.all([...usedKeys].map((key) => storage.set(key, '')));
+        }
+      }).finally(() => { clearingLocal = undefined; });
+      return clearingLocal;
+    },
+
     async addFiles(sessionId, refs) {
-      const room = MAX_RUN_ATTACHMENTS - composerOf(sessionId).attachments.length;
+      if (disposed || localCleared) return;
+      const available = () => MAX_RUN_ATTACHMENTS - composerOf(sessionId).attachments.filter((a) => a.status !== 'error').length;
+      const room = available();
+      const tooMany = new UncageClientError({
+        code: 'too_many_attachments',
+        message: `A run takes at most ${MAX_RUN_ATTACHMENTS} attachments.`,
+        terminal: true,
+      });
+      const attachmentError = (localId: string, name: string, error: UncageClientError): ComposerAttachment => ({ localId, name, status: 'error', error });
       const prepared = await Promise.all(
         refs.map(async (ref, i) => {
           const localId = `att_${now()}_${++localSeq}`;
-          if (i >= room) {
-            const name = (ref as { name?: unknown })?.name;
-            const error = new UncageClientError({
-              code: 'too_many_attachments',
-              message: `A run takes at most ${MAX_RUN_ATTACHMENTS} attachments.`,
-              terminal: true,
-            });
-            return { att: { localId, name: typeof name === 'string' ? name : 'file', status: 'error', error } as ComposerAttachment };
-          }
+          const inputName = (ref as { name?: unknown })?.name;
+          const name = typeof inputName === 'string' ? inputName : 'file';
+          if (i >= room) return { att: attachmentError(localId, name, tooMany) };
           try {
-            const file = await files.toUploadable(ref);
-            const preview = files.preview?.(file);
-            const att: ComposerAttachment = { localId, name: file.name, status: 'uploading', ...(preview ? { previewUri: preview.uri } : {}) };
-            return { att, file, ...(preview?.revoke ? { revoke: preview.revoke } : {}) };
+            return { localId, file: await files.toUploadable(ref) };
           } catch (err) {
-            const name = (ref as { name?: unknown } | null)?.name;
-            return { att: { localId, name: typeof name === 'string' ? name : 'file', status: 'error', error: toError(err) } as ComposerAttachment };
+            return { att: attachmentError(localId, name, toError(err)) };
           }
         }),
       );
-      if (disposed) return;
-      setComposer(sessionId, { attachments: [...composerOf(sessionId).attachments, ...prepared.map((p) => p.att)] });
-      for (const p of prepared) if ('file' in p && p.file) startUpload(sessionId, p.att.localId, p.file, p.revoke);
+      if (disposed || localCleared) return;
+      // Other picks may have finished while the adapters were preparing these files.
+      let remaining = available();
+      const accepted: Array<{ localId: string; file: Uploadable; revoke?: () => void }> = [];
+      const attachments = prepared.map(({ att, localId, file }): ComposerAttachment => {
+        if (att) return att;
+        if (remaining <= 0) return attachmentError(localId, file.name, tooMany);
+        try {
+          const preview = files.preview?.(file);
+          remaining--;
+          accepted.push({ localId, file, ...(preview?.revoke ? { revoke: preview.revoke } : {}) });
+          return { localId, name: file.name, status: 'uploading', ...(preview ? { previewUri: preview.uri } : {}) };
+        } catch (err) {
+          return attachmentError(localId, file.name, toError(err));
+        }
+      });
+      setComposer(sessionId, { attachments: [...composerOf(sessionId).attachments, ...attachments] });
+      for (const { localId, file, revoke } of accepted) startUpload(sessionId, localId, file, revoke);
     },
 
     removeAttachment(sessionId, localId) {
+      if (localCleared) return;
       dropUpload(localId);
       const c = composerOf(sessionId);
       setComposer(sessionId, { attachments: c.attachments.filter((a) => a.localId !== localId) });
     },
 
     setPermission(sessionId, permission) {
+      if (localCleared) return;
       const { permission: _p, ...rest } = composerOf(sessionId);
       void _p;
       patch({ composers: { ...state.composers, [sessionId]: permission === undefined ? rest : { ...rest, permission } } });
@@ -456,6 +537,7 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
     },
 
     async send(sessionId) {
+      if (localCleared) return false;
       const c = composerOf(sessionId);
       const prompt = c.draft.trim();
       if (!prompt || c.sending || (state.live[sessionId] && activeRun(state.live[sessionId]))) return false;
@@ -473,7 +555,7 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
       // Wait for the uploads of the attachments listed now; a failed one blocks the send.
       const listed = c.attachments.map((a) => a.localId);
       await Promise.all(listed.map((id) => uploads.get(id)?.promise));
-      if (disposed) return false;
+      if (disposed || localCleared) return false;
       const atts = composerOf(sessionId).attachments.filter((a) => listed.includes(a.localId));
       const failed = atts.find((a) => a.status !== 'ready');
       if (failed) {
@@ -492,8 +574,10 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
           ...(ids.length > 0 ? { attachments: ids } : {}),
         });
       } catch (err) {
+        if (localCleared) return false;
         return finish(false, toError(err));
       }
+      if (localCleared) return false;
       for (const id of listed) dropUpload(id);
       const cur = composerOf(sessionId);
       setComposer(sessionId, {
@@ -553,6 +637,7 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
     client,
     getState: () => state,
     subscribe(fn) {
+      listenVisibility();
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
@@ -569,7 +654,7 @@ export function createUncageStore(client: UncageClient, adapters: StoreAdapters 
     dispose() {
       if (disposed) return;
       disposed = true;
-      unlistenVisibility();
+      unlistenVisibility?.();
       for (const w of watches.values()) w.sub.close();
       watches.clear();
       for (const id of [...uploads.keys()]) dropUpload(id);

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { createHub, hashToken, type Hub, type HubStore } from '@uncage/hub';
 import { pgliteHubStore } from '@uncage/hub/node';
 import { SPILL_PREVIEW_BYTES, type HubEvent, type RunContext, type RunInput, type Runtime, type RuntimeEvent, type SpilledField } from '@uncage/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createAgent } from './agent.js';
 import { readAudit } from './audit.js';
 import { unrestrictedGrantGuard, type GrantGuard } from './grants.js';
@@ -344,14 +344,21 @@ describe('SiteLink', () => {
     const th = await startHub();
     th.postStatus = 500;
     const l = link(th, await newHome(), await registryOf(scripted(chatty)), { backoff: { minMs: 50, maxMs: 400 } });
-    await l.start();
-    await th.api('POST', '/sessions', { machineId: 'm1', runtime: 'fake' });
-    await new Promise((r) => setTimeout(r, 2000));
-    const hellos = th.calls.filter((c) => c.endsWith('/agent/hello')).length;
-    // Without backoff growth this is ~60 (one hello per failed post every ~30 ms).
-    expect(hellos).toBeGreaterThan(1);
-    expect(hellos).toBeLessThanOrEqual(20);
-    expect(l.status().outbox.count).toBe(1);
+    // Pin the full-jitter sample so the test measures backoff growth on every run.
+    const jitter = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    try {
+      await l.start();
+      await th.api('POST', '/sessions', { machineId: 'm1', runtime: 'fake' });
+      await new Promise((r) => setTimeout(r, 2000));
+      const hellos = th.calls.filter((c) => c.endsWith('/agent/hello')).length;
+      // Without backoff growth this is ~60 (one hello per failed post every ~30 ms).
+      expect(hellos).toBeGreaterThan(1);
+      expect(hellos).toBeLessThanOrEqual(20);
+      expect(l.status().outbox.count).toBe(1);
+    } finally {
+      await l.stop();
+      jitter.mockRestore();
+    }
   });
 
   it('stop() lets an in-flight startRun settle, then ends it; nothing runs after stop', async () => {

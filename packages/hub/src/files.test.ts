@@ -441,6 +441,24 @@ describe('sweep', () => {
     await expect(hub.sweep({ graceMs: -1 })).rejects.toThrow(/graceMs/);
   });
 
+  it.each(['chunk', 'complete'] as const)('returns 404 when a sweep wins during an external %s write', async (step) => {
+    const blobs = externalBlobs();
+    await reset({ blobs });
+    const { bytes } = await unfinished('race', 5);
+    const putLast = () => agent('PUT', '/agent/files/race/chunks/1', bytes.subarray(FILE_CHUNK_BYTES));
+    if (step === 'complete') expect((await putLast()).status).toBe(204);
+
+    const put = blobs.put;
+    blobs.put = async (data) => {
+      const result = await put(data);
+      expect((await hub.sweep({ now: at(25 * HOUR) })).pendingFiles).toBe(1);
+      return result;
+    };
+    const response = step === 'chunk' ? await putLast() : await agent('POST', '/agent/files/race/complete');
+    expect(response.status).toBe(404);
+    expect(await store.tx((t) => t.fileChunks('race'))).toEqual([]);
+  });
+
   it('a chunk blob still used by another file survives the sweep of a pending file', async () => {
     const old = await unfinished('fold', 2);
     await upload('s1', new Uint8Array(FILE_CHUNK_BYTES).fill(2), { name: 'same.bin' });
@@ -526,6 +544,10 @@ describe('file delete and edge cases', () => {
     const twin2 = (await upload('s1', enc('shared'), { name: 'b.txt' })).json.file!;
     const del = async (id: string, user = 'u1') =>
       (await hub.handle(new Request(`${SITE}/uncage/api/files/${id}`, { method: 'DELETE', headers: { 'x-user': user } })))!.status;
+    const crossOrigin = new Request(`${SITE}/uncage/api/files/${f.id}`, {
+      method: 'DELETE', headers: { 'x-user': 'u1', origin: 'https://other.example' },
+    });
+    expect((await hub.handle(crossOrigin))!.status).toBe(403);
     expect(await del(f.id, 'u2')).toBe(404);
     expect(await (hub.handle(new Request(`${SITE}/uncage/api/files/${f.id}`, { method: 'DELETE' }))).then((r) => r!.status)).toBe(401);
     expect(await del(f.id)).toBe(204);
@@ -535,6 +557,33 @@ describe('file delete and edge cases', () => {
     expect(await del(twin.id)).toBe(204);
     expect(await store.blobs.has(twin2.sha256)).toBe(true);
     expect((await browserGet(`/api/files/${twin2.id}`)).status).toBe(200);
+  });
+
+  it.each([false, true])('session deletion releases unique bytes and preserves shared bytes (external=%s)', async (external) => {
+    const blobs = external ? externalBlobs() : store.blobs;
+    if (external) await reset({ blobs });
+    const unique = (await upload('s1', enc('unique'), { name: 'unique.txt' })).json.file!;
+    const shared = (await upload('s1', enc('shared'), { name: 'shared.txt' })).json.file!;
+    const other = (await upload('s2', enc('shared'), { name: 'shared.txt' })).json.file!;
+    const chunk = enc('first chunk');
+    expect((await agentJson('POST', '/agent/files', {
+      fileId: 'pending', sessionId: 's1', name: 'pending.txt', mediaType: 'text/plain',
+      bytes: FILE_CHUNK_BYTES + 1, sha256: sha(enc('all')), chunks: 2,
+    })).status).toBe(201);
+    expect((await agent('PUT', '/agent/files/pending/chunks/0', chunk)).status).toBe(204);
+
+    const deleted = await hub.handle(new Request(`${SITE}/uncage/api/sessions/s1`, { method: 'DELETE', headers: { 'x-user': 'u1' } }));
+    expect(deleted!.status).toBe(204);
+    expect((await browserGet(`/api/files/${unique.id}`)).status).toBe(404);
+    expect((await browserGet(`/api/files/${other.id}`)).status).toBe(200);
+    expect(await store.tx((t) => t.fileChunks('pending'))).toEqual([]);
+    if (external) {
+      expect(await blobs.has(unique.sha256)).toBe(true);
+      await hub.sweep({ now: new Date(NOW.getTime() + 25 * 3_600_000) });
+    }
+    expect(await blobs.has(unique.sha256)).toBe(false);
+    expect(await blobs.has(sha(chunk))).toBe(false);
+    expect(await blobs.has(shared.sha256)).toBe(true);
   });
 
   it('svg is never served inline, even when asked', async () => {

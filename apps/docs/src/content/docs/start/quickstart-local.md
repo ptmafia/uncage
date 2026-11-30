@@ -1,123 +1,48 @@
 ---
-title: 'Quickstart: Local Mode'
-description: Run Claude Code on the machine that runs your app, behind a local daemon (uncage serve) and a same-origin proxy, with the ready-made chat UI. About 5 minutes.
+title: Local Mode quickstart
+description: Start the built-in browser chat on the computer with your coding agent.
 ---
 
-Local Mode is for apps that run on the **same machine** as the agent: a developer dashboard, an internal tool, a desktop-style app. The daemon `uncage serve` runs Claude Code under that machine’s Claude login; your app reaches it through a same-origin proxy that adds the daemon token on the server.
-
-If your users each have their own computer, use [Connected Mode](/docs/start/quickstart-connected/) instead.
+Local Mode starts a Hub, agent and chat on one computer. Use it to work in a local project or to connect an app running on the same computer.
 
 ## Copy prompt for your coding agent
 
-```text wrap
-Add Uncage Local Mode to this Next.js (App Router) app, following https://uncage-dev.vercel.app/docs/start/quickstart-local.md exactly.
-1. npm i @uncage/server @uncage/react-ui @uncage/cli
-2. Create app/api/uncage/[...path]/route.ts with createUncageHandler from @uncage/server/proxy (runtime 'nodejs', dynamic 'force-dynamic', export GET, POST, PATCH).
-3. Create a page that renders <UncageProvider><AgentChat /></UncageProvider> from @uncage/react-ui inside a full-height container, and import '@uncage/react-ui/styles.css'.
-Do not expose the daemon token to the browser and do not call the daemon from client code directly.
-Verify: run "npx uncage doctor" and report each line; with "npx uncage serve --workspace <this repo>" running in another terminal and the app on http://localhost:3000, curl -s http://localhost:3000/api/uncage/runtimes returns a JSON array that contains "claude".
-```
+> Set up Uncage 1.0 Local Mode for this project using https://uncage-dev.vercel.app/docs/start/quickstart-local.md. Use the built-in chat first. If this project needs its own chat page, follow the repository’s Next.js local proxy example and keep its bearer token on the server. Report the commands run, files changed and verification results.
 
 ## 1. Prerequisites
 
-- macOS, Linux or Windows, and Node.js **22 or newer** (`node -v`). `uncage serve` runs wherever the CLI does; macOS is verified on real devices, Linux and Windows are CI verified and await real-device confirmation.
-- Claude Code installed and signed in: `npm i -g @anthropic-ai/claude-code`, then run `claude` once and type `/login`.
-- A Next.js (App Router) app. Starting fresh: `npx create-next-app@latest my-app` (TypeScript, App Router).
+Install Node.js 22.15 or later and sign in to a supported runtime on this computer.
 
 ## 2. Install
 
-```sh
-npm i @uncage/server @uncage/react-ui @uncage/cli
-```
+Install the 1.0 CLI and run `uncage doctor --sandbox` to check your runtime and sandbox. [Install on your computer](/docs/start/install-on-your-computer/).
 
-## 3. Add two files
+## 3. Choose a workspace
 
-The route handler is a same-origin proxy. It reads the daemon token on the server, so the token never reaches the browser.
-
-```ts title="app/api/uncage/[...path]/route.ts"
-import { createUncageHandler } from '@uncage/server/proxy';
-
-export const runtime = 'nodejs';
-export const dynamic = 'force-dynamic';
-export const { GET, POST, PATCH } = createUncageHandler();
-```
-
-```tsx title="app/page.tsx"
-'use client';
-import { AgentChat, UncageProvider } from '@uncage/react-ui';
-import '@uncage/react-ui/styles.css';
-
-export default function Page() {
-  return (
-    <div style={{ height: '100vh' }}>
-      <UncageProvider>
-        <AgentChat locale="en" />
-      </UncageProvider>
-    </div>
-  );
-}
-```
-
-`locale` is `'en'` (the default) or `'zh-CN'`.
+Use a project folder such as `~/code/my-project`. The workspace is where the runtime runs. Choose a folder narrower than your home directory.
 
 ## 4. Start the daemon
 
-Leave it running in its own terminal:
+Stop a running foreground agent or use `uncage service stop` if the background service is active. Then choose a project folder for the runtime to work in.
 
 ```sh
-npx uncage serve --workspace /absolute/path/to/the/project/the/agent/works/in
+uncage serve --workspace /path/to/project --only-local
 ```
 
-`--workspace` is the folder the agent reads and edits. On first start the daemon creates `~/.uncage/token` (mode 600) and `~/.uncage/data`, then prints:
+The CLI opens a one-time sign-in link on `http://127.0.0.1:7357`. With `--no-open`, open the printed link yourself. Press Enter for a new link or Ctrl+C to finish.
 
-```text
-Uncage listening on http://127.0.0.1:4783 · workspace /…/project · runtimes: claude ✓, codex ✗ (not installed)
-```
-
-Check everything with `npx uncage doctor`. Every line is ✓ or ✗, and every ✗ prints the exact `fix:` command. Codex showing “not installed” is fine; it is optional.
+Select an available runtime and send a prompt about your workspace. The chat shows streamed replies and pauses for approvals when the runtime requires them. Keep the command running while you use the chat.
 
 ## 5. Run your app
 
+For your own local web UI, start the Hub with a token.
+
 ```sh
-npm run dev
+uncage serve --workspace /path/to/project --only-local --print-token --no-open
 ```
 
-Open `http://localhost:3000`, pick **Claude Code**, and ask something like “Scan this repo and run the tests”.
-
-- Commands and file edits show an approval card: **Allow once** / **Deny**.
-- **Stop** cancels the run and kills its processes.
-- Refresh any time: `<AgentChat>` keeps the open conversation in `?session=<id>`, so history and pending approvals come back.
-
-## How it fits together
-
-```mermaid
-flowchart LR
-  B["Browser<br/>AgentChat"] -- "/api/uncage/*<br/>same origin" --> P["Your app's server<br/>createUncageHandler"]
-  P -- "Bearer token<br/>127.0.0.1:4783" --> D["uncage serve<br/>daemon"]
-  D --> C["Claude Code<br/>this machine's login"]
-```
-
-The browser talks only to your app. Your app’s server forwards to the daemon on `127.0.0.1:4783` with the token. The daemon runs Claude Code on the same machine. It is not a multi-tenant cloud service: don’t expose it to the internet or share one Claude login among many users.
-
-## Other frameworks
-
-- **Fetch-style servers** (Remix / React Router, SvelteKit, Hono, Bun): `createUncageHandler()` returns standard `(Request) => Promise<Response>` handlers. Mount them under `/api/uncage/*` (or pass `basePath`).
-- **Express, Connect, Fastify, `node:http`**: use `createUncageNodeHandler()` from `@uncage/server/proxy`, mounted before any body parser:
-
-```ts title="server.ts (Express)"
-import express from 'express';
-import { createUncageNodeHandler } from '@uncage/server/proxy';
-
-const app = express();
-app.use('/api/uncage', createUncageNodeHandler()); // before express.json() and compression()
-app.listen(3000);
-```
-
-- **A Vite or webpack SPA with a separate backend**: keep the browser’s `Host` in the dev proxy (`changeOrigin: false`). With `changeOrigin: true` every POST gets 403 `forbidden_origin`, because the proxy compares `Origin` with the rewritten `Host`.
-
-[Local Mode in depth](/docs/reference/local-mode/) covers the composer, attachments, configuration (`uncage.config.yaml`) and the Local Mode security model. The [CLI reference](/docs/reference/cli/) lists every flag.
+Use the printed `UNCAGE_TOKEN` in your app’s server environment. Forward `/uncage/*` to `http://127.0.0.1:7357/uncage` with that token in the server’s `Authorization: Bearer` header. Bind your app to loopback, check Host and Origin, and keep the token out of browser code. Follow the [Next.js proxy example](https://github.com/ptmafia/uncage/tree/main/examples/nextjs-default-chat) or the [headless React example](https://github.com/ptmafia/uncage/tree/main/examples/react-headless-chat).
 
 ## Next
 
-- [Custom UI with hooks](/docs/guides/custom-ui/): build your own chat with `@uncage/react`.
-- [Troubleshooting](/docs/reference/troubleshooting/): `forbidden_origin`, ports, sign-in.
+See the [Local Mode reference](/docs/reference/local-mode/) for workspace and permission options. Use the [Connected Mode quickstart](/docs/start/quickstart-connected/) when each user brings their own computer to your site.

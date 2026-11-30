@@ -33,13 +33,23 @@ export function toMarkdownLinks(body: string): string {
 
 /** MDX pages (imports, `<Image>`, components) become plain markdown: screenshots turn into their alt text. */
 export function stripMdx(body: string): string {
+  // Transform prose separately so TypeScript imports and JSX in runnable examples survive.
+  let offset = 0;
+  let output = '';
+  for (const fence of body.matchAll(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm)) {
+    output += stripMdxProse(body.slice(offset, fence.index)) + fence[0];
+    offset = fence.index + fence[0].length;
+  }
+  return (output + stripMdxProse(body.slice(offset))).replace(/^\n+/, '');
+}
+
+function stripMdxProse(body: string): string {
   return body
     .replace(/^import\s+(?:[^'"\n]*?\sfrom\s+)?['"][^'"\n]+['"];?[ \t]*\n?/gm, '') // side-effect imports and single-line imports
     .replace(/^import\s[^'"]*?\sfrom\s+['"][^'"\n]+['"];?[ \t]*\n?/gm, '') // multi-line imports
     .replace(/<Image\b[^>]*?\balt=(?:"([^"]*)"|'([^']*)'|\{\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`)\s*\})[^>]*?\/>/gs, (_m, ...g) => `*(Screenshot: ${g.slice(0, 5).find((x) => x) ?? ''})*`)
     .replace(/^[ \t]*<[A-Z][\w.]*(?:\s[^>]*)?\/>[ \t]*$\n?/gms, '') // self-closing components, with props
-    .replace(/\n{3,}/g, '\n\n')
-    .replace(/^\n+/, '');
+    .replace(/\n{3,}/g, '\n\n');
 }
 
 export function toMarkdown(entry: DocsEntry): string {

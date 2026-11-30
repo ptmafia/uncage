@@ -179,10 +179,12 @@ export function registerPairingRoutes(router: Router, deps: PairingDeps, authed:
     authed(async (_ctx, userId) => {
       const ticket = `${TICKET_PREFIX}${randomSecret()}`;
       const ticketHash = await hashToken(ticket);
-      const expiresAt = new Date(deps.now().getTime() + TICKET_TTL_MS).toISOString();
+      const issuedAt = deps.now();
+      const expiresAt = new Date(issuedAt.getTime() + TICKET_TTL_MS).toISOString();
       await store.tx((t) => t.insertTicket({ ticketHash, userId, expiresAt }));
       return json(200, {
         ticket,
+        issuedAt: issuedAt.toISOString(),
         expiresAt,
         command: `uncage connect ${deps.publicOrigin} --ticket ${ticket}`,
         warning: TICKET_WARNING,

@@ -17,8 +17,7 @@ PUBLIC_URL = "http://localhost:8787"
 [[hyperdrive]]
 binding = "HYPERDRIVE"
 id = "00000000000000000000000000000000"
-localConnectionString = "postgres://uncage:uncage@127.0.0.1:5432/uncage"
+localConnectionString = "postgres://uncage:uncage@127.0.0.1:55433/uncage"
 
-# Secrets (not in this file): DEMO_SECRET (>= 32 bytes) and optionally CRON_SECRET.
-#   wrangler secret put DEMO_SECRET
-# For wrangler dev, put them in .dev.vars (see .dev.vars.example).
+[triggers]
+crons = ["0 * * * *"]

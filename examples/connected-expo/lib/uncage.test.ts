@@ -169,6 +169,37 @@ describe('store wiring', () => {
     store.dispose();
   });
 
+  it('restores an account draft across stores and clears it on sign-out without touching another account', async () => {
+    const app = fakeAppState();
+    const kv = memoryStore({ 'uncage.alice.uncage_lastSession': 'ses_legacy', 'uncage.alice.uncage_draft_ses_old': 'old draft' });
+    const fetch = vi.fn<FetchFn>(async () => new Response('{}'));
+    const client = createAppClient({ siteUrl: 'https://s.example', getToken: async () => 'uat', streamFetch: fetch as unknown as typeof globalThis.fetch, plainFetch: fetch as unknown as typeof globalThis.fetch });
+    const open = (userId: string) => createUncageStore(client, appAdapters({ appState: app.appState, store: kv, userId }), { userId });
+    const alice = open('alice');
+    const bob = open('bob');
+    await alice.ready;
+    expect(alice.getState().currentSessionId).toBe('ses_legacy');
+    alice.actions.setDraft('ses_current', 'private draft');
+    bob.actions.setDraft('ses_current', 'another draft');
+    await Promise.all([alice.flushDrafts(), bob.flushDrafts()]);
+    alice.dispose();
+    const restarted = open('alice');
+    await restarted.ready;
+    restarted.actions.loadDraft('ses_current');
+    await vi.waitFor(() => expect(restarted.getState().composers.ses_current?.draft).toBe('private draft'));
+    await restarted.actions.clearLocal();
+    restarted.dispose();
+    const after = open('alice');
+    await after.ready;
+    expect(after.getState().currentSessionId).toBeUndefined();
+    const reloaded = secureStoreStorage(kv, 'alice');
+    expect(await reloaded.get('uncage:user:alice:draft:ses_current')).toBeNull();
+    expect(await reloaded.get('uncage:user:alice:draft:ses_old')).toBeNull();
+    expect(await secureStoreStorage(kv, 'bob').get('uncage:user:bob:draft:ses_current')).toBe('another draft');
+    after.dispose();
+    bob.dispose();
+  });
+
   it('keeps the last session and drafts in SecureStore, namespaced per user with valid keys', async () => {
     const kv = memoryStore();
     const alice = secureStoreStorage(kv, 'alice@example.com');

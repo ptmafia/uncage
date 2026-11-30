@@ -151,8 +151,8 @@ const en = {
         ? 'No speech was detected.'
         : `Voice input stopped (${code}).`,
   // Running sessions
-  runningCount: (n: number) => `${n} running`,
-  runningSessions: 'Running sessions',
+  runningCount: (n: number) => `${n} running from this visit`,
+  runningSessions: 'Running sessions from this visit',
   waitingState: 'Waiting for you',
   // Run status
   running: 'Running',
@@ -253,11 +253,12 @@ const en = {
   machineOnline: 'Online',
   machineOffline: (ago: string) => `Offline · seen ${ago}`,
   machineAwaiting: 'Not connected yet',
-  machineStatus: (name: string, online: boolean) => `Computer: ${name} (${online ? 'online' : 'offline'})`,
+  machineStatus: (name: string, online: boolean, awaitingAgent?: boolean) => `Computer: ${name} (${online ? 'online' : awaitingAgent ? 'Not connected yet' : 'offline'})`,
   connectAnother: 'Connect another computer…',
   osName: (os: string) => ({ darwin: 'macOS', linux: 'Linux', win32: 'Windows' } as Record<string, string>)[os] ?? os,
   computerOffline: 'Your computer is offline. Waiting for it to reconnect…',
   noComputer: 'Connect your computer to start.',
+  sessionCreating: 'Creating your session…',
   // Errors (by `UncageClientError.code`; unknown codes show the server message)
   errors: {
     unauthorized: 'You are signed out. Sign in again and reload.',
@@ -357,8 +358,8 @@ const zhCN: Strings = {
       : code === 'no-speech'
         ? '没有听到声音。'
         : `语音输入已停止（${code}）。`,
-  runningCount: (n: number) => `${n} 个运行中`,
-  runningSessions: '运行中的会话',
+  runningCount: (n: number) => `${n} 个本次访问的会话正在运行`,
+  runningSessions: '本次访问中正在运行的会话',
   waitingState: '等你处理',
   running: '运行中',
   queued: '正在启动',
@@ -391,7 +392,7 @@ const zhCN: Strings = {
   machinePicker: '选择电脑',
   machineOnline: '在线',
   machineOffline: (ago: string) => `离线 · ${ago}在线`,
-  machineStatus: (name: string, online: boolean) => `电脑：${name}（${online ? '在线' : '离线'}）`,
+  machineStatus: (name: string, online: boolean, awaitingAgent?: boolean) => `电脑：${name}（${online ? '在线' : awaitingAgent ? '尚未连接' : '离线'}）`,
   connectAnother: '连接另一台电脑…',
   computerOffline: '你的电脑离线了，等待重新连接…',
   noComputer: '先连接你的电脑再开始。',

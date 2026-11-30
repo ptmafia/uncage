@@ -33,10 +33,12 @@ import type { BrowserAuth, HubUser } from './pairing.js';
 import type { HubLogger } from './logger.js';
 import { eventStream } from './sse.js';
 import { isTerminalRunState, type HubStore, type HubTx, type MachineRecord, type RunRecord, type SessionRecord } from './store/types.js';
+import { releaseBlobs } from './sweep.js';
 import type { SiteTool } from './tools.js';
 
 export type BrowserApiDeps = {
   store: HubStore;
+  externalBlobs?: boolean;
   /** Origin of the site's `publicUrl`; a browser POST with another `Origin` is refused (CSRF). */
   publicOrigin: string;
   /** Extra exact origins allowed past the CSRF guard (`createHub({ trustedOrigins })`). */
@@ -173,8 +175,8 @@ async function attachmentRefs(t: HubTx, sessionId: string, ids: string[]): Promi
 }
 
 /** The user's session, else 404 (another user's session is indistinguishable from a missing one). */
-export async function ownSession(t: HubTx, userId: string, sessionId: string): Promise<SessionRecord> {
-  const s = await t.getSession(sessionId);
+export async function ownSession(t: HubTx, userId: string, sessionId: string, options?: { forUpdate?: boolean }): Promise<SessionRecord> {
+  const s = await t.getSession(sessionId, options);
   if (!s || s.userId !== userId) throw notFound('Session');
   return s;
 }
@@ -266,6 +268,9 @@ export function browserAuth(
     if (ctx.req.method === 'POST') {
       const refused = refusal(ctx.req, publicOrigin, trusted);
       if (refused) return refused;
+    } else if (ctx.req.method !== 'GET' && ctx.req.method !== 'HEAD' &&
+        !originAllowed(ctx.req.headers.get('origin'), publicOrigin, trusted)) {
+      return errorResponse(403, { code: 'unauthorized', message: 'Cross-origin request refused' });
     }
     const user = await getUser(ctx.req);
     if (!user) return errorResponse(401, { code: 'unauthorized', message: 'Sign in required' });
@@ -295,7 +300,7 @@ function machineView(m: MachineRecord, nowMs: number): MachineView {
 /**
  * Registers the browser API (all routes need `getUser`):
  * `GET /api/machines`, `POST /api/machines/:id/revoke`, `POST|GET /api/sessions`, `POST /api/sessions/:id/runs`,
- * `POST /api/sessions/:id/settings`, `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`,
+ * `DELETE /api/sessions/:id`, `POST /api/sessions/:id/settings`, `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`,
  * `GET /api/sessions/:id/events` (SSE or JSON long-poll, `wait=` seconds), `GET /api/site`.
  *
  * Lock order in every transaction: the machine row (taken by `appendCommand`) before any session
@@ -406,6 +411,31 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
   );
 
   router.add(
+    'DELETE',
+    '/api/sessions/:id',
+    authed(async ({ params }, userId) => {
+      const deleted = await store.tx(async (t) => {
+        const found = await ownSession(t, userId, params.id!);
+        await t.lockMachine(found.machineId);
+        const session = await ownSession(t, userId, found.id, { forUpdate: true });
+        const active = await t.activeRun(session.id);
+        if (active) {
+          throw new HubHttpError(409, {
+            code: 'session_busy',
+            message: `Session ${session.id} has an active run. Cancel it and wait for it to end before deleting the session.`,
+            details: { runId: active.id },
+          });
+        }
+        const hashes = await t.deleteSession(session);
+        await releaseBlobs(t, hashes, deps.externalBlobs ?? false, nowIso());
+        return session;
+      });
+      await publishHints(bus, [{ log: { kind: 'session', id: deleted.id }, seq: deleted.lastSeq }], logger);
+      return new Response(null, { status: 204 });
+    }),
+  );
+
+  router.add(
     'POST',
     '/api/sessions/:id/runs',
     authed(async ({ req, params }, userId) => {
@@ -425,7 +455,10 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
       const at = nowIso();
       const runId = randomId('run_');
       const { run, hints } = await store.tx(async (t) => {
-        const session = await ownSession(t, userId, params.id!);
+        const found = await ownSession(t, userId, params.id!);
+        const machine = await t.lockMachine(found.machineId);
+        if (!machine) throw notFound('Session');
+        const session = await ownSession(t, userId, found.id);
         // Plain reads (no locks): only ready files of this session may be attached.
         const attachments = await attachmentRefs(t, session.id, attachmentIds);
         // Lock order: machine row first (appendCommand), then the run. The command id makes the
@@ -458,10 +491,8 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         }
         // A new run (checked after the replay branch, so a retry of an active run still gets it).
         // Each refusal throws and rolls back the command appended above.
-        // Session status and machine are re-read under the lock (ingest settles them while holding it).
-        const machine = await t.getMachine(session.machineId);
-        if (!machine || machine.revokedAt) throw notFound('Session');
-        const status = (await t.getSession(session.id))!.status;
+        if (machine.revokedAt) throw notFound('Session');
+        const status = session.status;
         if (status !== 'ready') {
           throw new HubHttpError(409, { code: 'invalid_request', message: `Session ${session.id} is ${status}, not ready` });
         }
@@ -508,7 +539,7 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         // Lock order: the machine row first, then the session row (updateSession / appendEvent).
         const machine = await t.lockMachine(found.machineId);
         if (!machine || machine.revokedAt) throw notFound('Session');
-        const current = (await t.getSession(found.id))!;
+        const current = await ownSession(t, userId, found.id);
         checkSettings(machine, current.runtime, body.settings);
         // Only the keys runtimes read are kept: anything else (from a newer client, or a hand-made
         // request) is dropped, never stored or replayed to the agent (I5: tolerated, not an error).
@@ -572,16 +603,16 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         if (!found) throw notFound('Run');
         const session = await t.getSession(found.sessionId);
         if (!session || session.userId !== userId) throw notFound('Run');
-        // Lock the machine row (appendCommand) before judging the run: report ingest moves runs
-        // only while holding that lock, so the state read below is current. A refusal rolls the
-        // command back with the transaction.
+        // Ingest and session deletion take this lock before modifying runs.
+        const machine = await t.lockMachine(session.machineId);
+        const run = await t.getRun(found.id);
+        if (!machine || !run) throw notFound('Run');
         const cmd = await t.appendCommand(session.machineId, {
           id: `cancel:${found.id}`,
           op: 'cancelRun',
           args: { runId: found.id },
           at,
         });
-        const run = (await t.getRun(found.id))!;
         if (isTerminalRunState(run.state)) {
           throw new HubHttpError(409, { code: 'run_not_active', message: `Run ${run.id} is already ${run.state}` });
         }
@@ -590,7 +621,6 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
         // A queued run has not started: it ends here, so the session is free at once. The agent still
         // gets cancelRun; a run.started it reports later is refused (the run is terminal).
         await t.transitionRun(run.id, ['queued'], 'cancelled', at);
-        const machine = (await t.getMachine(session.machineId))!;
         const ev = await t.appendEvent({
           sessionId: session.id,
           runId: run.id,
@@ -648,7 +678,10 @@ export function registerBrowserRoutes(router: Router, deps: BrowserApiDeps): voi
       const wait = parseWait(url.searchParams.get('wait'));
       const log = { kind: 'session', id: session.id } as const;
       const signal = deps.closeSignal ? AbortSignal.any([req.signal, deps.closeSignal]) : req.signal;
-      const read = (a: number): Promise<HubEvent[]> => store.tx((t) => t.readEvents(session.id, a, EVENT_BATCH));
+      const read = (a: number): Promise<HubEvent[]> => store.tx(async (t) => {
+        await ownSession(t, userId, session.id);
+        return t.readEvents(session.id, a, EVENT_BATCH);
+      });
 
       if ((req.headers.get('accept') ?? '').includes('text/event-stream')) {
         const body = eventStream({

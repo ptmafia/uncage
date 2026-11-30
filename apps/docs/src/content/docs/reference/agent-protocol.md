@@ -3,7 +3,7 @@ title: Agent protocol (1.0)
 description: "The 1.0 protocol between the Uncage agent and the hub: the HTTP endpoints, the WebSocket frames that carry the same bodies, the command and report cursors, grant and revocation endpoints, pairing exchanges, error mapping, close codes and limits."
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). It does not apply to 0.x agents or hubs. The generated typedoc `api/` pages are regenerated in phase 7 of the rebuild; until then the types in `@uncage/protocol` (`api.ts`, `agent-frames.ts`, `manifest.ts`, `pairing.ts`) are the source of truth.
+> For exported types and signatures, see the [generated API reference](/docs/api/hub/).
 
 The agent only makes outbound requests. It authenticates with its machine token (`Authorization: Bearer <token>`). Both transports carry the same bodies: a WebSocket frame is `{ v, t, id?, ...body }` where `body` is exactly the HTTP body of the same operation.
 

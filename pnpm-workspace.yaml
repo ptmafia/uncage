@@ -15,3 +15,8 @@ packages:
   - 'examples/web-chat'
   - 'examples/nextjs-default-chat'
   - 'examples/react-headless-chat'
+  - 'examples/connected-demo'
+  - 'examples/connected-cloudflare'
+  - 'e2e'
+  - 'apps/docs'
+  - 'apps/site'

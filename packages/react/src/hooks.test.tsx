@@ -3,7 +3,7 @@ import { StrictMode, type ReactNode } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { useApprovals, useComposer, useConnection, useMachines, useSession, useSessions } from './hooks.js';
 import { UncageProvider } from './provider.js';
-import { ev, fakeClient, flush, sessionView } from './test-fixtures.js';
+import { ev, fakeClient, fakeVisibility, flush, sessionView } from './test-fixtures.js';
 
 afterEach(cleanup);
 
@@ -43,10 +43,28 @@ describe('hooks', () => {
 
   it('useSession closes the stream on unmount and survives StrictMode', async () => {
     const f = fakeClient();
-    const { unmount } = renderHook(() => useSession('ses_1'), { wrapper: wrap(f.client, true) });
+    const visibility = fakeVisibility(true);
+    const { unmount } = renderHook(() => useSession('ses_1'), {
+      wrapper: ({ children }) => <StrictMode><UncageProvider client={f.client} adapters={{ visibility: visibility.adapter }}>{children}</UncageProvider></StrictMode>,
+    });
     await waitFor(() => expect(f.open()).toHaveLength(1));
+    expect(visibility.listeners.size).toBe(1);
     unmount();
     expect(f.open()).toHaveLength(0);
+    expect(visibility.listeners.size).toBe(0);
+  });
+
+  it('useConnection reports paused after the last session watcher is gone', async () => {
+    const f = fakeClient();
+    const { result, rerender } = renderHook(({ watch }) => {
+      useSession(watch ? 'ses_1' : undefined);
+      return useConnection('ses_1');
+    }, { initialProps: { watch: true }, wrapper: wrap(f.client) });
+    await waitFor(() => expect(f.open()).toHaveLength(1));
+    act(() => f.open()[0]!.state('live'));
+    await waitFor(() => expect(result.current.state).toBe('live'));
+    rerender({ watch: false });
+    await waitFor(() => expect(result.current.state).toBe('paused'));
   });
 
   it('useComposer: send, settings, permissions capped by the site, runtime models', async () => {

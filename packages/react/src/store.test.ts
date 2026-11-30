@@ -26,12 +26,14 @@ describe('session subscriptions', () => {
     const a = store.actions.watchSession('ses_1');
     const b = store.actions.watchSession('ses_1');
     expect(f.client.subscribe).toHaveBeenCalledTimes(1);
+    f.subs[0]!.state('live');
     f.subs[0]!.push(ev(1, 'message.delta', { messageId: 'm', chunkIndex: 0, text: 'a' }), ev(2, 'message.delta', { messageId: 'm', chunkIndex: 1, text: 'b' }));
     a();
     expect(f.subs[0]!.closed).toBe(false);
     b();
     b(); // idempotent
     expect(f.subs[0]!.closed).toBe(true);
+    expect(store.getState().live.ses_1!.connection).toBe('paused');
     store.actions.watchSession('ses_1');
     expect(f.client.subscribe).toHaveBeenLastCalledWith('ses_1', expect.anything(), { after: 2 });
   });
@@ -90,6 +92,38 @@ describe('session subscriptions', () => {
 });
 
 describe('composer', () => {
+  it('caps the total attachments when file pickers resolve concurrently', async () => {
+    const f = fakeClient();
+    const store = createUncageStore(f.client);
+    const first = Array.from({ length: 15 }, (_, i) => file(`first${i}.txt`));
+    const second = Array.from({ length: 15 }, (_, i) => file(`second${i}.txt`));
+    await Promise.all([store.actions.addFiles('ses_1', first), store.actions.addFiles('ses_1', second)]);
+    const attachments = store.getState().composers.ses_1!.attachments;
+    expect(attachments.filter((a) => a.status === 'ready')).toHaveLength(20);
+    expect(attachments.filter((a) => a.error?.code === 'too_many_attachments')).toHaveLength(10);
+    expect(f.client.uploadFile).toHaveBeenCalledTimes(20);
+  });
+
+  it('frees previews when disposed during file preparation', async () => {
+    const f = fakeClient();
+    const slow = deferred<File>();
+    const urls = new Set<string>();
+    const store = createUncageStore(f.client, { files: {
+      toUploadable: async (ref) => ref instanceof File ? ref : slow.promise,
+      preview: (prepared) => {
+        urls.add(prepared.name);
+        return { uri: prepared.name, revoke: () => void urls.delete(prepared.name) };
+      },
+    } });
+    const pending = store.actions.addFiles('ses_1', [file('first'), 'slow']);
+    await flush();
+    store.dispose();
+    slow.resolve(file('second'));
+    await pending;
+    expect([...urls]).toEqual([]);
+    expect(f.client.uploadFile).not.toHaveBeenCalled();
+  });
+
   it('composer send uploads files then starts a run with their ids and the chosen permission', async () => {
     const f = fakeClient();
     const uploads = [deferred<ReturnType<typeof fileView>>(), deferred<ReturnType<typeof fileView>>()];
@@ -237,10 +271,14 @@ describe('approvals', () => {
 describe('persistence', () => {
   it('restores the last session id and drafts from storage; saves them back', async () => {
     const storage = memoryStorage();
-    await storage.set(LAST_SESSION_KEY, 'ses_7');
-    await storage.set(`${DRAFT_KEY_PREFIX}ses_7`, 'half a thought');
     const f = fakeClient();
-    const store = createUncageStore(f.client, { storage, now: () => 0 });
+    const saved = createUncageStore(f.client, { storage }, { userId: 'account' });
+    await saved.ready;
+    saved.actions.selectSession('ses_7');
+    saved.actions.setDraft('ses_7', 'half a thought');
+    await saved.flushDrafts();
+    saved.dispose();
+    const store = createUncageStore(f.client, { storage, now: () => 0 }, { userId: 'account' });
     await store.ready;
     expect(store.getState().currentSessionId).toBe('ses_7');
     store.actions.loadDraft('ses_7');
@@ -250,14 +288,48 @@ describe('persistence', () => {
     store.actions.selectSession('ses_8');
     store.actions.setDraft('ses_8', 'new draft');
     await store.flushDrafts();
-    expect(await storage.get(LAST_SESSION_KEY)).toBe('ses_8');
-    expect(await storage.get(`${DRAFT_KEY_PREFIX}ses_8`)).toBe('new draft');
+    expect(await storage.get('uncage:user:account:lastSession')).toBe('ses_8');
+    expect(await storage.get('uncage:user:account:draft:ses_8')).toBe('new draft');
+  });
+
+  it('scopes persistence to each user and clears stored plus pending drafts on sign-out', async () => {
+    const keys = new Map<string, string>([[LAST_SESSION_KEY, 'legacy'], [`${DRAFT_KEY_PREFIX}old`, 'secret']]);
+    const shipping = deferred<void>();
+    const storage = {
+      get: async (key: string) => keys.get(key) ?? null,
+      set: async (key: string, value: string) => {
+        if (key.endsWith('draft:in-flight')) await shipping.promise;
+        keys.set(key, value);
+      },
+      clear: async (prefix: string) => {
+        for (const key of keys.keys()) if (key.startsWith(prefix)) keys.delete(key);
+      },
+    };
+    const f = fakeClient();
+    const a = createUncageStore(f.client, { storage }, { userId: 'a' });
+    const b = createUncageStore(f.client, { storage }, { userId: 'b' });
+    await Promise.all([a.ready, b.ready]);
+    expect(a.getState().currentSessionId).toBeUndefined();
+    a.actions.selectSession('in-flight');
+    a.actions.setDraft('in-flight', 'private');
+    const write = a.flushDrafts();
+    a.actions.setDraft('scheduled', 'also private');
+    b.actions.loadDraft('in-flight');
+    await flush();
+    expect(b.getState().composers['in-flight']!.draft).toBe('');
+    const clear = a.actions.clearLocal();
+    a.dispose();
+    shipping.resolve();
+    await Promise.all([write, clear]);
+    expect(a.getState().composers).toEqual({});
+    expect(a.getState().currentSessionId).toBeUndefined();
+    expect([...keys]).toEqual([]);
   });
 
   it('a draft typed before storage answers is not overwritten', async () => {
     const slow = deferred<string | null>();
     const storage = { get: vi.fn(() => slow.promise), set: vi.fn(async () => undefined) };
-    const store = createUncageStore(fakeClient().client, { storage });
+    const store = createUncageStore(fakeClient().client, { storage }, { userId: 'test' });
     store.actions.loadDraft('ses_1');
     store.actions.setDraft('ses_1', 'typed');
     slow.resolve('stored');
@@ -267,7 +339,7 @@ describe('persistence', () => {
 
   it('a failing storage never breaks the store', async () => {
     const storage = { get: vi.fn(async () => Promise.reject(new Error('denied'))), set: vi.fn(async () => Promise.reject(new Error('full'))) };
-    const store = createUncageStore(fakeClient().client, { storage });
+    const store = createUncageStore(fakeClient().client, { storage }, { userId: 'test' });
     await store.ready;
     store.actions.selectSession('ses_1');
     store.actions.setDraft('ses_1', 'x');
@@ -307,6 +379,28 @@ describe('machines and sessions', () => {
       stop();
       await vi.advanceTimersByTimeAsync(5000);
       expect(f.client.machines).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a dismissed machines error hidden until another failure streak', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fakeClient();
+      const fail = new Error('network unavailable');
+      f.client.machines.mockRejectedValueOnce(fail).mockRejectedValueOnce(fail).mockRejectedValueOnce(fail)
+        .mockResolvedValueOnce([]).mockRejectedValueOnce(fail);
+      const store = createUncageStore(f.client);
+      const stop = store.actions.watchMachines(1000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(store.getState().lastError?.message).toBe(fail.message);
+      store.actions.dismissError();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(store.getState().lastError).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(store.getState().lastError?.message).toBe(fail.message);
+      stop();
     } finally {
       vi.useRealTimers();
     }

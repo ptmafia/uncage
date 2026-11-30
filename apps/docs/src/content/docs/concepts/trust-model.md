@@ -3,9 +3,9 @@ title: Trust model
 description: What a website using Uncage 1.0 can and cannot do on a user's computer, how pairing, the locally confirmed grant, the OS sandbox and the egress proxy enforce it, and the trade-offs a user accepts.
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). For 0.x, which relied on permission modes and a local policy file instead of grants and an OS sandbox, see the 0.x documentation. The zh-cn and ja versions of this page still describe 0.x until they are translated in phase 7 of the rebuild.
+> For earlier versions, see the [0.x documentation archive](/docs/archive/0x/).
 
-Uncage lets a website start work on a user's own computer. That needs a clear answer to "what can the website do there?". In 1.0 the answer is: **exactly what the site declared and the person at that computer accepted, and nothing else.**
+Uncage lets a website start work on a user's own computer. That needs a clear answer to "what can the website do there?". The agent applies the locally confirmed grant, with additional isolation when the operating system supports it. A compromised site can use the grant until you revoke it.
 
 ## The short version
 
@@ -67,4 +67,4 @@ Uncage cannot protect users from a website that misuses their trust, but it give
 - **Ask for the least.** Keep `shell: 'none'`, `maxPermission: 'read'` and an empty `network.allow` unless you need more; every widening asks your users again.
 - **Check ownership in tool handlers.** `ctx.user` is the session owner; use it for every lookup.
 
-The [Security](/docs/reference/security/) reference still describes 0.x; it is rewritten for 1.0 in phase 7.
+See the [Security reference](/docs/reference/security/) for deployment controls.

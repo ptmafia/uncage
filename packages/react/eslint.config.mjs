@@ -11,13 +11,17 @@ export default [
   {
     files: ['src/**/*.{ts,tsx}'],
     ignores: ['src/web/**'],
+    languageOptions: { globals: { self: 'readonly' } },
     rules: {
       'no-restricted-globals': [
         'error',
-        ...DOM_GLOBALS.map((name) => ({
-          name,
-          message: `No DOM globals in @uncage/react: inject a platform adapter, or put web-only code in src/web/.`,
-        })),
+        {
+          checkGlobalObject: true,
+          globals: DOM_GLOBALS.map((name) => ({
+            name,
+            message: `No DOM globals in @uncage/react: inject a platform adapter, or put web-only code in src/web/.`,
+          })),
+        },
       ],
     },
   },

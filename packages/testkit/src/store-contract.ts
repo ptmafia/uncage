@@ -867,6 +867,21 @@ export function hubStoreContract(make: StoreFactory): void {
       expect((await store.tx((t) => t.getFile('f1')))?.state).toBe('ready');
       expect(await store.tx((t) => t.markFileReady('nope'))).toBe(false);
     });
+    it('a sweep locking a file sees the state committed by a concurrent completion', async () => {
+      await seed();
+      await store.tx((t) => t.insertFile(fileFixture()));
+      let ready!: () => void;
+      const updated = new Promise<void>((resolve) => { ready = resolve; });
+      const complete = store.tx(async (t) => {
+        await t.markFileReady('f1');
+        ready();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      await updated;
+      const file = await store.tx((t) => t.getFile('f1', { forUpdate: true }));
+      await complete;
+      expect(file?.state).toBe('ready');
+    });
     it('machine runtimes round-trip as JSON; null clears them', async () => {
       const runtimes: RuntimeView[] = [
         { id: 'claude', available: true, version: '2.1', outerSandbox: 'seatbelt', capabilities: { models: [{ id: 'a', label: 'A' }], nested: { ok: [1, 2] } } as unknown as RuntimeView['capabilities'] },

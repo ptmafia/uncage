@@ -1,4 +1,8 @@
-/** Only same-site relative paths (no `//host`, no scheme): avoids an open redirect after sign-in. */
+const ORIGIN = 'https://demo.invalid';
+
+/** Return a same-site relative path after sign-in. */
 export function safeNext(raw: unknown): string {
-  return typeof raw === 'string' && raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/\\') ? raw : '/';
+  if (typeof raw !== 'string' || !raw.startsWith('/')) return '/';
+  const next = URL.parse(raw, ORIGIN);
+  return next?.origin === ORIGIN && !next.pathname.startsWith('//') ? `${next.pathname}${next.search}${next.hash}` : '/';
 }

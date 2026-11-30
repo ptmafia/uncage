@@ -40,12 +40,14 @@ const hub = createHub({ ...opts, store: await postgresHubStore({ pool }), bus })
 // shutdown: await hub.close(); await bus.close();
 ```
 
+Configure a caller-owned Redis publisher with `enableOfflineQueue: false`, `maxRetriesPerRequest: 0` and a short `commandTimeout` (the URL form uses 1000 ms), so Redis outages do not queue hints or stall database writes.
+
 ## Sweep
 
 `hub.sweep({ graceMs?, now? })` removes, once older than `graceMs` (default 24 h), files whose upload
 never completed (still `pending`) with their chunks, and, with an external `blobs` store (S3), blobs
 no file or chunk names any more; it resolves `{ pendingFiles, orphanBlobs }`. It is safe on several
-nodes at once. `toNodeHandler` runs it every hour on an unref'd timer that stops when the hub closes
+nodes at once. With external storage, choose a grace period longer than the longest upload request. `toNodeHandler` runs it every hour on an unref'd timer that stops when the hub closes
 (`sweepIntervalMs`, or `false` to run it yourself). On serverless, call it from a cron route:
 
 ```ts
@@ -117,13 +119,23 @@ Request and response bodies are exported as Zod schemas and types from `@uncage/
 
 ## Browser API
 
-`GET /api/machines`, `POST /api/machines/:id/revoke`, `POST|GET /api/sessions`,
+`GET /api/machines`, `POST /api/machines/:id/revoke`, `POST|GET /api/sessions`, `DELETE /api/sessions/:id`,
 `POST /api/sessions/:id/runs`, `POST /api/sessions/:id/settings`, `POST /api/sessions/:id/files`,
-`GET /api/files/:id`, `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`,
+`GET|DELETE /api/files/:id`, `POST /api/runs/:id/cancel`, `POST /api/approvals/:id/decision`,
 `GET /api/sessions/:id/events`, `GET /api/site`, and the pairing routes below. Every route calls
 `getUser`; another user's session, file, run, approval or machine is 404, like a missing one. POSTs
 must be `content-type: application/json` (uploads: `x-uncage-upload: 1` instead), and a present
 `Origin` must be the origin of `publicUrl`.
+
+**Delete a session.** `DELETE /api/sessions/:id` returns 204 to the owner and removes the
+session's Hub records, including history, runs, approvals, tool calls and attachments. Queued
+or running work returns 409 `session_busy` with `details.runId`. Cancel the run and wait for
+its terminal state before retrying. Open event streams close and subsequent reads return 404.
+The Hub prunes obsolete commands from the machine's log while preserving the sequence counter and
+previously queued cancellation commands. Work already delivered to the agent follows the usual
+cancellation flow. Site tool handlers that have already started can finish, and the Hub discards
+their results for a deleted session. Runtime-native transcripts, workspace files, and local audit
+records are managed on the agent's machine.
 
 A browser extension's side panel that uses the site's cookie sends its own `Origin`
 (`chrome-extension://<id>`). Allow it explicitly with `createHub({ trustedOrigins:
@@ -144,7 +156,7 @@ that never reported them. `POST /api/sessions/:id/settings { settings: { model?,
 into the session's settings (`null` clears a key), appends `session.updated` and an `updateSettings`
 command, and answers `{ session }`. A `model` outside the runtime's list is refused 400 when the
 agent declared the list authoritative; an `effort` outside a non-empty `efforts` list likewise.
-Without a report the hub accepts and the agent decides. Other keys are kept and passed on, but the
+Without a report the hub accepts and the agent decides. The hub ignores unknown settings keys. The
 merged settings are at most 16 KiB of JSON (413 `invalid_request` otherwise; clear keys with `null`).
 
 ### Files and attachments
@@ -188,7 +200,7 @@ Limits you own today:
 
 - **Quota and rate limits.** The hub has no per-user file quota. Rate limit or quota
   `POST /api/sessions/:id/files` and the `/agent/files` routes at your edge. Files are kept until
-  deleted (`DELETE /api/files/:id`); pending uploads go with the sweep.
+  deleted individually or with their session. The sweep also removes expired pending uploads.
 - **Memory.** A browser upload is buffered whole (up to `maxFileBytes`), and `complete` holds the
   chunks plus their concatenation (about twice that; Web Crypto has no incremental SHA-256). On Cloudflare Workers (128 MB per isolate) set
   `maxFileBytes` to 8 MiB or less.
@@ -290,7 +302,7 @@ Store push tokens unique by token: when a device registers a token another user 
 has, move it (upsert by token). The token belongs to the device, so a sign-out that never reached
 your site would otherwise send the previous user's attentions to whoever signs in next.
 
-With `store` (the hub's `HubStore`), tickets waiting for their receipts are stored in the hub's
+Schedule `pollReceipts` regularly to prune persisted tickets. With `store` (the hub's `HubStore`), tickets waiting for their receipts are stored in the hub's
 database (`<prefix>push_receipts`): a restart or another node still fetches them and removes
 `DeviceNotRegistered` tokens, and nodes polling at once never ask for one ticket twice. Without it they
 live in the pusher's process memory (capped at 10 000, lost on restart), so call `pollReceipts` from

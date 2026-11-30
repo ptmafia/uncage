@@ -4,12 +4,11 @@ import { attachWebSocket, pgliteHubStore, toNodeHandler } from '@uncage/hub/node
 import { getSessionUser } from './lib/auth.ts';
 import { publishPage } from './lib/tools.ts';
 
-const hub = await createHub({
+const hub = createHub({
   publicUrl: 'https://your.site',
   store: await pgliteHubStore({ dataDir: './.uncage-hub' }),
   getUser: getSessionUser, // your existing sign-in
   tools: [publishPage],
-  sessionStorage: 'site', // keep every conversation
 });
 
 const server = createServer(toNodeHandler(hub));

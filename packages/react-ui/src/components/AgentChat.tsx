@@ -34,6 +34,8 @@ export interface AgentChatProps {
   client?: UncageClient;
   /** Platform adapters for the chat's own store (default: `webAdapters()`). */
   adapters?: StoreAdapters;
+  /** Stable account ID for persisting drafts and the last session in the chat's own store. */
+  userId?: string;
   /** Open this session (and follow changes of the prop). */
   sessionId?: string;
   /** Called when the open session changes (`undefined`: a new session is being started). */
@@ -90,17 +92,19 @@ function useStickToBottom(deps: unknown[]) {
 
 const statusOf = (s: StoreState, id: string) => s.live[id]?.session?.status ?? s.sessions.find((x) => x.id === id)?.status;
 
-/** Resolves once the session is `ready` (its computer confirmed it) or `failed`, or `timeout` after `ms`. */
-function waitReady(store: UncageStore, id: string, ms: number): Promise<'ready' | 'failed' | 'timeout'> {
+/** Resolves when the computer answers, the timer expires or the chat closes. */
+function waitReady(store: UncageStore, id: string, ms: number, signal: AbortSignal): Promise<'ready' | 'failed' | 'timeout' | undefined> {
   return new Promise((resolve) => {
     let done = false;
-    const finish = (outcome: 'ready' | 'failed' | 'timeout') => {
+    const finish = (outcome?: 'ready' | 'failed' | 'timeout') => {
       if (done) return;
       done = true;
       unsubscribe();
       clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
       resolve(outcome);
     };
+    const abort = () => finish();
     const check = () => {
       const st = statusOf(store.getState(), id);
       if (st === 'ready') finish('ready');
@@ -108,7 +112,11 @@ function waitReady(store: UncageStore, id: string, ms: number): Promise<'ready' 
     };
     const unsubscribe = store.subscribe(check);
     const timer = setTimeout(() => finish('timeout'), ms);
-    check();
+    if (signal.aborted) abort();
+    else {
+      signal.addEventListener('abort', abort, { once: true });
+      check();
+    }
   });
 }
 
@@ -139,6 +147,12 @@ interface StartRecord {
  */
 function useSessionStarts(timeoutMs: number) {
   const store = useUncageStore();
+  const lifetime = useRef<AbortSignal>(undefined);
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller.signal;
+    return () => controller.abort();
+  }, [store]);
   const [records, setRecords] = useState<Record<string, StartRecord>>({});
   const recordsRef = useRef(records);
   recordsRef.current = records;
@@ -196,16 +210,20 @@ function useSessionStarts(timeoutMs: number) {
   /** Waits for the session, applies the settings and sends; leaves a record when it could not. */
   const proceed = useCallback(
     async (id: string, spec: StartSpec): Promise<boolean> => {
-      if (busy.current.has(id)) return false;
+      const signal = lifetime.current;
+      if (!signal || signal.aborted || busy.current.has(id)) return false;
       busy.current.add(id);
       try {
         update(id, { spec, state: 'waiting' });
-        const outcome = await waitReady(store, id, timeoutMs);
+        const outcome = await waitReady(store, id, timeoutMs, signal);
+        if (!outcome || signal.aborted) return false;
         if (outcome !== 'ready') {
           update(id, { spec, state: outcome });
           return false;
         }
-        if (!(await applySettings(id, spec))) {
+        const settingsApplied = await applySettings(id, spec);
+        if (signal.aborted) return false;
+        if (!settingsApplied) {
           const error = store.getState().lastError;
           update(id, { spec, state: 'settings', ...(error ? { error } : {}) });
           return false;
@@ -216,7 +234,7 @@ function useSessionStarts(timeoutMs: number) {
         if (!composer?.draft.trim()) store.actions.setDraft(id, spec.prompt);
         const sent = await store.actions.send(id);
         // A refused send shows under the composer (composer.error), with the prompt kept in the box.
-        update(id, undefined);
+        if (!signal.aborted) update(id, undefined);
         return sent;
       } finally {
         busy.current.delete(id);
@@ -227,18 +245,21 @@ function useSessionStarts(timeoutMs: number) {
 
   const launch = useCallback(
     async (spec: StartSpec, onCreated?: () => void): Promise<boolean> => {
+      const signal = lifetime.current;
+      if (!signal || signal.aborted) return false;
       let id: string;
       try {
         id = (await store.actions.createSession({ machineId: spec.machineId, runtime: spec.runtimeId })).id;
       } catch {
         return false; // In the store's lastError (the banner shows it); the draft is kept.
       }
+      if (signal.aborted) return false;
       update(id, { spec, state: 'waiting' });
       onCreated?.();
       store.actions.setDraft(id, spec.prompt);
       if (spec.permission) store.actions.setPermission(id, spec.permission);
       if (spec.files.length > 0) await store.actions.addFiles(id, spec.files);
-      return proceed(id, spec);
+      return !signal.aborted && proceed(id, spec);
     },
     [store, update, proceed],
   );
@@ -246,7 +267,8 @@ function useSessionStarts(timeoutMs: number) {
   const retry = useCallback(
     (id: string) => {
       const rec = recordsRef.current[id];
-      if (!rec || busy.current.has(id)) return;
+      const signal = lifetime.current;
+      if (!rec || !signal || signal.aborted || busy.current.has(id)) return;
       if (statusOf(store.getState(), id) === 'failed') {
         // That session cannot start any more: a new one gets the same prompt, files and settings. This
         // one keeps them (and its Retry) until the new session exists and holds them in turn.
@@ -261,7 +283,7 @@ function useSessionStarts(timeoutMs: number) {
           .catch(() => false)
           .finally(() => {
             busy.current.delete(id);
-            if (created) return;
+            if (created || signal.aborted) return;
             const error = store.getState().lastError;
             update(id, { spec: rec.spec, state: 'failed', ...(error ? { error } : {}) });
           });
@@ -301,9 +323,19 @@ function useNewSessionDraft(
   const [permission, setPermission] = useState<RunPermission>();
   const [committing, setCommitting] = useState(false);
   const busy = useRef(false);
+  const mounted = useRef(false);
   const filesRef = useRef(files);
-  filesRef.current = files;
-  useEffect(() => () => filesRef.current.forEach((f) => f.previewUri && URL.revokeObjectURL(f.previewUri)), []);
+  const saveFiles = useCallback((next: DraftFile[]) => {
+    filesRef.current = next;
+    setFiles(next);
+  }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      for (const f of filesRef.current) if (f.previewUri) URL.revokeObjectURL(f.previewUri);
+    };
+  }, []);
 
   // Settings chosen for one runtime do not carry over to another.
   useEffect(() => {
@@ -317,20 +349,19 @@ function useNewSessionDraft(
       setText,
       files,
       addFiles: (picked) =>
-        setFiles((fs) => [
-          ...fs,
+        saveFiles([
+          ...filesRef.current,
           ...picked.map((file) => ({
             localId: `draft_${++draftIds}`,
             file,
             ...(file.type.startsWith('image/') && typeof URL.createObjectURL === 'function' ? { previewUri: URL.createObjectURL(file) } : {}),
           })),
         ]),
-      removeFile: (localId) =>
-        setFiles((fs) => {
-          const gone = fs.find((f) => f.localId === localId);
-          if (gone?.previewUri) URL.revokeObjectURL(gone.previewUri);
-          return fs.filter((f) => f.localId !== localId);
-        }),
+      removeFile: (localId) => {
+        const gone = filesRef.current.find((f) => f.localId === localId);
+        if (gone?.previewUri) URL.revokeObjectURL(gone.previewUri);
+        saveFiles(filesRef.current.filter((f) => f.localId !== localId));
+      },
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
       ...(permission !== undefined ? { permission } : {}),
@@ -344,7 +375,7 @@ function useNewSessionDraft(
         busy.current = true;
         setCommitting(true);
         try {
-          const picked = files;
+          const picked = filesRef.current;
           return await launch(
             {
               prompt,
@@ -358,17 +389,17 @@ function useNewSessionDraft(
             // The session exists: its composer takes the prompt and files, the draft empties.
             () => {
               setText('');
-              setFiles([]);
-              picked.forEach((f) => f.previewUri && URL.revokeObjectURL(f.previewUri));
+              saveFiles([]);
+              for (const f of picked) if (f.previewUri) URL.revokeObjectURL(f.previewUri);
             },
           );
         } finally {
           busy.current = false;
-          setCommitting(false);
+          if (mounted.current) setCommitting(false);
         }
       },
     }),
-    [text, files, model, effort, permission, committing, machineId, runtimeId, launch],
+    [text, files, model, effort, permission, committing, machineId, runtimeId, launch, saveFiles],
   );
 }
 
@@ -534,6 +565,7 @@ const NO_PROMPTS: string[] = [];
 export function AgentChat({
   client,
   adapters,
+  userId,
   sessionId,
   onSessionChange,
   machineId,
@@ -549,7 +581,7 @@ export function AgentChat({
   className,
 }: AgentChatProps): JSX.Element {
   return (
-    <WithStore name="AgentChat" {...(client ? { client } : {})} {...(adapters ? { adapters } : {})}>
+    <WithStore name="AgentChat" {...(client ? { client } : {})} {...(adapters ? { adapters } : {})} {...(userId !== undefined ? { userId } : {})}>
       <UncageUIProvider locale={locale} showTools={showTools} {...(components ? { components } : {})}>
         <ChatLayout
           sidebar={sidebar}

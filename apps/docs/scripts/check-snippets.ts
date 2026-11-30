@@ -12,6 +12,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -86,6 +87,12 @@ function main(): number {
     writeFileSync(target, `${b.code}\n`);
     origin.set(relative(outDir, target), b);
   }
+  // This package export is a stylesheet, so TypeScript needs a declaration in a plain snippet project.
+  const stylesheet = '@uncage/react-ui/styles.css';
+  if (blocks.some((block) => block.code.includes(stylesheet))) {
+    createRequire(import.meta.url).resolve(stylesheet);
+    writeFileSync(join(outDir, 'styles.d.ts'), `declare module '${stylesheet}';\n`);
+  }
   writeFileSync(
     join(outDir, 'tsconfig.json'),
     JSON.stringify(
@@ -114,7 +121,7 @@ function main(): number {
   );
 
   const tsc = join(root, 'node_modules/.bin/tsc');
-  const r = spawnSync(tsc, ['-p', join(outDir, 'tsconfig.json'), '--pretty', 'false'], { encoding: 'utf8' });
+  const r = spawnSync(tsc, ['-p', join(outDir, 'tsconfig.json'), '--pretty', 'false'], { cwd: root, encoding: 'utf8' });
   const output = `${r.stdout ?? ''}${r.stderr ?? ''}`;
   if (r.status === 0) {
     console.log(`check-snippets: ${blocks.length} TypeScript blocks on ${new Set(blocks.map((b) => b.page)).size} pages type-check.`);
@@ -127,7 +134,7 @@ function main(): number {
     .map((l) => {
       const m = /^(.+?)\((\d+),(\d+)\): (.*)$/.exec(l);
       if (!m) return l;
-      const b = origin.get(relative(outDir, resolve(outDir, m[1]!)));
+      const b = origin.get(relative(outDir, resolve(root, m[1]!)));
       if (!b) return l;
       return `${b.page}:${b.line + Number(m[2]) - 1}:${m[3]} (${b.file}): ${m[4]}`;
     });

@@ -187,7 +187,9 @@ export interface HubTx {
   takeTicket(ticketHash: string, now: string): Promise<TicketTake | null>;
 
   insertSession(s: SessionRecord): Promise<void>;
-  getSession(id: string): Promise<SessionRecord | null>;
+  getSession(id: string, options?: { forUpdate?: boolean }): Promise<SessionRecord | null>;
+  /** With the machine and session rows locked: deletes session data and returns file and chunk hashes for release. */
+  deleteSession(session: SessionRecord): Promise<string[]>;
   /** Oldest first. */
   listSessions(userId: string): Promise<SessionRecord[]>;
   updateSession(id: string, patch: SessionPatch): Promise<void>;
@@ -268,7 +270,7 @@ export interface HubTx {
 
   /** Inserts the file unless its id or its (session, idempotency key) exists (then nothing changes). */
   insertFile(f: FileRecord): Promise<'inserted' | 'exists'>;
-  getFile(id: string): Promise<FileRecord | null>;
+  getFile(id: string, options?: { forUpdate?: boolean }): Promise<FileRecord | null>;
   /** `pending` to `ready`, once: returns whether this call moved it (never back, never twice). */
   markFileReady(id: string): Promise<boolean>;
   /** The run's files, oldest first. */

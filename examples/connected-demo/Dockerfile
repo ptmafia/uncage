@@ -24,8 +24,7 @@ RUN mkdir -p /data /repo/examples/connected-demo/.next/cache \
  && chown -R node:node /repo/examples/connected-demo/.next/cache
 
 WORKDIR /repo/examples/connected-demo
-# Per-IP rate limits use the socket address unless you set TRUST_PROXY=1 or CLIENT_IP_HEADER, and
-# only behind a proxy that sets that header (see DEPLOY.md). A bare `docker run` needs neither.
+# The hub uses the socket address unless CLIENT_IP_HEADER names a header set by a trusted proxy.
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3200 \

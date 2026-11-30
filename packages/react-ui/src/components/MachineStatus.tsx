@@ -35,7 +35,7 @@ export function MachineStatus({ selectedId, onSelect, onConnect }: MachineStatus
   return (
     <Popover
       label={t.machinePicker}
-      triggerLabel={t.machineStatus(name, online)}
+      triggerLabel={t.machineStatus(name, online, current?.awaitingAgent)}
       triggerClassName="uc-machine-trigger"
       triggerRef={triggerRef}
       align="end"

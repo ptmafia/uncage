@@ -42,6 +42,14 @@ export function webStorage(storage?: Storage): StorageAdapter {
         // Quota or privacy mode: the draft just isn't kept.
       }
     },
+    async clear(prefix) {
+      const target = pick();
+      if (!target) return;
+      for (let i = target.length - 1; i >= 0; i--) {
+        const key = target.key(i);
+        if (key?.startsWith(prefix)) target.removeItem(key);
+      }
+    },
   };
 }
 

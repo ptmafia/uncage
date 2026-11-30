@@ -4,7 +4,7 @@ import type { JSX } from 'react';
 
 /**
  * The page `uncage serve` opens: the default Uncage chat (the same `<AgentChat>` examples/web-chat
- * uses) over the local hub on this origin. The sign-in cookie `GET /login?token=` set signs every
+ * uses) over the local hub on this origin. The sign-in cookie `GET /login?code=` set signs every
  * call; this computer is already connected, so the chat starts on it.
  */
 const client = createUncageClient({ baseUrl: '/uncage' });

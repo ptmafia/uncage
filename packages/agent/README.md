@@ -9,13 +9,8 @@ machine; the agent only makes outbound requests.
 
 ## Install
 
-Most people never install this package directly: the `uncage` CLI (phase 6 of the rebuild) installs
-and supervises it. The CLI is not back yet on this branch (`design/1.0`), so for now the agent is a
-library you start from your own script or from tests.
-
-```sh
-pnpm add @uncage/agent
-```
+Use the [Uncage CLI](../cli) to pair this computer and supervise the agent. Import
+`@uncage/agent` directly when embedding the agent in another application.
 
 ## Start an agent
 
@@ -137,9 +132,10 @@ Per site `transport` is `auto` (default), `ws` or `http`. Both carry the same bo
 - `http`: `POST /agent/hello`, long-poll `GET /agent/commands?after=`, `POST /agent/reports`.
 - `ws`: one WebSocket at `<base>/agent/ws` (`wss` for https); frames `hello`, `pull`, `reports`.
   The agent pings every third of an idle timeout (75 s) and drops a silent connection.
-- `auto`: tries WebSocket first and falls back to HTTP only when the upgrade is refused with 404,
-  405, 426 or 501 (the server does not offer WebSocket); it tries WebSocket again after 5 minutes.
-  Any other failure (401, 503, network) is retried with backoff on WebSocket.
+- `auto`: tries WebSocket first and falls back to HTTP when the upgrade is refused with 404,
+  405, 426 or 501. If the upgrade connection resets before a response, the agent switches only
+  after a successful HTTP hello. It tries WebSocket again after 5 minutes. Other upgrade failures
+  and drops of an established connection keep WebSocket as the next attempt.
 
 Failures are classified as `unauthorized`, `incompatible`, `gap`, `rejected` or `unavailable`.
 After a network or 5xx error the link reconnects with exponential backoff and full jitter. A

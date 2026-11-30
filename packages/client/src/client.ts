@@ -78,23 +78,26 @@ export interface StartRunOptions {
   idempotencyKey?: string;
 }
 
-export interface UploadOptions {
+export interface RequestOptions {
   signal?: AbortSignal;
+}
+
+export interface UploadOptions extends RequestOptions {
   /** Generated when absent; reused when the client retries. The hub answers a replay with the same file. */
   idempotencyKey?: string;
 }
 
 export interface UncageClient {
   /** The signed-in user's computers (revoked ones excluded). */
-  machines(): Promise<MachineView[]>;
-  revokeMachine(machineId: string): Promise<void>;
-  listSessions(): Promise<SessionView[]>;
-  createSession(r: CreateSessionRequest): Promise<SessionView>;
+  machines(o?: RequestOptions): Promise<MachineView[]>;
+  revokeMachine(machineId: string, o?: RequestOptions): Promise<void>;
+  listSessions(o?: RequestOptions): Promise<SessionView[]>;
+  createSession(r: CreateSessionRequest, o?: RequestOptions): Promise<SessionView>;
   /** Patches settings: a value sets, `null` clears. */
-  updateSettings(sessionId: string, settings: UpdateSettingsRequest['settings']): Promise<SessionView>;
-  startRun(sessionId: string, r: StartRunOptions): Promise<RunView>;
-  cancelRun(runId: string): Promise<RunView>;
-  decide(approvalId: string, decision: 'allow' | 'deny', machineId?: string): Promise<ApprovalView>;
+  updateSettings(sessionId: string, settings: UpdateSettingsRequest['settings'], o?: RequestOptions): Promise<SessionView>;
+  startRun(sessionId: string, r: StartRunOptions, o?: RequestOptions): Promise<RunView>;
+  cancelRun(runId: string, o?: RequestOptions): Promise<RunView>;
+  decide(approvalId: string, decision: 'allow' | 'deny', machineId?: string, o?: RequestOptions): Promise<ApprovalView>;
   /**
    * Uploads a file into the session: a browser `File` (`Blob & { name }`) or a React Native
    * `{ uri, name, type }` reference (read through the global `fetch(uri)`).
@@ -103,12 +106,12 @@ export interface UncageClient {
   /** Download URL of a file (`inline` asks for `content-disposition: inline`). Needs the user's cookie or headers. */
   fileUrl(fileId: string, o?: { inline?: boolean }): string;
   /** The pair page's data for an agent's pairing request (site, manifest, signed-in account). */
-  pairInfo(p: PairApproveRequest): Promise<PairInfoResponse>;
+  pairInfo(p: PairApproveRequest, o?: RequestOptions): Promise<PairInfoResponse>;
   /** Approves pairing; navigate to `redirect` (the agent's loopback callback). */
-  approvePair(p: PairApproveRequest): Promise<PairApproveResponse>;
+  approvePair(p: PairApproveRequest, o?: RequestOptions): Promise<PairApproveResponse>;
   /** A one-time connect ticket for a computer without a browser. */
-  issueTicket(): Promise<TicketIssueResponse>;
-  siteInfo(): Promise<SiteInfoResponse>;
+  issueTicket(o?: RequestOptions): Promise<TicketIssueResponse>;
+  siteInfo(o?: RequestOptions): Promise<SiteInfoResponse>;
   /** Follows a session's event log from `o.after`, resuming by cursor across drops. */
   subscribe(sessionId: string, h: SubscribeHandlers, o?: SubscribeOptions): Subscription;
 }
@@ -122,6 +125,10 @@ export interface UncageClientOptions {
   headers?: () => Record<string, string> | Promise<Record<string, string>>;
   /** Passed to every fetch (default: the platform's, `same-origin` in browsers). */
   credentials?: RequestInit['credentials'];
+  /** Deadline for one-off REST calls, including response decoding. Default 30_000; 0 disables it. */
+  requestTimeoutMs?: number;
+  /** Deadline per file upload attempt. Default 120_000; 0 disables it. */
+  uploadTimeoutMs?: number;
   transport?: Transport;
 }
 
@@ -170,18 +177,12 @@ function linked(parent: AbortSignal): { ctl: AbortController; unlink: () => void
   return { ctl, unlink: () => parent.removeEventListener('abort', onAbort) };
 }
 
-/**
- * `p` raced with `signal`: a fetch that ignores its signal must not hold anything up. A response
- * that still arrives after the abort has its body cancelled so its connection is released.
- */
-const untilAborted = (p: Promise<Response>, signal: AbortSignal): Promise<Response> =>
-  new Promise<Response>((resolve, reject) => {
+/** Races an operation with an abort, optionally cleaning up a value that arrives after the abort. */
+const untilAborted = <T>(p: Promise<T>, signal: AbortSignal, onLate?: (value: T) => void, reason = () => abortReason(signal)): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
     const onAbort = () => {
-      reject(abortReason(signal));
-      p.then(
-        (r) => void r.body?.cancel().catch(() => undefined),
-        () => undefined,
-      );
+      reject(reason());
+      void p.then(onLate, () => undefined);
     };
     if (signal.aborted) return onAbort();
     signal.addEventListener('abort', onAbort, { once: true });
@@ -189,8 +190,36 @@ const untilAborted = (p: Promise<Response>, signal: AbortSignal): Promise<Respon
   });
 
 /** The abort reason of `signal` (`AbortSignal.throwIfAborted` is missing on some React Native versions). */
-const abortReason = (signal: AbortSignal): unknown =>
-  (signal.reason as unknown) ?? Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+const abortReason = (signal: AbortSignal): unknown => {
+  const reason: unknown = signal.reason;
+  return reason === undefined ? Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }) : reason;
+};
+
+function cancelBody(response: Response): Promise<void> | undefined {
+  return response.body?.cancel?.().catch(() => undefined);
+}
+
+async function withDeadline<T>(ms: number, caller: AbortSignal | undefined, operation: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+  if (caller?.aborted) throw abortReason(caller);
+  if (!(ms > 0)) return caller ? untilAborted(operation(caller), caller) : operation();
+
+  const deadline = new AbortController();
+  const signal = caller && typeof globalThis.AbortSignal?.any === 'function' ? AbortSignal.any([caller, deadline.signal]) : deadline.signal;
+  const forwardAbort = () => deadline.abort(caller && abortReason(caller));
+  if (signal === deadline.signal) caller?.addEventListener('abort', forwardAbort, { once: true });
+  let timeout: UncageClientError | undefined;
+  const timer = setTimeout(() => {
+    if (signal.aborted) return;
+    timeout = new UncageClientError({ code: CODES.timeout, message: 'The request did not finish in time', terminal: false });
+    deadline.abort(timeout);
+  }, ms);
+  try {
+    return await untilAborted(operation(signal), signal, undefined, () => timeout ?? abortReason(caller?.aborted ? caller : signal));
+  } finally {
+    clearTimeout(timer);
+    if (signal === deadline.signal) caller?.removeEventListener('abort', forwardAbort);
+  }
+}
 
 const MIME_BY_EXT: Record<string, string> = {
   png: 'image/png',
@@ -309,6 +338,8 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
   const api = `${baseUrl}/api`;
   const rawFetch: typeof fetch = o.fetch ?? ((...args) => globalThis.fetch(...args));
   const transport: Transport = o.transport ?? 'auto';
+  const requestTimeoutMs = o.requestTimeoutMs ?? 30_000;
+  const uploadTimeoutMs = o.uploadTimeoutMs ?? 120_000;
   const enc = encodeURIComponent;
 
   const extraHeaders = async (): Promise<Record<string, string>> => {
@@ -330,17 +361,33 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
     }
   };
 
-  /** A JSON request; POSTs always carry a JSON body (the hub's CSRF guard needs the content type). */
-  async function request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
-    const headers: Record<string, string> = { accept: 'application/json', ...(await extraHeaders()) };
-    const init: RequestInit = { method, headers };
-    if (method === 'POST') {
-      headers['content-type'] = 'application/json';
-      init.body = JSON.stringify(body ?? {});
-    }
-    const res = await send(`${api}${path}`, init);
+  async function respond<T>(path: string, init: RequestInit, decode: (res: Response) => T | Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) throw abortReason(signal);
+    const sent = send(`${api}${path}`, signal ? { ...init, signal } : init);
+    const res = await (signal ? untilAborted(sent, signal, cancelBody) : sent);
     if (!res.ok) throw await toError(res);
-    return res;
+    return decode(res);
+  }
+
+  /** A JSON request; POSTs always carry a JSON body (the hub's CSRF guard needs the content type). */
+  function request<T>(
+    method: 'GET' | 'POST',
+    path: string,
+    decode: (res: Response) => T | Promise<T>,
+    options: RequestOptions & { body?: unknown; retry?: boolean } = {},
+  ): Promise<T> {
+    return withDeadline(requestTimeoutMs, options.signal, (signal) => {
+      const attempt = async () => {
+        const headers: Record<string, string> = { accept: 'application/json', ...(await extraHeaders()) };
+        const init: RequestInit = { method, headers };
+        if (method === 'POST') {
+          headers['content-type'] = 'application/json';
+          init.body = JSON.stringify(options.body ?? {});
+        }
+        return respond(path, init, decode, signal);
+      };
+      return options.retry ? idempotent(attempt, signal) : attempt();
+    });
   }
 
   /** Retries an idempotent POST (same key every time) on a network error or 502/503/504. */
@@ -365,23 +412,26 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
     if (isRNFile(file)) {
       // Read with the global fetch: in Expo that is expo/fetch (file:// URIs; copy content:// files
       // to the cache first) or React Native's fetch.
-      let read: Response;
-      try {
-        read = await globalThis.fetch(file.uri, signal ? { signal } : {});
-      } catch (e) {
-        if (signal?.aborted) throw e;
-        throw networkError(e);
-      }
-      if (!read.ok && read.status !== 0) throw await toError(read);
-      body = await read.blob();
-      if (signal?.aborted) throw abortReason(signal);
+      const uri = file.uri;
+      body = await withDeadline(uploadTimeoutMs, signal, async (readSignal) => {
+        let read: Response;
+        try {
+          const pending = globalThis.fetch(uri, readSignal ? { signal: readSignal } : {});
+          read = await (readSignal ? untilAborted(pending, readSignal, cancelBody) : pending);
+        } catch (e) {
+          if (readSignal?.aborted) throw e;
+          throw networkError(e);
+        }
+        if (!read.ok && read.status !== 0) throw await toError(read);
+        return read.blob();
+      });
       type = file.type || body.type;
     } else {
       body = file;
       type = file.type;
     }
     const key = opts.idempotencyKey ?? randomUUID();
-    return idempotent(async () => {
+    return idempotent(() => withDeadline(uploadTimeoutMs, signal, async (attemptSignal) => {
       const headers: Record<string, string> = {
         accept: 'application/json',
         ...(await extraHeaders()),
@@ -390,12 +440,8 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
         'x-uncage-filename': enc(file.name),
         'idempotency-key': key,
       };
-      const init: RequestInit = { method: 'POST', headers, body };
-      if (signal) init.signal = signal;
-      const res = await send(`${api}/sessions/${enc(sessionId)}/files`, init);
-      if (!res.ok) throw await toError(res);
-      return field<FileView>(res, 'file', isObj);
-    }, signal);
+      return respond(`/sessions/${enc(sessionId)}/files`, { method: 'POST', headers, body }, (res) => field<FileView>(res, 'file', isObj), attemptSignal);
+    }), signal);
   }
 
   function subscribe(sessionId: string, h: SubscribeHandlers, opts: SubscribeOptions = {}): Subscription {
@@ -459,7 +505,7 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
         ctl.abort();
       }, CONNECT_TIMEOUT_MS);
       try {
-        const res = await untilAborted(send(`${url}?after=${cursor}`, { headers, signal: ctl.signal }), ctl.signal);
+        const res = await untilAborted(send(`${url}?after=${cursor}`, { headers, signal: ctl.signal }), ctl.signal, cancelBody);
         clearTimeout(watchdog);
         if (!res.ok) {
           const error = await toError(res);
@@ -523,7 +569,7 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
       }, POLL_WAIT_SECONDS * 1000 + POLL_GRACE_MS);
       const started = Date.now();
       try {
-        const res = await untilAborted(send(`${url}?after=${cursor}&wait=${POLL_WAIT_SECONDS}`, { headers, signal: ctl.signal }), ctl.signal);
+        const res = await untilAborted(send(`${url}?after=${cursor}&wait=${POLL_WAIT_SECONDS}`, { headers, signal: ctl.signal }), ctl.signal, cancelBody);
         if (!res.ok) {
           const error = await toError(res);
           return fatalStatus(res.status) ? { kind: 'fatal', error } : { kind: 'fail', error };
@@ -632,8 +678,6 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
       },
       resume() {
         if (closed || state !== 'paused') return;
-        // A pause is not evidence about the platform: try SSE again unless the caller chose polling.
-        if (transport !== 'poll') mode = 'sse';
         sseFailures = 0;
         start();
       },
@@ -650,30 +694,32 @@ export function createUncageClient(o: UncageClientOptions): UncageClient {
   }
 
   return {
-    machines: async () => field(await request('GET', '/machines'), 'machines', isArr),
-    revokeMachine: async (id) => {
-      const res = await request('POST', `/machines/${enc(id)}/revoke`);
-      await res.body?.cancel().catch(() => undefined);
-    },
-    listSessions: async () => field(await request('GET', '/sessions'), 'sessions', isArr),
-    createSession: async (r) => field(await request('POST', '/sessions', r), 'session', isObj),
-    updateSettings: async (id, settings) => field(await request('POST', `/sessions/${enc(id)}/settings`, { settings }), 'session', isObj),
-    startRun: (id, r) => {
+    machines: (options) => request('GET', '/machines', (res) => field(res, 'machines', isArr), options),
+    revokeMachine: (id, options) => request('POST', `/machines/${enc(id)}/revoke`, cancelBody, options),
+    listSessions: (options) => request('GET', '/sessions', (res) => field(res, 'sessions', isArr), options),
+    createSession: (r, options) => request('POST', '/sessions', (res) => field(res, 'session', isObj), { ...options, body: r }),
+    updateSettings: (id, settings, options) => request('POST', `/sessions/${enc(id)}/settings`, (res) => field(res, 'session', isObj), { ...options, body: { settings } }),
+    startRun: (id, r, options) => {
       const body = { ...r, idempotencyKey: r.idempotencyKey ?? randomUUID() };
-      return idempotent(async () => field(await request('POST', `/sessions/${enc(id)}/runs`, body), 'run', isObj));
+      return request('POST', `/sessions/${enc(id)}/runs`, (res) => field(res, 'run', isObj), { ...options, body, retry: true });
     },
-    cancelRun: async (id) => field(await request('POST', `/runs/${enc(id)}/cancel`), 'run', isObj),
-    decide: async (id, decision, machineId) =>
-      field(await request('POST', `/approvals/${enc(id)}/decision`, machineId !== undefined ? { decision, machineId } : { decision }), 'approval', isObj),
+    cancelRun: (id, options) => request('POST', `/runs/${enc(id)}/cancel`, (res) => field(res, 'run', isObj), options),
+    decide: (id, decision, machineId, options) => request('POST', `/approvals/${enc(id)}/decision`, (res) => field(res, 'approval', isObj), {
+      ...options,
+      body: machineId !== undefined ? { decision, machineId } : { decision },
+    }),
     uploadFile,
     fileUrl: (id, opts) => `${api}/files/${enc(id)}${opts?.inline ? '?inline=1' : ''}`,
-    pairInfo: async (p) => {
+    pairInfo: (p, options) => {
       const q = new URLSearchParams({ challenge: p.challenge, callback: p.callback, state: p.state });
-      return json<PairInfoResponse>(await request('GET', `/pair?${q.toString()}`));
+      return request('GET', `/pair?${q.toString()}`, json<PairInfoResponse>, options);
     },
-    approvePair: async (p) => ({ redirect: await field<string>(await request('POST', '/pair/approve', { challenge: p.challenge, callback: p.callback, state: p.state }), 'redirect', (v) => typeof v === 'string') }),
-    issueTicket: async () => json<TicketIssueResponse>(await request('POST', '/pair/tickets')),
-    siteInfo: async () => json<SiteInfoResponse>(await request('GET', '/site')),
+    approvePair: (p, options) => request('POST', '/pair/approve', async (res) => ({ redirect: await field<string>(res, 'redirect', (v) => typeof v === 'string') }), {
+      ...options,
+      body: { challenge: p.challenge, callback: p.callback, state: p.state },
+    }),
+    issueTicket: (options) => request('POST', '/pair/tickets', json<TicketIssueResponse>, options),
+    siteInfo: (options) => request('GET', '/site', json<SiteInfoResponse>, options),
     subscribe,
   };
 }

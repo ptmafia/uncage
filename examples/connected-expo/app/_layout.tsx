@@ -82,7 +82,7 @@ function Navigation(): JSX.Element {
   );
   if (!signed) return stack;
   return (
-    <UncageProvider key={signed.auth.tokenId} client={signed.client} adapters={signed.adapters}>
+    <UncageProvider key={signed.auth.tokenId} client={signed.client} adapters={signed.adapters} userId={signed.auth.user.id}>
       <NotificationTaps />
       {stack}
     </UncageProvider>

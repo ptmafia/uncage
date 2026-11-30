@@ -82,11 +82,12 @@ export type PairExchangeResponse = {
 
 export const TicketIssueResponseSchema = z.looseObject({
   ticket: z.string(),
+  issuedAt: z.string().optional(),
   expiresAt: z.string(),
   command: z.string(),
   warning: z.string(),
 });
-export type TicketIssueResponse = { ticket: string; expiresAt: string; command: string; warning: string };
+export type TicketIssueResponse = { ticket: string; issuedAt?: string; expiresAt: string; command: string; warning: string };
 
 /** True only for `http://127.0.0.1:<1024-65535>/cb` with no userinfo, query or fragment. */
 export function isLoopbackCallback(url: string): boolean {

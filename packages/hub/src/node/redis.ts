@@ -26,17 +26,24 @@ export type RedisBusOptions = {
   logger?: HubLogger;
 };
 
-type OwnedRedis = RedisLike & { quit(): Promise<unknown>; on(event: 'error', listener: (e: unknown) => void): unknown };
+type OwnedRedis = RedisLike & { connect(): Promise<void>; disconnect(): void; quit(): Promise<unknown>; on(event: 'error', listener: (e: unknown) => void): unknown };
 
-/** `ioredis` is an optional peer: it is loaded only when a bus is opened from a URL. */
-async function loadIoredis(): Promise<new (url: string) => OwnedRedis> {
+type RedisConstructor = new (url: string, options?: {
+  lazyConnect: boolean;
+  enableOfflineQueue: boolean;
+  maxRetriesPerRequest: number;
+  commandTimeout: number;
+}) => OwnedRedis;
+
+/** Loaded only when opening a bus from a URL. */
+async function loadIoredis(): Promise<RedisConstructor> {
   let mod: { Redis?: unknown; default?: unknown };
   try {
     mod = (await import(/* webpackIgnore: true */ 'ioredis')) as { Redis?: unknown; default?: unknown };
   } catch (e) {
     throw new Error(`redisBus needs the optional peer dependency "ioredis" (>=5): install it next to @uncage/hub. (${String(e)})`, { cause: e });
   }
-  const Ctor = (mod.Redis ?? mod.default) as (new (url: string) => OwnedRedis) | undefined;
+  const Ctor = (mod.Redis ?? mod.default) as RedisConstructor | undefined;
   if (typeof Ctor !== 'function') throw new Error('redisBus: the installed "ioredis" exports no Redis client class');
   return Ctor;
 }
@@ -72,7 +79,7 @@ export async function redisBus(conn: RedisBusConnection, opts: RedisBusOptions =
   let owned: OwnedRedis[] = [];
   if ('url' in conn) {
     const Redis = await loadIoredis();
-    const pub = new Redis(conn.url);
+    const pub = new Redis(conn.url, { lazyConnect: true, enableOfflineQueue: false, maxRetriesPerRequest: 0, commandTimeout: 1000 });
     const sub = new Redis(conn.url);
     owned = [pub, sub];
     // An ioredis client without an 'error' listener crashes the process on a connection error.
@@ -81,6 +88,12 @@ export async function redisBus(conn: RedisBusConnection, opts: RedisBusOptions =
       [sub, 'subscriber'],
     ] as const) {
       c.on('error', (e: unknown) => logger.warn('uncage hub: redis bus connection error', { role, error: String(e) }));
+    }
+    try {
+      await pub.connect();
+    } catch (e) {
+      for (const connection of owned) connection.disconnect();
+      throw e;
     }
     client = pub;
     subscriber = sub;

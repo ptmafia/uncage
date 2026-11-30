@@ -35,6 +35,7 @@ export type AgentApiDeps = {
   now: () => Date;
   logger: HubLogger;
   toolRunner: ToolRunner;
+  protocolRange?: ProtocolRange;
   /** Called after commit with the attentions an ingest produced (fire-and-track). */
   attention?: { content: boolean; emit: (list: readonly Attention[]) => void };
   /** The manifest the hub serves and its hash (computed once). */
@@ -174,6 +175,7 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
 /** Builds the transport-neutral agent operations over the hub's store, bus and tool runner. */
 export function createAgentCore(deps: AgentApiDeps): AgentCore {
   const { store, bus, logger } = deps;
+  const hub = deps.protocolRange ?? PROTOCOL;
   const nowIso = () => deps.now().toISOString();
 
   return {
@@ -188,12 +190,12 @@ export function createAgentCore(deps: AgentApiDeps): AgentCore {
     async hello(machine, body) {
       const hello = parse(AgentHelloRequestSchema, body);
       const agent = hello.protocol as ProtocolRange;
-      const protocol = negotiate(PROTOCOL, agent);
+      const protocol = negotiate(hub, agent);
       if (!protocol) {
         throw new HubHttpError(409, {
           code: 'incompatible_protocol',
           message: 'The agent and the hub share no protocol version; upgrade the older side',
-          details: { hub: PROTOCOL, agent },
+          details: { hub, agent },
         });
       }
       const grant = hello.grant === undefined ? null : reportedGrant(hello.grant, logger, machine.id);

@@ -3,7 +3,7 @@ title: React hooks (1.0)
 description: "@uncage/react in Uncage 1.0: a headless store and hooks over @uncage/client, with web and React Native platform adapters."
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). The package README has every field: [`@uncage/react`](https://github.com/ptmafia/uncage/blob/design/1.0/packages/react/README.md).
+> This page describes Uncage **1.0** (`1.0.0-next`). The package README has every field: [`@uncage/react`](https://github.com/ptmafia/uncage/blob/main/packages/react/README.md).
 
 `@uncage/react` turns a session's event log into React state: the conversation as ordered items, the composer, approvals and the connection. It has no UI (that is `@uncage/react-ui`) and touches no `window`, `document` or React Native API itself; what differs between platforms comes in through adapters.
 

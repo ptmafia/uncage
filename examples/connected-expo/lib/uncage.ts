@@ -184,9 +184,18 @@ export async function refreshAuth(siteUrl: string, fetchImpl: typeof fetch, auth
   return readPair(res, auth.user);
 }
 
-/** `POST <site>/api/app/token/revoke` with the bearer: ends this device login (the site also unbinds its push tokens). */
-export async function revokeAuth(siteUrl: string, fetchImpl: typeof fetch, accessToken: string): Promise<void> {
-  await sitePost(fetchImpl, siteUrl, '/api/app/token/revoke', {}, accessToken);
+/** End this device login with its access token or, if that token is refused, its refresh token. */
+export async function revokeAuth(siteUrl: string, fetchImpl: typeof fetch, accessToken?: string, refreshToken?: string): Promise<void> {
+  const path = '/api/app/token/revoke';
+  if (accessToken) {
+    try {
+      await sitePost(fetchImpl, siteUrl, path, {}, accessToken);
+      return;
+    } catch (error) {
+      if (!refreshToken || !(error instanceof SiteError) || error.status !== 401) throw error;
+    }
+  }
+  if (refreshToken) await sitePost(fetchImpl, siteUrl, path, { refreshToken });
 }
 
 export interface TokenSource {
@@ -279,28 +288,73 @@ export function createAppClient(o: {
   });
 }
 
-/**
- * The store's storage adapter over SecureStore, one namespace per user: the store's keys
- * (`uncage:lastSession`, `uncage:draft:<sessionId>`) become valid SecureStore keys. An empty value
- * (a cleared draft) deletes the key. Storage errors are ignored (a draft is not worth a crash).
- */
+/** SecureStore has no key enumeration. Keep an index of draft keys so sign-out can delete them. */
 export function secureStoreStorage(store: KeyValueStore, userId: string): StorageAdapter {
-  const key = (k: string) => `uncage.${safeKey(userId)}.${safeKey(k)}`;
+  const accountPrefix = `uncage:user:${encodeURIComponent(userId)}:`;
+  const logicalKey = (k: string) => k.startsWith(accountPrefix) ? `uncage:${k.slice(accountPrefix.length)}` : k;
+  const encodeKey = (k: string) => encodeURIComponent(k).replace(/[!'()*~_]/g, (c) => `%${c.charCodeAt(0).toString(16)}`).replaceAll('%', '_');
+  const prefix = `uncage.v2.${encodeKey(userId)}.`;
+  const key = (k: string) => `${prefix}value.${encodeKey(k)}`;
+  const oldKey = (k: string) => `uncage.${safeKey(userId)}.${safeKey(k)}`;
+  const index = `${prefix}index`;
+  const skipLegacy = `${prefix}signed-out`;
+  let queue = Promise.resolve();
+  let signedOut = false;
+
+  function inOrder<T>(fn: () => Promise<T>, fallback: T): Promise<T> {
+    const next = queue.then(fn).catch(() => fallback);
+    queue = next.then(() => undefined);
+    return next;
+  }
+
+  async function keys(): Promise<string[]> {
+    const raw = await store.getItemAsync(index);
+    if (!raw) return [];
+    const value: unknown = JSON.parse(raw);
+    return Array.isArray(value) ? value.filter((k): k is string => typeof k === 'string') : [];
+  }
+
+  async function save(k: string, value: string): Promise<void> {
+    const known = await keys();
+    if (value) {
+      if (!known.includes(k)) await store.setItemAsync(index, JSON.stringify([...known, k]));
+      await store.setItemAsync(key(k), value);
+    } else {
+      await store.deleteItemAsync(key(k));
+      if (known.includes(k)) await store.setItemAsync(index, JSON.stringify(known.filter((entry) => entry !== k)));
+    }
+    await store.deleteItemAsync(oldKey(k));
+  }
+
   return {
-    get: async (k) => {
-      try {
-        return await store.getItemAsync(key(k));
-      } catch {
-        return null;
-      }
-    },
-    set: async (k, v) => {
-      try {
-        if (v === '') await store.deleteItemAsync(key(k));
-        else await store.setItemAsync(key(k), v);
-      } catch {
-        // keychain unavailable
-      }
+    get: (raw) => inOrder(async () => {
+      if (signedOut) return null;
+      const k = logicalKey(raw);
+      const value = await store.getItemAsync(key(k));
+      if (value !== null || await store.getItemAsync(skipLegacy)) return value;
+      const old = await store.getItemAsync(oldKey(k));
+      if (old !== null) await save(k, old);
+      return old;
+    }, null),
+    set: (raw, value) => inOrder(async () => {
+      if (!signedOut) await save(logicalKey(raw), value);
+    }, undefined),
+    clear: (raw) => {
+      const match = logicalKey(raw);
+      if (match === 'uncage:') signedOut = true;
+      return inOrder(async () => {
+        const known = await keys();
+        if (match === 'uncage:') {
+          // Pre-index drafts cannot be enumerated. Never reopen any of them after sign-out.
+          await store.setItemAsync(skipLegacy, '1');
+          await store.deleteItemAsync(oldKey('uncage:lastSession'));
+        }
+        for (const k of known.filter((entry) => entry.startsWith(match))) {
+          await store.deleteItemAsync(key(k));
+          await store.deleteItemAsync(oldKey(k));
+        }
+        await store.setItemAsync(index, JSON.stringify(known.filter((entry) => !entry.startsWith(match))));
+      }, undefined);
     },
   };
 }

@@ -259,6 +259,7 @@ describe('headless tickets', () => {
     expect(t.warning).toBe(TICKET_WARNING);
     expect(t.warning).toBe('Do not send this command to anyone, including support.');
     expect(t.command).toBe(`uncage connect ${SITE} --ticket ${t.ticket}`);
+    expect(t.issuedAt).toBe(new Date(T0).toISOString());
     expect(t.expiresAt).toBe(new Date(T0 + TICKET_TTL_MS).toISOString());
   });
 

@@ -50,14 +50,13 @@ requests through. The hub is expected at `createHub`'s default `basePath`, `/unc
 **Site routes (the contract).** These are your site's routes, not the hub's. The reference
 implementation is `@uncage/hub/app-tokens` (`createAppTokens`: `issue`, `verify` as `getUser`,
 `refresh`, `revoke`, `onRevoke` to unbind push tokens) and `@uncage/hub/push-expo`
-(`createExpoPusher`). connected-demo implements them in phase 6; until then this app has no site to
-sign in to.
+(`createExpoPusher`). The [connected-demo site](../connected-demo/README.md) implements these routes.
 
 | Route | Request | Response |
 | --- | --- | --- |
 | `POST /api/app/sign-in` | `{ username, device? }` (connected-demo's demo-only sign-in; use your own) | `200 { accessToken, refreshToken, tokenId, expiresAt, user: { id, name } }` from `tokens.issue(user.id, { name: device })` |
 | `POST /api/app/token/refresh` | `{ refreshToken }` | `200 { accessToken, refreshToken, tokenId, expiresAt }` from `tokens.refresh`; `401` when revoked, expired or reused (the app signs out) |
-| `POST /api/app/token/revoke` | `Authorization: Bearer <access>`, `{}` | `204`; `tokens.revoke(tokenId)`, whose `onRevoke` also unbinds the login's push tokens |
+| `POST /api/app/token/revoke` | `Authorization: Bearer <access>` with `{}`, or `{ refreshToken }` when the access token is unavailable or rejected | `204`; `tokens.revoke(tokenId)` or `tokens.revokeByRefreshToken(refreshToken)` unbinds the login through `onRevoke` |
 | `POST /api/app/push-tokens` | Bearer, `{ token: 'ExponentPushToken[…]', platform: 'ios' \| 'android' }` | `204`; store it for the user (and the `tokenId`) for `createExpoPusher({ tokensFor })` |
 | `DELETE /api/app/push-tokens/:token` | Bearer (the token is URI-encoded in the path) | `204`; remove it |
 | hub `getUser(req)` | | `(await cookieUser(req)) ?? (await tokens.verify(req))` |
@@ -68,8 +67,9 @@ token used twice signs that device out (decision D-25). The pair is kept in Secu
 **Push registration** happens once per device login: after sign-in the app asks for notification
 permission, gets the Expo push token and `POST`s it; it remembers which token it registered for
 which login and sends nothing on later launches (it registers again only for a new login or a new
-Expo token). **Sign-out** `DELETE`s the push token, revokes the app token and forgets both, also
-when the site cannot be reached. Android notifications use the channel `uncage`, the default
+Expo token). When Expo rotates the push token, the app registers the new one and removes the previous one.
+**Sign-out** removes the registration and revokes the login, falling back to the saved refresh token
+if the access token is refused. The app forgets both tokens locally even when the site is unavailable. Android notifications use the channel `uncage`, the default
 `channelId` of `@uncage/hub/push-expo`.
 
 ## Configuration

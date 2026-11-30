@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { isTranslatedId, stripMdx, toMarkdownLinks } from '../src/lib/markdown.ts';
 import { ACP_PRESETS } from '@uncage/runtime-acp';
-import { SITE_URL, sections } from '../src/nav.mjs';
+import { SITE_URL, sections, siteOrigin } from '../src/nav.mjs';
 
 describe('toMarkdownLinks', () => {
   it('rewrites only /docs/ page links to absolute .md URLs', () => {
@@ -58,79 +58,63 @@ describe('isTranslatedId', () => {
 });
 
 describe('the ACP guide', () => {
-  it('the ACP guide documents every preset and the capability differences', () => {
-    const page = (loc: string) => readFileSync(new URL(`../src/content/docs/${loc}guides/use-any-acp-agent.md`, import.meta.url), 'utf8');
-    const en = page('');
-    for (const h of ['Configure', 'Presets', 'Differences from the native runtimes', 'Troubleshooting', 'Verify']) {
-      expect(en, `heading ${h}`).toMatch(new RegExp(`^## ${h}$`, 'm'));
-    }
-    for (const text of [en, page('zh-cn/'), page('ja/')]) {
-      for (const p of ACP_PRESETS) {
-        expect(text).toContain(`\`${p.id}\``);
-        expect(text).toContain(p.displayName);
-        expect(text).toContain(`\`${p.command.join(' ')}\``);
+  it('describes runtime availability and keeps preset commands in sync', () => {
+    for (const locale of ['', 'zh-cn/', 'ja/']) {
+      const page = readFileSync(new URL(`../src/content/docs/${locale}guides/use-any-acp-agent.md`, import.meta.url), 'utf8');
+      for (const preset of ACP_PRESETS) {
+        expect(page).toContain(`\`${preset.id}\``);
+        expect(page).toContain(preset.displayName);
+        expect(page).toContain(`\`${preset.command.join(' ')}\``);
       }
-      for (const field of ['presets', 'autoDetect', 'enable', 'consented', 'disable', 'agents', 'preset', 'displayName', 'command', 'env', 'mcp', 'enabled']) {
-        expect(text, `field ${field}`).toMatch(new RegExp(`^\\s*-?\\s*${field}:`, 'm'));
-      }
-      for (const term of ['skills', 'fs', 'terminal', 'allow_once', 'session/load', 'session/resume', 'not_installed', 'auth_required', 'uncage runtimes']) {
-        expect(text, term).toContain(term);
+      for (const term of ['uncage runtimes list --all', 'uncage runtimes add', 'not_installed', 'auth_required']) {
+        expect(page, term).toContain(term);
       }
     }
   });
 });
 
 describe('the deploy pages', () => {
-  const deployPages = ['deploy/node', 'deploy/vercel', 'deploy/cloudflare-workers', 'deploy/other-fetch-platforms'];
+  const apps = {
+    'deploy/node': ['toNodeHandler', 'attachWebSocket', 'postgresHubStore'],
+    'deploy/vercel': ['hub.handle', 'UNCAGE_FAAS', 'hub.sweep'],
+    'deploy/cloudflare-workers': ['hub.handle', 'waitUntil', 'hub.sweep'],
+    'deploy/other-fetch-platforms': ['hub.handle', 'bus:', 'waitUntil'],
+  };
 
-  it('every deploy page has the six required sections', () => {
-    for (const slug of deployPages) {
-      const page = readFileSync(new URL(`../src/content/docs/${slug}.md`, import.meta.url), 'utf8');
-      for (const h of ['Prerequisites', 'Code', 'Environment variables', 'Deploy', 'Verify', 'FAQ']) {
-        expect(page, `${slug}: heading ${h}`).toMatch(new RegExp(`^## ${h}$`, 'm'));
+  it('documents mounting, storage or platform maintenance for each deployment', () => {
+    for (const [slug, terms] of Object.entries(apps)) {
+      for (const locale of ['', 'zh-cn/', 'ja/']) {
+        const page = readFileSync(new URL(`../src/content/docs/${locale}${slug}.md`, import.meta.url), 'utf8');
+        for (const term of terms) expect(page, `${locale}${slug}`).toContain(term);
       }
     }
   });
 
-  it('the deployment-mode page, the deploy pages and the migration page are in the sidebar', () => {
+  it('links deployment modes, current migration and the archive from the sidebar', () => {
     const items = sections.flatMap((s) => s.items);
-    expect(items).toContain('start/choose-deployment-mode');
-    expect(items).toContain('reference/migrate-from-0-2');
-    for (const slug of deployPages) expect(items).toContain(slug);
+    for (const slug of ['start/choose-deployment-mode', 'reference/migrate-from-0x', 'archive/0x', ...Object.keys(apps)]) {
+      expect(items).toContain(slug);
+    }
   });
 });
 
 describe('the install page', () => {
   const page = (loc: string) => readFileSync(new URL(`../src/content/docs/${loc}start/install-on-your-computer.md`, import.meta.url), 'utf8');
 
-  it('the install page covers every OS, the flags, the service and uninstall', () => {
-    const en = page('');
-    for (const h of ['macOS', 'Linux', 'Windows', 'Flags', 'Non-interactive and CI', 'Manual install']) {
-      expect(en, `heading ${h}`).toMatch(new RegExp(`^## ${h}$`, 'm'));
-    }
-    for (const h of ['Background service', 'Uninstall', 'Version managers']) {
-      expect(en.match(new RegExp(`^### ${h}$`, 'gm')), `### ${h} under every OS`).toHaveLength(3);
-    }
-    for (const text of [en, page('zh-cn/'), page('ja/')]) {
+  it('covers the candidate install, runtime check, pairing and per-user service on all platforms', () => {
+    for (const loc of ['', 'zh-cn/', 'ja/']) {
       for (const term of [
-        'curl -fsSL https://your.site/api/uncage/install.sh | bash',
-        'irm https://your.site/api/uncage/install.ps1 | iex',
-        'bash -s -- --yes',
-        '[scriptblock]::Create',
-        '--no-setup',
-        '--lang',
-        'UNCAGE_YES=1',
-        'loginctl enable-linger $USER',
-        'uncage agent status',
-        'UncageAgent',
+        'npm install -g @uncage/cli@next',
+        'uncage doctor --sandbox',
+        'uncage connect',
+        'uncage service install',
+        'uncage service status',
+        'uncage service uninstall',
         'launchd',
         'systemd',
-        'volta',
-        'npm i -g @uncage/cli',
-      ]) {
-        expect(text, term).toContain(term);
-      }
-      expect(text).toMatch(/^\| `2` \|/m);
+        'uncage serve --workspace',
+      ]) expect(page(loc), `${loc}${term}`).toContain(term);
+      expect(page(loc)).toMatch(/Windows/);
     }
   });
 
@@ -146,5 +130,31 @@ describe('the install page', () => {
         expect(text, `${loc}${slug}`).not.toMatch(/macOS only|A Mac \(|on your Mac|coming soon|仅支持 macOS|只在 macOS|即将支持|macOSのみ|近日対応/);
       }
     }
+  });
+});
+
+
+describe('canonical origin', () => {
+  it('accepts a bare HTTPS origin including an optional trailing slash', () => {
+    expect(siteOrigin('https://docs.example.test')).toBe('https://docs.example.test');
+    expect(siteOrigin('https://docs.example.test/')).toBe('https://docs.example.test');
+  });
+
+  it.each([
+    'https://docs.example.test/docs',
+    'https://user@docs.example.test',
+    'https://docs.example.test/?preview=1',
+    'https://docs.example.test/#guide',
+    'http://docs.example.test',
+    'docs.example.test',
+  ])('rejects a noncanonical origin (%s)', (value) => {
+    expect(() => siteOrigin(value)).toThrow('SITE_URL must be a canonical HTTPS origin');
+  });
+});
+
+describe('plain Markdown examples', () => {
+  it('retains imports and JSX inside a code fence while removing MDX-only imports', () => {
+    const example = '```tsx\nimport { AgentChat } from "@uncage/react-ui";\n<AgentChat />\n```';
+    expect(stripMdx("import DemoLink from './DemoLink.astro';\n\n" + example)).toBe(example);
   });
 });

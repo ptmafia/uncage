@@ -2,7 +2,9 @@ name: Release
 
 # Registered as the npm Trusted Publisher workflow: keep this file name.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
 
 concurrency:
@@ -16,34 +18,47 @@ permissions:
 
 jobs:
   release:
-    if: github.repository == 'ptmafia/uncage'
+    if: >-
+      github.repository == 'ptmafia/uncage' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          ref: ${{ github.event.workflow_run.head_sha }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
           registry-url: https://registry.npmjs.org
-      # Trusted publishing (OIDC) needs npm >= 11.5. No NPM_TOKEN is used anywhere.
-      - run: npm install -g npm@latest && npm --version
+      # Trusted publishing (OIDC) needs npm >= 11.5.1. No NPM_TOKEN is used anywhere.
+      - run: npm install -g npm@11.21.3 && npm --version
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - name: Check that this is still the tested tip of main
+        id: release_head
+        shell: bash
+        run: |
+          current="$(git ls-remote --heads origin refs/heads/main | cut -f 1)"
+          if [[ "$current" == "$(git rev-parse HEAD)" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
       - id: changesets
-        uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
+        if: steps.release_head.outputs.current == 'true'
+        uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         with:
-          # No pending changesets (e.g. a locally versioned commit was merged): publish.
-          publish: pnpm changeset publish
-          version: pnpm version-packages
-          commit: 'chore: version packages'
-          title: 'chore: version packages'
+          publish-script: bash scripts/publish-release.sh
+          version-script: pnpm version-packages
+          commit-message: 'chore: version packages'
+          pr-title: 'chore: version packages'
+          pr-base-branch: main
+          push-with-git-cli: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Provenance is turned off: npm rejects provenance from private repositories, and the
-          # project publishes without it. Trusted publishing (OIDC) still authenticates the release.
+          # Trusted Publishing authenticates the registry operation.
           NPM_CONFIG_PROVENANCE: 'false'
       - name: Explain Version PR permission failure
         if: failure() && steps.changesets.outcome == 'failure'

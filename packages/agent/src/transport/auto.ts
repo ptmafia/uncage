@@ -1,7 +1,7 @@
 import type { AgentLogger } from '../logger.js';
 import { httpTransport } from './http.js';
 import type { AgentTransport, TokenSource } from './types.js';
-import { isRefusedUpgrade, wsTransport } from './ws.js';
+import { isClosedUpgrade, isRefusedUpgrade, wsTransport } from './ws.js';
 
 export type AutoTransportOptions = {
   /** The hub's base URL including its base path, e.g. `https://site.example/uncage`. */
@@ -43,7 +43,8 @@ const defined = <T extends Record<string, unknown>>(o: T): Partial<T> =>
  * WebSocket when the server offers it, else HTTP. `hello` tries WebSocket first; an upgrade the
  * server refuses with 404, 405, 426 or 501 (WebSocket not offered) switches to HTTP, and WebSocket
  * is tried again on a `hello` at least `retryWsAfterMs` later. Any other failure (401, 503, network)
- * is thrown, and the next `hello` tries WebSocket again. `kind` is the transport in use.
+ * is thrown, except for a socket reset before the upgrade response: the agent tries HTTP and
+ * switches only after its hello succeeds. `kind` is the transport in use.
  */
 export function autoTransport(opts: AutoTransportOptions): AgentTransport {
   const retryWsAfterMs = opts.retryWsAfterMs ?? 300_000;
@@ -76,6 +77,12 @@ export function autoTransport(opts: AutoTransportOptions): AgentTransport {
         refusedAt = null;
         return res;
       } catch (e) {
+        if (isClosedUpgrade(e)) {
+          const res = await http.hello(req);
+          refusedAt = Date.now();
+          current = http;
+          return res;
+        }
         if (!isRefusedUpgrade(e) || e.status === undefined || !WS_NOT_OFFERED.has(e.status)) {
           // WebSocket is offered (or the hub is down): stay on it; the next hello tries it again.
           current = ws;

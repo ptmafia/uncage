@@ -1,5 +1,5 @@
 import { homedir, hostname, release } from 'node:os';
-import type { RuntimeInfo } from '@uncage/protocol';
+import type { ProtocolRange, RuntimeInfo } from '@uncage/protocol';
 import pkg from '../package.json' with { type: 'json' };
 import type { GrantGuard } from './grants.js';
 import { takeAgentLock } from './lock.js';
@@ -66,6 +66,8 @@ export type AgentOptions = {
   os?: string;
   /** Default this package's version. */
   agentVersion?: string;
+  /** Override the supported protocol range for version-skew tests. */
+  protocolRange?: ProtocolRange;
   outbox?: { maxBytes?: number; maxAgeMs?: number };
   /**
    * Each site's spool of oversized report fields waiting for upload. Past `maxBytes` (default
@@ -164,6 +166,7 @@ export function createAgent(opts: AgentOptions): Agent {
       guard,
       hello,
       logger,
+      ...(opts.protocolRange && { protocolRange: opts.protocolRange }),
       ...(grantStore && { grants: grantStore }),
       ...(opts.onGrantPending && { onGrantPending: opts.onGrantPending }),
       ...(grantStore && secrets && { onRevoked: (siteKey: string) => removeSite({ home, siteKey, secrets, grants: grantStore }) }),

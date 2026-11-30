@@ -26,8 +26,8 @@ describe('uncage version', () => {
       expect(await main(argv, io)).toBe(0);
       expect(io.stdout[0]!.split('\n')[0]).toBe(versionLine());
     }
-    // The first x.y.z is the CLI's (installers read it).
-    expect(/(\d+)\.(\d+)\.(\d+)/.exec(versionOutput())?.[0]).toBe(pkg.version);
+    // Keep the prerelease suffix in the advertised CLI version.
+    expect(/^@uncage\/cli (\S+)/.exec(versionOutput())?.[1]).toBe(pkg.version);
   });
 
   it('the built bin prints it', () => {

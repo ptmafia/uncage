@@ -112,7 +112,9 @@ export function Composer(): JSX.Element {
           ? [runtime.reason ?? t.runtimeUnavailable(name), runtime.hint].filter(Boolean).join(' ')
           : !machineOffline && missing && machinesLoaded
             ? t.runtimeMissing(name)
-            : undefined;
+            : m.mode === 'draft' && m.sending
+              ? t.sessionCreating
+              : undefined;
   const noTarget = m.mode === 'draft' && (target.machineId === undefined || target.runtimeId === undefined);
   const disabled = noMachine || noTarget || machineOffline || unavailable || missing || starting || sessionFailed || (m.mode === 'draft' && m.sending);
   const canSend = !disabled && !m.active && !m.sending && !m.uploadsBlocking && text.trim().length > 0;

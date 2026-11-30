@@ -33,13 +33,22 @@ export function appStateVisibility(appState: AppStateLike): VisibilityAdapter {
 export interface AsyncStorageLike {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
+  getAllKeys?(): Promise<readonly string[]>;
+  removeItem?(key: string): Promise<void>;
 }
 
 export function asyncStorage(storage: AsyncStorageLike): StorageAdapter {
-  return {
+  const adapter: StorageAdapter = {
     get: async (k) => (await storage.getItem(k)) ?? null,
     set: (k, v) => storage.setItem(k, v),
   };
+  if (storage.getAllKeys && storage.removeItem) {
+    adapter.clear = async (prefix) => {
+      const keys = await storage.getAllKeys!();
+      await Promise.all(keys.filter((key) => key.startsWith(prefix)).map((key) => storage.removeItem!(key)));
+    };
+  }
+  return adapter;
 }
 
 /**

@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CapabilityManifestSchema, PROTOCOL, manifestHash, type AgentHelloRequest, type GrantStatus, type Report } from '@uncage/protocol';
+import { CapabilityManifestSchema, PROTOCOL, manifestHash, type AgentHelloRequest, type GrantStatus, type ProtocolRange, type Report } from '@uncage/protocol';
 import { z } from 'zod';
 import { AuditLog, type AuditInput } from './audit.js';
 import { processCommand, type CommandDeps } from './commands.js';
@@ -47,6 +47,7 @@ export type SiteLinkOptions = {
   environment?: RunEnvironment;
   guard: GrantGuard;
   hello: Omit<AgentHelloRequest, 'runtimes' | 'protocol'>;
+  protocolRange?: ProtocolRange;
   outbox?: { maxBytes?: number; maxAgeMs?: number };
   /** The site's spool bound (default 512 MiB); see `AgentOptions.spool`. */
   spool?: { maxBytes?: number };
@@ -431,7 +432,7 @@ export class SiteLink {
         await this.host.refreshEnvironment();
         const res = await this.transport.hello({
           ...this.o.hello,
-          protocol: PROTOCOL,
+          protocol: this.o.protocolRange ?? PROTOCOL,
           runtimes: this.host.describeRuntimes(),
           ...(grant && { grant }),
         });

@@ -60,7 +60,7 @@ interface AuthContextValue {
   signed?: Signed;
   push?: PushRegistration;
   signIn(username: string): Promise<void>;
-  signOut(): Promise<void>;
+  signOut(clearLocal?: () => Promise<void>): Promise<void>;
   /** A current access token (for image requests with headers). */
   accessToken(): Promise<string | undefined>;
 }
@@ -94,15 +94,20 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   const tokenId = auth?.tokenId;
   const signed = useMemo<Signed | undefined>(() => {
     if (!auth || !SITE_URL) return undefined;
+    const adapters = appAdapters({ appState: AppState, store: secureStore, userId: auth.user.id });
     const tokens = createTokenSource({
       siteUrl: SITE_URL,
       fetch: plainFetch,
       store: secureStore,
       initial: auth,
-      onSignedOut: () => setAuth(undefined),
+      onSignedOut: () => {
+        const clear = adapters.storage?.clear?.('uncage:');
+        const finish = () => setAuth((current) => current?.tokenId === auth.tokenId ? undefined : current);
+        void Promise.resolve(clear).then(finish, finish);
+      },
     });
     const client = createAppClient({ siteUrl: SITE_URL, getToken: () => tokens.accessToken(), streamFetch, plainFetch });
-    return { auth, tokens, client, adapters: appAdapters({ appState: AppState, store: secureStore, userId: auth.user.id }) };
+    return { auth, tokens, client, adapters };
     // Keyed by the device login on purpose: a token refresh must not make a new client and store.
   }, [tokenId]);
 
@@ -139,9 +144,12 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     setAuth(next);
   }, []);
 
-  const signOut = useCallback(async () => {
+  const signOut = useCallback(async (clearLocal?: () => Promise<void>) => {
     if (SITE_URL && signed) {
-      await signOutDevice({ siteUrl: SITE_URL, fetch: plainFetch, store: secureStore, accessToken: () => signed.tokens.accessToken() });
+      await Promise.allSettled([
+        clearLocal?.() ?? signed.adapters.storage?.clear?.('uncage:'),
+        signOutDevice({ siteUrl: SITE_URL, fetch: plainFetch, store: secureStore, accessToken: () => signed.tokens.accessToken() }),
+      ]);
     }
     setPush(undefined);
     setAuth(undefined);

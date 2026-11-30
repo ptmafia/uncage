@@ -1,4 +1,6 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ExecFn } from '@uncage/agent';
@@ -58,6 +60,21 @@ describe('systemd', () => {
     const own = await serviceSpec({ home, execPath: node, argv1: node, platform: 'linux', osHome: home, env: { PATH: '/usr/bin' } });
     expect(Object.keys(own.env)).toEqual(['PATH', 'HOME']);
   });
+
+  it.skipIf(process.platform !== 'linux' || !existsSync('/usr/bin/systemd-analyze'))(
+    'the generated user unit passes systemd-analyze verify',
+    async () => {
+      const node = process.execPath;
+      const spec = await serviceSpec({
+        home, execPath: node, argv1: node, platform: 'linux', osHome: home, env: { PATH: '/usr/bin:/bin' },
+      });
+      const unit = join(home, 'uncage-agent.service');
+      await writeFile(unit, systemdUnit(spec));
+      expect(() => execFileSync('/usr/bin/systemd-analyze', ['--user', 'verify', unit], {
+        env: { ...process.env, XDG_RUNTIME_DIR: home },
+      })).not.toThrow();
+    },
+  );
 
   it('round-trips specifiers, quotes and dollars', () => {
     const odd = specFor('/home/a b', { nodePath: '/opt/50%/node', cliEntry: '/opt/$HOME/"x"/bin.js', env: { PATH: '/a:/b', HOME: '/home/a b' } });

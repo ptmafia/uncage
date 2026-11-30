@@ -4,6 +4,19 @@
 
 ### Major Changes
 
+- Uncage 1.0 rebuilds the Hub, agent, CLI, runtime adapters and browser clients on the 1.0 protocol. The CLI supports Local Mode with `uncage serve` and connects to sites with `uncage connect`. A site can run on Node with PostgreSQL and Redis, or run the Hub over HTTP in a serverless environment.
+
+  This major version requires a fresh installation. Uninstall the 0.x agent and service, then pair each site again. Local agent state and the 0.x protocol do not carry over.
+
+### Patch Changes
+
+- Updated dependencies
+  - @uncage/protocol@1.0.0-next.0
+
+## 1.0 development snapshot
+
+### Major Changes
+
 - Rebuilt on the 1.0 `Runtime` contract of `@uncage/protocol` (breaking; the 0.x adapter API is gone). The default export `createCodexRuntime` is loaded by the agent with `importRuntime`. One `codex app-server` process per run (codex-cli 0.170.0 protocol), started with exactly the run's environment and ended on cancel and after the run together with what it left in its process group (POSIX). Tiers map to `read-only` / `workspace-write` sandboxes with `on-request` (`never` for `grant`), none reported exact (a shared `CODEX_HOME` brings the user's MCP servers and exec-policy rules); `read` declines command escalations without asking; `danger-full-access` is never sent, every approval goes to the client and Codex web search is off. Site tools through the agent's per-run MCP server (`uncage_site`), skills in the prompt with files under the run's scratch dir, per-site state through `CODEX_HOME` when `CODEX_API_KEY` or `OPENAI_API_KEY` is set. Verified against a scripted app-server; live model turns are pending a Codex login (docs/compatibility.md).
 
 ## 0.4.0

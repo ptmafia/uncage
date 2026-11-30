@@ -129,8 +129,8 @@ describe('wsTransport close', () => {
 });
 
 describe('autoTransport refused upgrades', () => {
-  /** An HTTP server that refuses every upgrade with `status` and answers HTTP hello with a welcome. */
-  async function refusing(status: number) {
+  /** An HTTP server that refuses upgrades and answers HTTP hello with a welcome. */
+  async function refusing(status?: number) {
     let upgrades = 0;
     let hellos = 0;
     const s = createServer((req, res) => {
@@ -139,6 +139,10 @@ describe('autoTransport refused upgrades', () => {
     });
     s.on('upgrade', (_req, socket) => {
       upgrades++;
+      if (status === undefined) {
+        socket.end();
+        return;
+      }
       const body = JSON.stringify({ code: 'internal', message: 'nope' });
       socket.end(`HTTP/1.1 ${status} X\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\nconnection: close\r\n\r\n${body}`);
     });
@@ -169,7 +173,20 @@ describe('autoTransport refused upgrades', () => {
     });
   }
 
-  for (const status of [503, 500, 502, 400]) {
+  it('uses HTTP when the server closes the upgrade without a response and HTTP hello succeeds', async () => {
+    const { hubUrl, counts } = await refusing();
+    const t = autoTransport({ hubUrl, token: 't' });
+    try {
+      await t.hello(hello);
+      expect(t.kind).toBe('http');
+      await t.hello(hello);
+      expect(counts()).toEqual({ upgrades: 1, hellos: 2 });
+    } finally {
+      await t.close();
+    }
+  });
+
+  for (const status of [503, 500, 502, 400, 401, 403]) {
     it(`does not fall back on ${status}`, async () => {
       const { hubUrl, counts } = await refusing(status);
       const t = autoTransport({ hubUrl, token: 't' });

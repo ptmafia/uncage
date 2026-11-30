@@ -8,7 +8,7 @@
  * No React Native imports here: `expo-notifications` and the device facts are passed in, so this
  * runs under Vitest. Remote push needs a development build: Expo Go has none on Android (SDK 53+).
  */
-import { bearerHeaders, clearAuth, revokeAuth, type KeyValueStore } from './uncage';
+import { bearerHeaders, clearAuth, loadAuth, revokeAuth, type KeyValueStore } from './uncage';
 
 /** The subset of `expo-notifications` used here. */
 export interface NotificationsApi {
@@ -88,12 +88,17 @@ export async function ensurePushRegistered(o: {
     const { data: token } = await n.getExpoPushTokenAsync({ projectId: env.projectId });
     const known = await readRecord(o.store);
     if (known && known.tokenId === o.tokenId && known.token === token) return { status: 'registered', token };
+    const headers = bearerHeaders(await o.accessToken());
     const res = await o.fetch(pushTokensUrl(o.siteUrl), {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...bearerHeaders(await o.accessToken()) },
+      headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify({ token, platform: env.platform }),
     });
     if (!res.ok) throw new Error(`The site refused the push token (${res.status}).`);
+    if (known?.tokenId === o.tokenId) {
+      const removed = await o.fetch(pushTokensUrl(o.siteUrl, known.token), { method: 'DELETE', headers });
+      if (!removed.ok) throw new Error(`The site could not remove the previous push token (${removed.status}).`);
+    }
     await o.store.setItemAsync(PUSH_KEY, JSON.stringify({ tokenId: o.tokenId, token } satisfies PushRecord)).catch(() => undefined);
     return { status: 'registered', token };
   } catch (err) {
@@ -114,7 +119,8 @@ export async function signOutDevice(o: { siteUrl: string; fetch: typeof fetch; s
       .fetch(pushTokensUrl(o.siteUrl, known.token), { method: 'DELETE', headers: bearerHeaders(token) })
       .catch(() => undefined);
   }
-  if (token) await revokeAuth(o.siteUrl, o.fetch, token).catch(() => undefined);
+  const saved = await loadAuth(o.store);
+  await revokeAuth(o.siteUrl, o.fetch, token, saved?.refreshToken).catch(() => undefined);
   await o.store.deleteItemAsync(PUSH_KEY).catch(() => undefined);
   await clearAuth(o.store).catch(() => undefined);
 }

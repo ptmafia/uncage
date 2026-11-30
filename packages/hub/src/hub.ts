@@ -1,4 +1,4 @@
-import { CapabilityManifestSchema, DEFAULT_MANIFEST, MAX_FILE_BYTES_DEFAULT, SSE_HEARTBEAT_MS, manifestHash, type CapabilityManifest } from '@uncage/protocol';
+import { CapabilityManifestSchema, DEFAULT_MANIFEST, MAX_FILE_BYTES_DEFAULT, SSE_HEARTBEAT_MS, manifestHash, type CapabilityManifest, type ProtocolRange } from '@uncage/protocol';
 import { z } from 'zod';
 import { agentAuth, registerAgentRoutes } from './agent-api.js';
 import { createAgentChannel, type AgentChannel } from './agent-channel.js';
@@ -38,6 +38,8 @@ export type HubOptions = HubAttentionOptions & {
   basePath?: string;
   store: HubStore;
   bus?: Bus | 'poll';
+  /** Override the supported protocol range for version-skew tests. */
+  protocolRange?: ProtocolRange;
   /**
    * The signed-in user of a browser request, or null. `label` (an email or display name) is shown on
    * the pairing page so the user sees which account a computer joins; it is sanitized before use.
@@ -277,7 +279,11 @@ export function createHub(opts: HubOptions): Hub {
     }
   };
 
-  const core = createAgentCore({ store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, served, closeSignal: closing.signal, attention: { content: opts.attentionContent === true, emit: emitAttention } });
+  const core = createAgentCore({
+    store, bus, longPollMs, pollIntervalMs, now, logger, toolRunner, served, closeSignal: closing.signal,
+    protocolRange: opts.protocolRange,
+    attention: { content: opts.attentionContent === true, emit: emitAttention },
+  });
   /** A hello or reports that arrives once close() has begun is refused (503): it would not be waited for. */
   const open = () => {
     if (closing.signal.aborted) throw new HubHttpError(503, { code: 'internal', message: 'The hub is closing; retry shortly' });
@@ -320,6 +326,7 @@ export function createHub(opts: HubOptions): Hub {
   );
   registerBrowserRoutes(router, {
     store,
+    externalBlobs: blobs !== store.blobs,
     publicOrigin,
     trustedOrigins,
     bus,

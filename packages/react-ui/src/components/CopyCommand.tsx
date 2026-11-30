@@ -38,9 +38,18 @@ export function CopyCommand({ command }: { command: string }): JSX.Element {
   const { t } = useUi();
   const [copied, setCopied] = useState<'ok' | 'failed' | false>(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      clearTimeout(timer.current);
+    };
+  }, []);
   const onCopy = async () => {
-    setCopied((await copyText(command)) ? 'ok' : 'failed');
+    const ok = await copyText(command);
+    if (!mounted.current) return;
+    setCopied(ok ? 'ok' : 'failed');
     clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), COPIED_MS);
   };

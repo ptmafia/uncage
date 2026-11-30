@@ -3,7 +3,7 @@ title: Pairing (1.0)
 description: How a computer is linked to a user's account on a site in Uncage 1.0, through the loopback flow or a one-time ticket for computers without a browser; why it replaced 0.4 device codes; the hub options and routes your site provides.
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). It replaces the 0.x device-code approval ([Auth and device approval](/docs/guides/auth-and-device-approval/)) and the 0.x one-click connect. The `uncage connect` command arrives with the CLI in phase 6 of the rebuild; today the same flows are the library calls `connectLoopback` and `connectTicket` in `@uncage/agent`.
+> For the legacy device-code flow, see the [0.x documentation archive](/docs/archive/0x/).
 
 **Rule: a signed-in user of the site starts pairing, and it is completed on the computer being paired.** A phone or a link from someone else can never bind a computer to an account on its own.
 

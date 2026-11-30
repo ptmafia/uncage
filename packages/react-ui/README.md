@@ -33,8 +33,9 @@ export default function Page() {
 ```
 
 With `client`, the chat makes its own store with the web adapters (`webAdapters()` from
-`@uncage/react/web`: a hidden tab pauses streams, the last session and drafts are kept in
-`localStorage`, images get previews). Without it, render `<AgentChat>` inside your own
+`@uncage/react/web`). A hidden tab pauses streams, images get previews, and `userId` enables
+account-scoped persistence for the last session and drafts. To clear those values on sign-out,
+render `<AgentChat>` inside your own
 `<UncageProvider>` (it then uses that store).
 
 ## Props
@@ -43,6 +44,7 @@ With `client`, the chat makes its own store with the web adapters (`webAdapters(
 | --- | --- | --- |
 | `client` | — | An `@uncage/client`; or omit it inside `<UncageProvider>`. |
 | `adapters` | `webAdapters()` | Platform adapters for the chat's own store. |
+| `userId` | — | A stable account ID for drafts and the last session. |
 | `sessionId` | the remembered one | Open this session (follows changes of the prop). |
 | `onSessionChange(id)` | — | The open session changed (`undefined`: a new session is being started). Use it to route. |
 | `machineId` | first online computer | The computer new sessions start on (the header's picker changes it). |

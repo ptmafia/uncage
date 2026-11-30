@@ -1,10 +1,10 @@
 import {
-  PROTOCOL,
   parseHubFrame,
   type AgentHelloResponse,
   type AgentReportsResponse,
   type CommandsFrame,
   type HubFrame,
+  type ProtocolVersion,
 } from '@uncage/protocol';
 import { WebSocket, type RawData } from 'ws';
 import { silentLogger, type AgentLogger } from '../logger.js';
@@ -41,13 +41,17 @@ const MAX_REFUSAL_BODY = 64 * 1024;
 
 /** Errors of upgrades the server answered with a plain HTTP response (for `autoTransport`). */
 const refusals = new WeakSet<TransportError>();
+/** A socket reset before an HTTP status or a successful upgrade. */
+const closedUpgrades = new WeakSet<TransportError>();
+export const isClosedUpgrade = (e: unknown): boolean =>
+  typeof e === 'object' && e !== null && closedUpgrades.has(e as TransportError);
 /** True when `e` is a WebSocket upgrade the server refused with an HTTP response. Internal. */
 export const isRefusedUpgrade = (e: unknown): e is TransportError =>
   typeof e === 'object' && e !== null && refusals.has(e as TransportError);
 
 type Expect = 'welcome' | 'commands' | 'ack';
 type Pending = { expect: Expect; resolve(frame: HubFrame): void; reject(e: unknown): void };
-type Conn = { ws: WebSocket; pending: Map<string, Pending>; closed: boolean };
+type Conn = { ws: WebSocket; pending: Map<string, Pending>; closed: boolean; version: ProtocolVersion };
 
 const toText = (data: RawData): string =>
   Array.isArray(data) ? Buffer.concat(data).toString('utf8') : Buffer.from(data as Buffer).toString('utf8');
@@ -135,7 +139,7 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
     });
   }
 
-  function connect(token: string): Promise<Conn> {
+  function connect(token: string, version: ProtocolVersion): Promise<Conn> {
     return new Promise<Conn>((resolve, reject) => {
       const ws = new WebSocket(opts.url, {
         headers: { authorization: `Bearer ${token}` },
@@ -154,9 +158,15 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
       };
       const timer = setTimeout(() => fail(unavailable('WebSocket handshake timed out')), connectTimeoutMs);
       abortHandshake = fail;
-      ws.on('error', (e) => fail(unavailable('WebSocket connection failed', e)));
+      let receivedResponse = false;
+      ws.on('error', (cause: NodeJS.ErrnoException) => {
+        const error = unavailable('WebSocket connection failed', cause);
+        if (!settled && !receivedResponse && cause.code === 'ECONNRESET') closedUpgrades.add(error);
+        fail(error);
+      });
       ws.once('close', (code) => fail(unavailable(`WebSocket closed during the handshake (${code})`)));
       ws.once('unexpected-response', (_req, res) => {
+        receivedResponse = true;
         const status = res.statusCode ?? 0;
         const chunks: Buffer[] = [];
         let size = 0;
@@ -178,7 +188,7 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
         settled = true;
         clearTimeout(timer);
         if (abortHandshake === fail) abortHandshake = null;
-        const c: Conn = { ws, pending: new Map(), closed: false };
+        const c: Conn = { ws, pending: new Map(), closed: false, version };
         watch(ws);
         ws.on('message', (data) => onMessage(c, toText(data)));
         ws.on('close', (code) => drop(c, unavailable(`WebSocket closed (${code})`)));
@@ -207,7 +217,7 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
       c.pending.set(id, p);
       if (timeoutMs !== undefined) timer = setTimeout(() => p.reject(unavailable(`No ${expect} within ${timeoutMs} ms`)), timeoutMs);
       signal?.addEventListener('abort', onAbort, { once: true });
-      c.ws.send(JSON.stringify({ ...frame, v: PROTOCOL.max, id }), (err) => {
+      c.ws.send(JSON.stringify({ ...frame, v: c.version, id }), (err) => {
         if (err) p.reject(unavailable('WebSocket send failed', err));
       });
     });
@@ -227,14 +237,16 @@ export function wsTransport(opts: WsTransportOptions): AgentTransport {
       closeConn(conn, 'reconnecting');
       const token = await resolveToken(opts.token);
       if (mine !== epoch) throw unavailable('Superseded by another hello or close');
-      const c = await connect(token);
+      const c = await connect(token, hello.protocol.max);
       if (mine !== epoch) {
         closeConn(c, 'closed');
         throw unavailable('Superseded by another hello or close');
       }
       conn = c;
       try {
-        return bodyOf<AgentHelloResponse>(await request(c, { ...hello, t: 'hello' }, 'welcome', requestTimeoutMs));
+        const welcome = bodyOf<AgentHelloResponse>(await request(c, { ...hello, t: 'hello' }, 'welcome', requestTimeoutMs));
+        c.version = welcome.protocol;
+        return welcome;
       } catch (e) {
         // The hub ends a channel whose hello failed; do not wait for it.
         closeConn(c, 'hello failed');

@@ -27,7 +27,8 @@
     "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
-    "live": "vitest run --config vitest.live.config.ts"
+    "live": "vitest run --config vitest.live.config.ts",
+    "skew": "node dist/skew/run-skew.js"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.7.0",

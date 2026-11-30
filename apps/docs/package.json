@@ -36,12 +36,10 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@uncage/client": "workspace:*",
-    "@uncage/core": "workspace:*",
     "@uncage/hub": "workspace:*",
     "@uncage/protocol": "workspace:*",
     "@uncage/react": "workspace:*",
     "@uncage/react-ui": "workspace:*",
-    "@uncage/server": "workspace:*",
     "@uncage/agent": "workspace:*",
     "@uncage/runtime-claude": "workspace:*",
     "@uncage/runtime-codex": "workspace:*",
@@ -54,6 +52,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^6.0.3",
+    "vitest": "^5.1.0",
     "zod": "^4.6.7",
     "@uncage/runtime-acp": "workspace:*"
   }

@@ -64,7 +64,7 @@ function leaves(v: unknown, path = ''): Map<string, unknown> {
  * - `flow.browserTitle`: the example domain "your.site" (a URL, not copy).
  * - ja `flow.allow` / `flow.deny`: the approval buttons as the real UI shows them. @uncage/react-ui has
  *   no Japanese strings, so a Japanese visitor sees "Allow once" / "Deny" (zh has 允许执行 / 拒绝).
- * - `hero.eyebrow` is NOT allowed: "v0.3" stays, but the sentence is translated.
+ * - `hero.eyebrow` is NOT allowed: "1.0" stays, but the sentence is translated.
  * - Brand names, "GitHub", "npm", "MIT", commands and code are not in the dictionaries at all
  *   (they live in the components), so they need no entry here.
  */
@@ -107,23 +107,11 @@ describe('features', () => {
     }
   });
 
-  it('no locale still lists serverless transport as coming soon', () => {
-    for (const d of [getDict('en'), getDict('zh'), getDict('ja')]) {
-      expect(JSON.stringify(d.features.soon)).not.toMatch(/Serverless|无服务器|サーバーレス|Vercel/);
-      expect(d.features.soon).toHaveLength(2);
-    }
-  });
-
-  it('every locale says one command, one approval and lists Windows and Linux as available', () => {
+  it('localizes the labels used by the install example and compatibility badges', () => {
     const [en, zh, ja] = [getDict('en'), getDict('zh'), getDict('ja')];
-    for (const d of [en, zh, ja]) {
-      expect(d.features.available).toHaveLength(11);
-      expect(d.features.soon).toHaveLength(2);
-      expect(JSON.stringify(d.features.soon)).not.toMatch(/Windows|Linux/);
-      expect(JSON.stringify(d.how.steps[0])).not.toMatch(/Two commands|两条命令|コマンドを2つ/);
-    }
-    expect(en.hero.installLabel).toBe('One command, one approval');
-    expect(zh.hero.installLabel).toBe('一条命令，一次批准');
-    expect(ja.hero.installLabel).toBe('コマンド1つ、承認1回');
+    expect(en.hero.installLabel).toBe('Example site installer');
+    expect(zh.hero.installLabel).toBe('示例网站安装命令');
+    expect(ja.hero.installLabel).toBe('サンプルサイトのインストールコマンド');
+    expect([en, zh, ja].map((d) => d.features.statuses.preview)).toEqual(['Preview', '预览', 'プレビュー']);
   });
 });

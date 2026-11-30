@@ -3,7 +3,7 @@ title: Runtimes (1.0)
 description: The 1.0 runtime contract between the Uncage agent and a coding agent (Claude Code, Codex, any ACP agent) — the event set and its hub events, capabilities and enforcement flags, the permission tiers of each runtime, per-site state, shell gating and live status.
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). It does not apply to 0.x runtime adapters. The generated typedoc `api/` pages are regenerated in phase 7 of the rebuild; until then the types in `@uncage/protocol` (`runtime.ts`) are the source of truth.
+> For exported types and signatures, see the [generated API reference](/docs/api/protocol/).
 
 A **runtime** is a coding agent installed on the user's machine. The Uncage agent drives it through one neutral contract, so the hub, the website and the grant logic never see a runtime-specific API. Three packages implement it:
 
@@ -174,6 +174,6 @@ The guard decides each `GrantAction`, including `runtimeAction` (every runtime a
 
 ## Live status
 
-What has been verified against real binaries, and what is still open (Codex and Gemini CLI model turns: not logged in on the test machine), is recorded in [compatibility.md, "1.0 runtimes (phase 3)"](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-runtimes-phase-3). Live suites run only with `UNCAGE_LIVE=1` and never in CI; CI runs the scripted contract suite for every runtime.
+The [1.0 candidate compatibility matrix](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#uncage-10-candidate) reports a real native Codex adapter smoke. The browser-to-agent Codex path, and Gemini CLI model turns, still need verification. Live suites run only with `UNCAGE_LIVE=1`; CI runs the scripted contract suite.
 
 Runs inside the OS sandbox: Claude Code and Claude Code over ACP ran live under Seatbelt on macOS (adversarial runs, every attack blocked); no runtime has run live under bubblewrap or Landlock, and Codex and Gemini have not run under any sandbox. See [compatibility.md, "1.0 trust (phase 4)"](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-trust-phase-4).

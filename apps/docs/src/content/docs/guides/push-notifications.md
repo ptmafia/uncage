@@ -1,91 +1,50 @@
 ---
 title: "Push notifications"
-description: "Notify users when their computer needs them: the hub's onAttention hook (approval requested, run completed or failed), at-most-once delivery with stale-event suppression, the ready expoPushNotifier for Expo Push, registering device tokens, and how to test."
+description: "Send Expo push notifications for approvals and run outcomes, manage device registrations, and check delivery receipts."
 ---
 
-When an approval is waiting or a run ends, a user with the app in their pocket should find out. The hub calls your `onAttention` hook for that; you send the push through your own provider. For Expo Push there is a ready handler.
+The hub calls `onAttention` after it commits an approval request or a run that completed or failed. The event is an `Attention` value with kind `approval`, `run.completed`, or `run.failed`. It includes the user and session IDs, the relevant run or approval ID, and a deep link into the session.
 
-## `onAttention`
+The hub tracks this work in the background and logs failures. A failed notification does not fail the run or the approval. On a serverless platform, pass its `waitUntil` callback to `createHub`.
 
-```ts title="attention.ts"
-import type { AttentionEvent, OnAttention } from '@uncage/hub';
-
-export const onAttention: OnAttention = async (e: AttentionEvent, { waitUntil }) => {
-  // e.kind: 'approval_requested' | 'run_completed' | 'run_failed'
-  // e.userId, e.sessionId, e.sessionTitle?, e.machineId, e.machineName?, e.runtime?,
-  // e.approval?: { id, title, category }, e.at (when it happened on the computer)
-  waitUntil(sendPush(e.userId, `${e.kind}: ${e.sessionTitle ?? e.sessionId}`));
-};
-
-declare function sendPush(userId: string, text: string): Promise<void>;
-```
-
-Pass it as `createHub({ …, onAttention })`. How it behaves:
-
-- **Once per event.** It fires after the hub accepted the event, in both `sessionStorage` modes, once per `sessionId:sequence:kind`: an agent that resends, or several hub nodes that all see the event, notify once. The dedupe uses the optional store method `claimOnce(key, { ttlSec, now })` (implemented by the SQL, Postgres and PGlite stores, claims kept for a day). A custom store without `claimOnce` gets per-node in-memory dedupe, best effort.
-- **Delivery is at most once.** If your handler throws or rejects, the error goes to `logger.error` and the event is **not** retried.
-- **Never blocks ingest.** Errors never fail the event. On FaaS platforms the call runs under the request’s `waitUntil`; `ctx.waitUntil` hands more work to the same context.
-- **Stale events are skipped.** An event whose time is older than **10 minutes** (an agent backfilling after a reconnect) never notifies. In `'site'` mode an approval that the stored snapshot already shows answered is skipped too.
-- **Clock note.** “Older” compares the event’s time from the computer’s clock with the hub’s clock. Keep both within a few minutes (NTP). A computer whose clock is more than 10 minutes behind never notifies; the hub logs a warning about it, at most once an hour per machine.
-
-## What leaves your hub
-
-A push goes from your hub to Expo, then to Apple or Google, and shows on the lock screen. The default text is built from the event and the **approval title**, and runtimes set that title from the tool call, so it can name a command or a file path. The default is one line of at most 180 characters (it includes the approval title and the session title), but it still reaches those services and the lock screen. If that is too much for your users, return a generic text from `message`:
-
-```ts
-import { expoPushNotifier } from '@uncage/hub';
-
-declare const tokensFor: (userId: string) => Promise<string[]>;
-
-expoPushNotifier({
-  tokensFor,
-  message: (e) => ({ title: 'Uncage', body: e.approval ? 'An action needs your approval' : 'Your run has finished' }),
-});
-```
-
-## `expoPushNotifier`
+## Send with Expo Push
 
 ```ts title="hub.ts"
-import { expoPushNotifier } from '@uncage/hub';
+import { createHub, type HubOptions, type HubStore } from '@uncage/hub';
+import { createExpoPusher } from '@uncage/hub/push-expo';
 
-declare const tokenDb: {
-  list(userId: string): Promise<string[]>;
-  remove(token: string): Promise<void>;
-};
+declare const site: HubOptions;
+declare const store: HubStore;
+declare const tokensFor: (userId: string) => Promise<string[]>;
+declare const removeToken: (token: string) => Promise<void>;
 
-export const onAttention = expoPushNotifier({
-  // The user's Expo push tokens, from YOUR database: the hub never stores them.
-  tokensFor: (userId) => tokenDb.list(userId),
-  // Expo reported DeviceNotRegistered (app uninstalled): delete the token.
-  onInvalidToken: (token) => tokenDb.remove(token),
-});
+const expo = createExpoPusher({ tokensFor, removeToken, store });
+export const hub = createHub({ ...site, store, onAttention: expo.send });
+export const pollPushReceipts = () => expo.pollReceipts();
 ```
 
-It uses only `fetch`, so it runs anywhere the hub does (it is exported from the Web-standard root). It sends one message per token, in requests of at most 100, with `data: { sessionId, approvalId?, kind }` so the app can open the right chat.
+`tokensFor` reads Expo tokens from your site's database. `removeToken` deletes a registration when Expo reports `DeviceNotRegistered`. Pass `accessToken` if enhanced push security is enabled for your Expo project. The default Android notification channel is `uncage`.
 
-| Option | |
+Schedule `pollPushReceipts` on a timer or cron. The pusher checks receipts once tickets are at least 15 minutes old. Passing the hub's store keeps tickets across restarts and lets several nodes share the receipt work. Use the optional `onError` callback to observe Expo send and receipt errors.
+
+## Notification content
+
+By default the notification shows a generic message and includes the event kind, session ID, and session deep link for navigation. Notifications for the same session replace one another where the platform supports it. If you opt in with `attentionContent: true`, session or approval text may appear in the push payload and on the lock screen.
+
+## Register device tokens
+
+After sign-in, the Expo app requests permission, calls `getExpoPushTokenAsync({ projectId })`, and registers the result with the site. In `examples/connected-demo`:
+
+| Request | Behavior |
 | --- | --- |
-| `tokensFor(userId)` | Required. The user’s Expo push tokens. |
-| `accessToken` | Expo access token when enhanced push security is on. |
-| `message(e)` | `{ title, body }` per event, or `null` to send nothing. The default is short English text (`defaultPushMessage`); localize here. |
-| `onInvalidToken(token)` | Called for tokens Expo reports as `DeviceNotRegistered`. |
-| `fetch`, `endpoint` | Replace `fetch` or the Expo endpoint (tests). |
-| `timeoutMs` | A request to Expo unanswered after this is aborted and the call rejects (the hub logs it). Default `15000`. |
+| `POST /api/app/push-tokens` with `{ token, platform }` | Binds the token to the authenticated app login. `platform` is `ios` or `android`. |
+| `DELETE /api/app/push-tokens/:token` | Removes that login's registration. The token is URL-encoded. |
+| `POST /api/app/token/revoke` | Ends the login and removes all push registrations for that login. Accepts `{ refreshToken }` when the access token is unavailable. |
 
-It rejects (and the hub logs, with error codes and counts but never tokens) when a request fails or times out, when `onInvalidToken` throws, or when Expo refused messages for another reason, for example `InvalidCredentials`. When several sends fail, it rejects with an `AggregateError` that holds all of them.
+Send the app access token in an `Authorization: Bearer` header for registration and removal. A registration belongs to one device login at a time. The demo polls Expo receipts from its Node timer and the secret-protected `/api/cron/sweep` route.
 
-## Registering tokens
+## Test delivery
 
-The app asks permission, gets its token with `expo-notifications` (`getExpoPushTokenAsync({ projectId })`) and sends it to **your** backend, which stores it per user. `examples/connected-demo` has `POST /api/app/push-token` `{ token }` (and `DELETE` on sign-out), validates the token shape and keeps at most 10 per user (oldest dropped). It also drops tokens not re-registered for 30 days. A token belongs to one user at a time: the latest sign-in on the device wins, so a shared device does not leak notifications to the previous user. Treat tokens as semi-secret. In the demo, set `EXPO_PUSH=1` (and optionally `EXPO_ACCESS_TOKEN`) to switch the hub’s `onAttention` on.
+Inject a test `fetch` when creating the pusher to verify the Expo payload and receipt handling. Remote push requires a development build and configured push credentials for the target platform. The Expo example has automated checks. Device delivery remains to be verified.
 
-## What works where
-
-- Remote push needs a **development build**: Expo Go has none on Android since SDK 53.
-- **Android:** a free Expo account with EAS builds an Android development build; a free Firebase project supplies FCM credentials. Built and unit-tested against a fake Expo endpoint; **awaiting device confirmation**.
-- **iOS:** needs a paid Apple Developer account (APNs). Implemented and configurable; **not verified on a device**.
-
-## Testing
-
-Unit-test the handler with a fake `fetch` (the option exists for that) and a hub whose agent emits `approval.requested`: expect one call, none for the same sequence again, none for events older than ten minutes. The hub’s own tests do exactly this.
-
-See also [mount the hub](/docs/guides/mount-the-hub/#createhub-options) and [React Native apps](/docs/guides/react-native/).
+See [React Native apps](/docs/guides/react-native/) and [Authenticate apps](/docs/guides/authenticate-apps/).

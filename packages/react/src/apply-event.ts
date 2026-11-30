@@ -123,6 +123,29 @@ function ensureAssistant(s: SessionState, messageId: string, e: HubEvent): Sessi
   return addItem(s, item);
 }
 
+function appendDelta(s: SessionState, message: AssistantMessageItem | UserMessageItem, index: number, text: string, payload: Record<string, unknown>): SessionState {
+  const id = message.id;
+  const previous = Object.hasOwn(s.chunks, id) ? s.chunks[id]! : { next: 0, text: message.text };
+  if (index < previous.next || (previous.pending && Object.hasOwn(previous.pending, index))) return s;
+
+  let chunk: SessionState['chunks'][string] = { next: previous.next + 1, text: previous.text + text };
+  let display = chunk.text;
+  if (index !== previous.next || previous.pending) {
+    // In normal order no previous chunks need to be copied, sorted or joined again.
+    const pending = { ...previous.pending, [index]: text };
+    chunk = { next: previous.next, text: previous.text };
+    while (Object.hasOwn(pending, chunk.next)) {
+      chunk.text += pending[chunk.next]!;
+      delete pending[chunk.next++];
+    }
+    const waiting = Object.keys(pending).map(Number).sort((a, b) => a - b);
+    if (waiting.length > 0) chunk.pending = pending;
+    display = chunk.text + waiting.map((key) => pending[key]).join('');
+  }
+  const next = { ...s, chunks: { ...s.chunks, [id]: chunk } };
+  return replaceItem(next, s.index[`${message.kind}:${id}`]!, withSpilled({ ...message, text: display }, payload));
+}
+
 function reduce(s: SessionState, e: HubEvent): SessionState {
   const p = e.payload as Record<string, unknown>;
   switch (e.type) {
@@ -180,35 +203,23 @@ function reduce(s: SessionState, e: HubEvent): SessionState {
     }
     case 'message.delta': {
       const { messageId, chunkIndex, text } = p as { messageId: string; chunkIndex: number; text: string };
-      if (s.index[`user:${messageId}`] !== undefined) {
-        return patchItem<UserMessageItem>(s, 'user', messageId, (m) => ({ ...m, text: m.text + text }));
-      }
+      const user = getItem<UserMessageItem>(s, 'user', messageId)?.[0];
+      if (user) return user.completed ? s : appendDelta(s, user, chunkIndex, text, p);
       const next = ensureAssistant(s, messageId, e);
       const [msg] = getItem<AssistantMessageItem>(next, 'assistant', messageId)!;
-      const chunks = next.chunks[messageId] ?? {};
-      // Keyed by messageId + chunkIndex: a chunk seen before is ignored; a completed message is final.
-      if (!msg.streaming || Object.hasOwn(chunks, chunkIndex)) return next;
-      const updated = { ...chunks, [chunkIndex]: text };
-      const ordered = Object.keys(updated)
-        .map(Number)
-        .sort((a, b) => a - b)
-        .map((k) => updated[k])
-        .join('');
-      return patchItem<AssistantMessageItem>({ ...next, chunks: { ...next.chunks, [messageId]: updated } }, 'assistant', messageId, (m) =>
-        withSpilled({ ...m, text: ordered }, p),
-      );
+      return msg.streaming ? appendDelta(next, msg, chunkIndex, text, p) : next;
     }
     case 'message.completed': {
       const { messageId, text } = p as { messageId: string; text: string };
-      if (s.index[`user:${messageId}`] !== undefined) {
-        return patchItem<UserMessageItem>(s, 'user', messageId, (m) => withSpilled({ ...m, text }, p));
-      }
-      const next = ensureAssistant(s, messageId, e);
-      const { [messageId]: _done, ...chunks } = next.chunks;
+      const { [messageId]: _done, ...chunks } = s.chunks;
       void _done;
+      const next = { ...s, chunks };
+      if (s.index[`user:${messageId}`] !== undefined) {
+        return patchItem<UserMessageItem>(next, 'user', messageId, (m) => withSpilled({ ...m, text, completed: true }, p));
+      }
       // A spilled text is only a preview of the answer: keep a longer streamed text that it begins.
       const spilledText = spilledOf(p).spilled?.some((x) => x.field === 'text') === true;
-      return patchItem<AssistantMessageItem>({ ...next, chunks }, 'assistant', messageId, (m) =>
+      return patchItem<AssistantMessageItem>(ensureAssistant(next, messageId, e), 'assistant', messageId, (m) =>
         withSpilled({ ...m, text: spilledText && m.text.length > text.length && m.text.startsWith(text) ? m.text : text, streaming: false }, p),
       );
     }

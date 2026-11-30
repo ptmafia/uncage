@@ -3,9 +3,9 @@ title: Chat UI (1.0)
 description: "@uncage/react-ui in Uncage 1.0: the default Kumi-style chat, and what each control does."
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). The package README has every prop: [`@uncage/react-ui`](https://github.com/ptmafia/uncage/blob/design/1.0/packages/react-ui/README.md).
+> This page describes Uncage **1.0** (`1.0.0-next`). The package README has every prop: [`@uncage/react-ui`](https://github.com/ptmafia/uncage/blob/main/packages/react-ui/README.md).
 
-> The `uncage connect` command shown in these screens belongs to the 1.0 `uncage` CLI, which arrives in phase 6 and is not released yet. Until then a computer pairs through `connectLoopback` / `connectTicket` in `@uncage/agent` ([example](https://github.com/ptmafia/uncage/blob/design/1.0/examples/web-chat/e2e/stack.ts)).
+> Install the [1.0 CLI](/docs/start/install-on-your-computer/) before running `uncage connect`.
 
 `@uncage/react-ui` is the ready-made chat: a session sidebar, the conversation and a Claude Code–style composer, in a warm, quiet look (paper canvas, ink buttons, tool steps without boxes, an amber card for approvals). It is built on [`@uncage/react`](/docs/reference/react/), so everything it shows comes from the session's event log and everything you click goes to the hub.
 

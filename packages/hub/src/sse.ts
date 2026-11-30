@@ -1,5 +1,6 @@
 import { EVENT_TYPE_PATTERN, type HubEvent } from '@uncage/protocol';
 import { waitForLog, type Bus, type LogRef } from './bus/index.js';
+import { HubHttpError } from './http/errors.js';
 import type { HubLogger } from './logger.js';
 
 /**
@@ -89,7 +90,9 @@ export function eventStream(o: EventStreamOptions): ReadableStream<Uint8Array> {
           });
         } catch (e) {
           // The client resumes by cursor; a failed read only ends this window early.
-          o.logger.warn('uncage hub: event stream read failed', { log: o.log, after: cursor, error: String(e) });
+          if (!(e instanceof HubHttpError && e.status === 404)) {
+            o.logger.warn('uncage hub: event stream read failed', { log: o.log, after: cursor, error: String(e) });
+          }
           return finish();
         }
         if (done) return;

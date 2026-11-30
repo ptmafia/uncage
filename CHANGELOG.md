@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.0-next.0 — 2026-11-30
+
+- Rebuilt the Hub, agent, runtime adapters and browser client on the 1.0 protocol.
+- Added `uncage connect`, the foreground agent and per-user service, the local dashboard, and `uncage serve` with an embedded Hub and browser chat.
+- Added Redis pub/sub for shared PostgreSQL hubs, upload cleanup and persisted push receipts.
+- 0.x users need a fresh agent installation and must pair their sites again. `@uncage/core` and `@uncage/server` are retired from the 1.0 workspace.
+- See [compatibility](docs/compatibility.md) for the current verification results.
+
+## 0.4.1 — 2026-11-18
+
+The 0.4.1 security update hardened device approval and made push notifications content-free by
+default. [Archived release notes](https://github.com/ptmafia/uncage/blob/7cdeb9ad8a39f40fc93ad07e1f383ff670193c45/CHANGELOG.md#041--2026-11-18)
+
 ## 0.4.0 — 2026-11-10
 
 React Native apps and browser extensions become entry points, and one installed agent serves every Uncage site. All public `@uncage/*` packages move to 0.4.0 together.

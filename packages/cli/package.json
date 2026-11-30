@@ -1,6 +1,6 @@
 {
   "name": "@uncage/cli",
-  "version": "0.4.1",
+  "version": "1.0.0-next.0",
   "description": "The `uncage` command: connect this computer to websites, run the Uncage agent, and serve Local Mode",
   "type": "module",
   "engines": {

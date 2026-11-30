@@ -325,7 +325,37 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
         [s.id, s.userId, s.machineId, s.runtime, s.title ?? null, s.status, json(s.settings), s.lastSeq, s.createdAt],
       );
     },
-    getSession: (id) => one(`SELECT * FROM ${t.sessions} WHERE id = $1`, [id], toSession),
+    getSession: (id, options) =>
+      one(`SELECT * FROM ${t.sessions} WHERE id = $1${options?.forUpdate ? ' FOR UPDATE' : ''}`, [id], toSession),
+    async deleteSession({ id, machineId }) {
+      // Keep cancelRun commands: a machine may already have fetched a startRun before it was cancelled.
+      await c.query(
+        `DELETE FROM ${t.commands} WHERE machine_id = $2 AND (
+           (op IN ('createSession', 'startRun', 'updateSettings') AND args->>'sessionId' = $1)
+           OR (op = 'decide' AND args->>'approvalId' IN (SELECT id FROM ${t.approvals} WHERE session_id = $1 AND machine_id = $2))
+           OR (op = 'toolResult' AND args->>'toolCallId' IN (SELECT id FROM ${t.toolCalls} WHERE session_id = $1 AND machine_id = $2))
+         )`,
+        [id, machineId],
+      );
+      // File writers lock the same rows before changing a file or its chunks. Collect references
+      // after taking those locks so we release the current hashes even if an upload just finished.
+      const { rows: files } = await c.query<{ sha256: string }>(
+        `SELECT sha256 FROM ${t.files} WHERE session_id = $1 ORDER BY id FOR UPDATE`, [id],
+      );
+      const { rows: chunks } = await c.query<{ sha256: string }>(
+        `DELETE FROM ${t.fileChunks} WHERE file_id IN (SELECT id FROM ${t.files} WHERE session_id = $1) RETURNING sha256`, [id],
+      );
+      await c.query(
+        `DELETE FROM ${t.runFiles} WHERE file_id IN (SELECT id FROM ${t.files} WHERE session_id = $1)
+           OR run_id IN (SELECT id FROM ${t.runs} WHERE session_id = $1)`, [id],
+      );
+      await c.query(`DELETE FROM ${t.files} WHERE session_id = $1`, [id]);
+      for (const table of [t.toolCalls, t.approvals, t.events, t.runs]) {
+        await c.query(`DELETE FROM ${table} WHERE session_id = $1`, [id]);
+      }
+      await c.query(`DELETE FROM ${t.sessions} WHERE id = $1`, [id]);
+      return [...files, ...chunks].map((row) => row.sha256);
+    },
     listSessions: (userId) =>
       all(`SELECT * FROM ${t.sessions} WHERE user_id = $1 ORDER BY created_at, id`, [userId], toSession),
     async updateSession(id, patch: SessionPatch) {
@@ -554,7 +584,7 @@ function hubTx(raw: SqlClient, t: Tables): HubTx {
       );
       return rows.length > 0 ? 'inserted' : 'exists';
     },
-    getFile: (id) => one(`SELECT * FROM ${t.files} WHERE id = $1`, [id], toFile),
+    getFile: (id, options) => one(`SELECT * FROM ${t.files} WHERE id = $1${options?.forUpdate ? ' FOR UPDATE' : ''}`, [id], toFile),
     async markFileReady(id) {
       const { rows } = await c.query(`UPDATE ${t.files} SET state = 'ready' WHERE id = $1 AND state = 'pending' RETURNING id`, [id]);
       return rows.length > 0;

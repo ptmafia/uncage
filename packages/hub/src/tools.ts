@@ -210,6 +210,8 @@ export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
       store.tx(async (t) => {
         const machine = await t.lockMachine(call.machineId);
         if (!machine) return null;
+        const current = await t.getToolCall(machineId, id);
+        if (current?.sessionId !== call.sessionId) return null;
         if (!(await t.completeToolCall(machineId, id, final, deps.nodeId))) return null;
         return (await appendToolResult(t, machine.id, id, final, deps.now().toISOString())).seq;
       });

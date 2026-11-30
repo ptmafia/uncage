@@ -1,6 +1,7 @@
 export { createUncageClient, MAX_CONSECUTIVE_FAILURES, POLL_WAIT_SECONDS, uploadContentType } from './client.js';
 export type {
   ConnectionState,
+  RequestOptions,
   RNFile,
   StartRunOptions,
   SubscribeHandlers,

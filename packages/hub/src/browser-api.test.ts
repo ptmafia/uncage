@@ -93,6 +93,58 @@ const agentReport = (from: number, reports: unknown[]) =>
   );
 const delta = (seq: number) => ({ seq, at: AT, kind: 'event', sessionId: 's1', type: 'message.delta', payload: { messageId: 'x', chunkIndex: seq, text: `t${seq}` } });
 
+describe('DELETE /api/sessions/:id', () => {
+  it.each(['queued', 'running'] as const)('refuses a %s run without deleting the session', async (state) => {
+    await setRun('active', state);
+    const result = await call('DELETE', '/api/sessions/s1');
+    expect(result).toMatchObject({ status: 409, json: { code: 'session_busy' } });
+    expect(await store.tx((t) => t.getSession('s1'))).not.toBeNull();
+  });
+
+  it('removes owned session data and obsolete commands while preserving cancellation and the machine cursor', async () => {
+    await setRun('finished', 'cancelled');
+    await store.tx(async (t) => {
+      await t.insertApproval({ id: 'a1', sessionId: 's1', runId: 'finished', machineId: 'm1', title: 'Approve', createdAt: AT });
+      await t.insertToolCall({ id: 't1', sessionId: 's1', runId: 'finished', machineId: 'm1', name: 'tool', input: {}, state: 'pending', createdAt: AT });
+      await t.appendEvent({ sessionId: 's1', v: [1, 0], type: 'run.cancelled', runId: 'finished', at: AT, payload: { runId: 'finished' } });
+      await t.appendCommand('m1', { id: 'other', op: 'updateSettings', args: { sessionId: 's2' }, at: AT });
+      await t.appendCommand('m1', { id: 'cancel:finished', op: 'cancelRun', args: { runId: 'finished' }, at: AT });
+      await t.appendCommand('m1', { id: 'run:s1:key', op: 'startRun', args: { sessionId: 's1', runId: 'finished', prompt: 'removed' }, at: AT });
+      await t.appendCommand('m1', { id: 'decide:a1', op: 'decide', args: { approvalId: 'a1', decision: 'allow' }, at: AT });
+      await t.appendCommand('m1', { id: 'tool:t1', op: 'toolResult', args: { toolCallId: 't1', ok: true }, at: AT });
+    });
+
+    expect((await call('DELETE', '/api/sessions/s1', { user: 'u2' })).status).toBe(404);
+    expect((await call('DELETE', '/api/sessions/s1', { headers: { origin: 'https://other.test' } })).status).toBe(403);
+    expect((await hub.handle(req('DELETE', '/api/sessions/s1')))?.status).toBe(204);
+    expect((await call('DELETE', '/api/sessions/s1')).status).toBe(404);
+    expect((await call('GET', '/api/sessions')).json.sessions).toEqual([]);
+    expect(await events('s1')).toEqual([]);
+    expect(await store.tx((t) => t.getRun('finished'))).toBeNull();
+    expect(await store.tx((t) => t.getApproval('m1', 'a1'))).toBeNull();
+    expect(await store.tx((t) => t.getToolCall('m1', 't1'))).toBeNull();
+    expect((await commands()).map((c) => c.id)).toEqual(['other', 'cancel:finished']);
+    expect(await store.tx((t) => t.lastCommandSeq('m1'))).toBe(5);
+  });
+
+  it('ends an open event stream and returns 404 to subsequent readers', async () => {
+    await hub.close();
+    hub = make({ longPollMs: 5000 });
+    const stream = await hub.handle(req('GET', '/api/sessions/s1/events', { headers: { accept: 'text/event-stream' } }));
+    expect(stream?.status).toBe(200);
+    const reader = stream!.body!.getReader();
+    try {
+      const poll = call('GET', '/api/sessions/s1/events');
+      expect((await hub.handle(req('DELETE', '/api/sessions/s1')))?.status).toBe(204);
+      expect(await poll).toMatchObject({ status: 404, json: { code: 'not_found' } });
+      expect((await reader.read()).done).toBe(true);
+      expect((await call('GET', '/api/sessions/s1/events')).status).toBe(404);
+    } finally {
+      await reader.cancel();
+    }
+  });
+});
+
 describe('auth', () => {
   it('every browser route needs a user', async () => {
     for (const [m, p] of [['GET', '/api/machines'], ['GET', '/api/sessions'], ['POST', '/api/sessions'], ['POST', '/api/sessions/s1/runs'], ['POST', '/api/runs/r1/cancel'], ['GET', '/api/sessions/s1/events'], ['POST', '/api/sessions/s1/settings'], ['GET', '/api/site'], ['GET', '/api/files/f1']] as const) {

@@ -4,6 +4,19 @@
 
 ### Major Changes
 
+- Uncage 1.0 rebuilds the Hub, agent, CLI, runtime adapters and browser clients on the 1.0 protocol. The CLI supports Local Mode with `uncage serve` and connects to sites with `uncage connect`. A site can run on Node with PostgreSQL and Redis, or run the Hub over HTTP in a serverless environment.
+
+  This major version requires a fresh installation. Uninstall the 0.x agent and service, then pair each site again. Local agent state and the 0.x protocol do not carry over.
+
+### Patch Changes
+
+- Updated dependencies
+  - @uncage/protocol@1.0.0-next.0
+
+## 1.0 development snapshot
+
+### Major Changes
+
 - Rewrite for Uncage 1.0. The agent is now a small outbound-only process: one site link per hub (HTTP long-poll, WebSocket, or `auto`), a durable bounded outbox with report cursors (no gap detection or resend-from-local-log), a JSONL audit log, a `GrantGuard` seam that every command and runtime action passes (placeholder guard until phase 4), and isolated runtime loading (unstable runtime interface until phase 3). It stores no session data: state is `~/.uncage/sites/<siteKey>/{state.json,outbox.jsonl,audit.jsonl}`. Breaking: no compatibility with 0.x wire formats, files, or APIs, and `@uncage/core` is no longer a dependency.
 
 ## 0.4.0

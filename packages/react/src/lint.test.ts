@@ -25,6 +25,10 @@ describe('DOM globals', () => {
     expect(await lint('export const w = window.innerWidth + document.title.length;\n', 'src/web/x.ts')).toEqual([]);
   });
 
+  it('forbids DOM globals accessed through the global object', async () => {
+    expect(await lint('export const values = [globalThis.document, globalThis["localStorage"], self.navigator];', 'src/x.ts')).toHaveLength(3);
+  });
+
   it('allows a local binding of the same name', async () => {
     expect(await lint('export function f(location: string) { return location; }\n', 'src/x.ts')).toEqual([]);
   });

@@ -11,6 +11,21 @@ These are the versions each adapter has been verified against. Live checks run o
 | OpenCode over ACP | `@uncage/runtime-acp` (preset `opencode`: `opencode acp`) | `opencode-ai` (registry binary) | — | **Protocol-compatible, not verified live.** The command matches the ACP registry entry. Not run. |
 | Fake ACP agent | `@uncage/runtime-acp` | `@uncage/testkit` fake ACP agent (stdio, ACP v1) | 2026-11-08 | **Contract suite passes** (`pnpm --filter @uncage/runtime-acp test`): the adapter contract, approvals, site tools over HTTP and the stdio bridge, resume/load, cancel ordering, crashes, process groups. |
 
+## Uncage 1.0 candidate
+
+The 1.0 candidate was tested on macOS 26.6.2 with Node 24.15.0 and 26.13.1, Playwright 1.65.1,
+PostgreSQL 16 and Redis 7. Historical records below cover the earlier versions indicated there.
+
+| Surface | Status | Evidence |
+| --- | --- | --- |
+| CLI and Local Mode | <!-- id:cli-v1-fake status:mock --> Verified against a fake runtime | One-time browser login, completion, an approved workspace write and cancellation. |
+| Connected Mode | <!-- id:connected-v1-fake status:mock --> Verified against a fake runtime | Browser and ticket pairing, revoke while the daemon runs, a grant update and two Hub nodes with PostgreSQL and Redis. |
+| Chromium extension | <!-- id:extension-v1-fake status:mock --> Verified against a fake runtime | The built unpacked extension panel ran a prompt with a signed-in site's cookie. |
+| Expo device app | <!-- id:expo-v1 status:preview --> Preview | A physical iOS or Android device run remains open. |
+| macOS service and diagnostics | <!-- id:launchd-v1 status:live --> Verified live | From the installed candidate in a temporary home, launchd installed and started the agent, status confirmed it, and uninstall removed the job and link handler. Doctor reported Seatbelt and Keychain available. |
+| Claude Code under Local Mode | <!-- id:claude-v1 status:unverified --> Not verified | Claude Code 2.1.332 started a run. The signed-in organization disables Claude Code subscription access, and the model request was refused. A permitted sign-in or an Anthropic API key is needed to complete it. |
+| Native Codex adapter | <!-- id:codex-v1-smoke status:live --> Verified live | A real pinned Codex 0.170.0 turn returned the expected text in the adapter smoke test. The sandboxed browser-to-agent path is a separate check. |
+
 ## Live E2E run record
 
 `UNCAGE_LIVE=1 pnpm e2e:live`, 2026-11-06: 7 passed in 1.2 min, in two consecutive full runs.

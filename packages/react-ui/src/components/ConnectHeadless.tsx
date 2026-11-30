@@ -28,11 +28,11 @@ export interface ConnectHeadlessProps {
 /** A ticket being shown: everything the poll needs, kept from issue to the end of the grace period. */
 type Issued = {
   ticket: TicketIssueResponse;
-  /** Local clock: when the ticket stops working (request start + its TTL, so never later than the hub's). */
+  /** Local clock: request start plus the lifetime reported by the hub. */
   deadline: number;
   /** Ids on the account before the ticket existed. */
   baseline: Set<string>;
-  /** Hub clock: when the hub issued the ticket (`expiresAt − TTL`); NaN when `expiresAt` cannot be read. */
+  /** Hub clock: when the hub issued the ticket. */
   issuedAt: number;
 };
 
@@ -73,7 +73,7 @@ const clock = (ms: number) => {
 
 /**
  * "Connect a headless computer" (spec §6.5 ticket flow, for SSH servers, CI, WSL, remote dev
- * machines): issues a one-time ticket (`issueTicket`, 10 minutes, single use, bound to the account)
+ * machines): issues a single-use ticket bound to the account
  * and shows `uncage connect <site> --ticket …` with a copy button, the hub's warning ("Do not send
  * this command to anyone, including support.") in an amber block and a countdown. Polls
  * `machines()` every 3 s until the ticket expires and for 30 s after (an exchange just before expiry
@@ -97,32 +97,36 @@ function ConnectHeadlessView({ client: clientProp, pollMs = TICKET_POLL_MS, onCo
   const [now, setNow] = useState(() => Date.now());
   const onConnectedRef = useRef(onConnected);
   onConnectedRef.current = onConnected;
-  const mounted = useRef(true);
-  useEffect(
-    () => () => {
-      mounted.current = false;
-    },
-    [],
-  );
+  const lifetime = useRef<AbortSignal>(undefined);
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller.signal;
+    return () => controller.abort();
+  }, [client]);
 
   const issue = async () => {
+    const signal = lifetime.current;
+    if (!signal || signal.aborted) return;
     setPhase({ kind: 'issuing' });
     try {
       // Computers already on the account are not the ticket's.
-      const before = await client.machines();
-      // `expiresAt` is hub time and this clock may disagree with it by any amount, so it is never
-      // compared with `Date.now()`. The hub issues the ticket after this request starts, so it works
-      // at least until `sent + TTL` here: the countdown and the polling window use that.
+      const before = await client.machines({ signal });
+      if (signal.aborted) return;
       const sent = Date.now();
-      const ticket = await client.issueTicket();
-      if (!mounted.current) return;
-      setNow(Date.now());
-      setPhase({
-        kind: 'issued',
-        issued: { ticket, deadline: sent + TICKET_TTL_MS, baseline: new Set(before.map((m) => m.id)), issuedAt: Date.parse(ticket.expiresAt) - TICKET_TTL_MS },
-      });
+      const ticket = await client.issueTicket({ signal });
+      if (signal.aborted) return;
+      // Use the hub's two timestamps to compute a lifetime on the local clock, even if it is skewed.
+      const expiresAt = Date.parse(ticket.expiresAt);
+      const hubIssuedAt = Date.parse(ticket.issuedAt ?? '');
+      const lifetime = expiresAt - hubIssuedAt;
+      const deadline = sent + (Number.isFinite(lifetime) ? Math.max(0, lifetime) : TICKET_TTL_MS);
+      const issuedAt = Number.isFinite(hubIssuedAt) ? hubIssuedAt : expiresAt - TICKET_TTL_MS;
+      const issued = { ticket, deadline, baseline: new Set(before.map((m) => m.id)), issuedAt };
+      const shownAt = Date.now();
+      setNow(shownAt);
+      setPhase(shownAt < deadline ? { kind: 'issued', issued } : { kind: 'expired', issued, settled: false });
     } catch (e) {
-      if (mounted.current) setPhase({ kind: 'idle', error: t.headlessFailed(errorMessage(t, e)) });
+      if (!signal.aborted) setPhase({ kind: 'idle', error: t.headlessFailed(errorMessage(t, e)) });
     }
   };
 
@@ -130,10 +134,11 @@ function ConnectHeadlessView({ client: clientProp, pollMs = TICKET_POLL_MS, onCo
   const issued = phase.kind === 'issued' || phase.kind === 'expired' ? phase.issued : undefined;
   useEffect(() => {
     if (!issued) return;
+    const controller = new AbortController();
     let stopped = false;
     const ours = (p: Phase) => (p.kind === 'issued' || p.kind === 'expired') && p.issued === issued;
     const check = () =>
-      client.machines().then(
+      client.machines({ signal: controller.signal }).then(
         (machines) => {
           if (stopped) return;
           const joined = ticketMachine(machines, issued);
@@ -165,6 +170,7 @@ function ConnectHeadlessView({ client: clientProp, pollMs = TICKET_POLL_MS, onCo
     }, 1000);
     return () => {
       stopped = true;
+      controller.abort();
       clearInterval(tick);
       clearInterval(poll);
     };

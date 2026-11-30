@@ -30,6 +30,8 @@ const client = createUncageClient({ baseUrl: '/uncage' });
 | `fetch` | global `fetch` | React Native: pass `fetch` from `expo/fetch` so event streams have a readable body. |
 | `headers` | none | `() => Record<string, string>` (may be async), awaited before every request and stream attempt, e.g. `{ authorization: 'Bearer <app token>' }` in a native app or extension. |
 | `credentials` | the platform's | Passed to every fetch. Browsers on the site's own origin send the user's cookie by default; use `'include'` for a hub on another origin. |
+| `requestTimeoutMs` | `30000` | Deadline for one-off REST calls, including header lookup and response decoding. `0` disables it. |
+| `uploadTimeoutMs` | `120000` | Deadline per upload attempt. `0` disables it. |
 | `transport` | `'auto'` | `'auto'`: SSE over fetch, long-poll when SSE cannot work. `'sse'` / `'poll'`: only that one. |
 
 The hub identifies the user with your site's `getUser(req)`: a session cookie in the browser, or the
@@ -51,7 +53,7 @@ headers you pass (bearer app tokens from `@uncage/hub/app-tokens` for RN and ext
 | `fileUrl(fileId, { inline? })` | `GET /files/:id` | a URL (downloads are `attachment` unless `inline`) |
 | `pairInfo({ challenge, callback, state })` | `GET /pair?challenge&callback&state` | `PairInfoResponse`: site origin, manifest, signed-in account (for the pair page) |
 | `approvePair({ challenge, callback, state })` | `POST /pair/approve` | `{ redirect }`: navigate there (the agent's loopback callback) |
-| `issueTicket()` | `POST /pair/tickets` | `{ ticket, expiresAt, command, warning }` for a computer without a browser |
+| `issueTicket()` | `POST /pair/tickets` | `{ ticket, issuedAt?, expiresAt, command, warning }` for a computer without a browser |
 | `siteInfo()` | `GET /site` | `{ origin, manifest, manifestHash }` (cap permission tiers by `manifest.maxPermission`) |
 | `subscribe(sessionId, handlers, { after? })` | `GET /sessions/:id/events` | a `Subscription` (below) |
 
@@ -61,12 +63,16 @@ browser). Uploads send the raw file instead, with `x-uncage-upload: 1`, `x-uncag
 corrected; an empty type falls back by extension). The hub limits a file to 25 MiB by default
 (`413 file_too_large`) and a run to 20 attachments; it sanitizes file names.
 
+REST calls accept a final `{ signal }` option. A caller abort rejects with the signal's reason.
+A deadline rejects with `UncageClientError` with `code: 'timeout'` and `terminal: false`.
+Subscriptions use their own connection and idle watchdogs.
+
 **Retries are safe where they happen.** `startRun` and `uploadFile` carry an idempotency key
 (generated with `crypto.randomUUID()` when you pass none) and retry up to 3 times, with the same
 key, on a network error or 502 / 503 / 504; the hub answers a replay with the same run or file.
 Nothing else is retried.
 
-**Errors.** Every failure is an `UncageClientError` with `code` (the hub's code such as
+**Errors.** Request failures use `UncageClientError` with `code` (the hub's code such as
 `session_busy`, `not_found`, `grant_denied`, `file_too_large`, or the client's own
 `network_error`, `http_error`, `timeout`, `invalid_response`, `headers_failed`,
 `stream_unsupported`, `offline`), `message`, `status` (when there was a response), `details`, and
@@ -104,8 +110,8 @@ microtask) but does not stop the stream.
 - **Long-poll fallback.** When the platform has no streaming body (`res.body` null or without
   `getReader`, e.g. older React Native fetch) or SSE fails twice in a row, the client switches to
   JSON long-poll on the same endpoint: `?after=<cursor>&wait=25`; state `polling`. A hub that
-  ignores `wait` and answers at once is paced to about one request a second. It stays on long-poll
-  until `reconnect()`.
+  ignores `wait` and answers at once is paced to about one request a second. Once the client
+  switches to long-poll, `resume()` keeps polling and `reconnect()` probes SSE again.
 - **Failures** (network errors, 5xx, 429, a stream silent for 45 s, no response headers in 15 s, a
   long-poll unanswered for 45 s) back off 0.5 s doubling to 30 s with ±25% jitter; state
   `reconnecting`. The first error of a streak goes to `onError` with `terminal: false`.

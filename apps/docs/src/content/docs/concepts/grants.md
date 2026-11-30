@@ -3,7 +3,7 @@ title: Grants (1.0)
 description: What a site declares it may do on a user's computer (the capability manifest), what the local confirmation shows, how the signed grant is stored and checked, and how upgrades, pending manifests, acceptance and revocation work.
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). It does not apply to 0.x, which had no grants. The `uncage` commands named here (`uncage connect`, `uncage sites accept`, `uncage sites revoke`) arrive with the CLI in phase 6 of the rebuild; today the same steps are library calls in `@uncage/agent` (`connectLoopback`, `connectTicket`, `acceptSite`, `revokeSite`).
+> Use the Uncage **1.0** [CLI](/docs/reference/cli/) to connect sites and review or revoke grants on the computer.
 
 A site never gets more than its user agreed to **on the computer itself**. The site declares what it wants in a **capability manifest**. The Uncage agent shows that manifest to the person at the computer, and if they accept it, the agent stores a signed **grant**. From then on the agent checks every command and every runtime action against that grant (invariant I4 of the design). The hub keeps a copy of each machine's grant state for display and prechecks only. It is not the boundary.
 

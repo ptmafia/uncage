@@ -3,7 +3,7 @@ title: Browser client (1.0)
 description: "@uncage/client in Uncage 1.0: the hub's browser API from a web page, React Native app or extension, and how the session event stream resumes, falls back to long-poll and stops."
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). The package README has the full method table: [`@uncage/client`](https://github.com/ptmafia/uncage/blob/design/1.0/packages/client/README.md).
+> This page describes Uncage **1.0** (`1.0.0-next`). The package README has the full method table: [`@uncage/client`](https://github.com/ptmafia/uncage/blob/main/packages/client/README.md).
 
 `@uncage/client` is the only transport your UI needs. It calls the hub's browser API under the hub's mount (`<baseUrl>/api/...`) and follows a session's event log. It uses only Web-standard APIs, so the same package runs in browsers, React Native (Hermes) and browser extensions.
 
@@ -56,4 +56,4 @@ It never reconnects in an unbounded loop: `offline` and `failed` stay put until 
 
 ## React Native
 
-Pass `fetch` from `expo/fetch` so event streams have a readable body (without it the client long-polls), pause the subscription when the app goes to the background and resume it in the foreground. A picked file `{ uri, name, type }` is read with the global `fetch(uri)`: `file://` works, copy `content://` URIs to the cache first. React Native and extension support is a preview in 1.0, not yet verified on a device.
+Pass `fetch` from `expo/fetch` so event streams have a readable body (without it the client long-polls), pause the subscription when the app goes to the background and resume it in the foreground. A picked file `{ uri, name, type }` is read with the global `fetch(uri)`: `file://` works, copy `content://` URIs to the cache first. React Native remains a preview pending physical-device verification. The Chrome extension was verified in Chromium against a fake runtime. See [compatibility](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#uncage-10-candidate).

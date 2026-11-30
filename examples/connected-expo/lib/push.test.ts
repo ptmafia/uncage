@@ -60,7 +60,11 @@ describe('push token registered once and removed on sign-out', () => {
     await ensurePushRegistered({ ...o, tokenId: 'tok_2' });
     expect(f).toHaveBeenCalledTimes(2);
     await ensurePushRegistered({ ...o, tokenId: 'tok_2', notifications: fakeNotifications({ token: 'ExponentPushToken[new]' }) });
-    expect(f).toHaveBeenCalledTimes(3);
+    expect(f).toHaveBeenCalledTimes(4);
+    const [previous, removal] = f.mock.calls[3]!;
+    expect(previous).toBe('https://s.example/api/app/push-tokens/ExponentPushToken%5Babc%5D');
+    expect(removal?.method).toBe('DELETE');
+    expect(headersOf(removal).authorization).toBe('Bearer uat_a1');
   });
 
   it('a refused registration is not remembered, so the next launch tries again', async () => {
@@ -89,6 +93,18 @@ describe('push token registered once and removed on sign-out', () => {
     ]);
     for (const [, init] of f.mock.calls) expect(headersOf(init).authorization).toBe('Bearer uat_a1');
     expect(kv.data.has(PUSH_KEY)).toBe(false);
+    expect(kv.data.has(AUTH_KEY)).toBe(false);
+  });
+
+  it('uses the saved refresh token to revoke when the access token was rejected', async () => {
+    const kv = memoryStore({ [AUTH_KEY]: JSON.stringify(auth()) });
+    const f = vi.fn<FetchFn>(async (_url, options) => new Response(null, { status: headersOf(options).authorization ? 401 : 204 }));
+    await signOutDevice({ siteUrl: 'https://s.example', fetch: f as unknown as typeof fetch, store: kv, accessToken: async () => 'uat_a1' });
+    const calls = f.mock.calls.map(([url, options]) => [String(url), options?.body]);
+    expect(calls).toEqual([
+      ['https://s.example/api/app/token/revoke', '{}'],
+      ['https://s.example/api/app/token/revoke', '{"refreshToken":"urt_r1"}'],
+    ]);
     expect(kv.data.has(AUTH_KEY)).toBe(false);
   });
 

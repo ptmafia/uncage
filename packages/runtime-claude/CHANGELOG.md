@@ -4,6 +4,19 @@
 
 ### Major Changes
 
+- Uncage 1.0 rebuilds the Hub, agent, CLI, runtime adapters and browser clients on the 1.0 protocol. The CLI supports Local Mode with `uncage serve` and connects to sites with `uncage connect`. A site can run on Node with PostgreSQL and Redis, or run the Hub over HTTP in a serverless environment.
+
+  This major version requires a fresh installation. Uninstall the 0.x agent and service, then pair each site again. Local agent state and the 0.x protocol do not carry over.
+
+### Patch Changes
+
+- Updated dependencies
+  - @uncage/protocol@1.0.0-next.0
+
+## 1.0 development snapshot
+
+### Major Changes
+
 - Rebuilt on the 1.0 `Runtime` contract of `@uncage/protocol` (breaking; the 0.x `claudeAdapter`, permission modes and `allowBypass` are gone). The default export `createClaudeRuntime` is loaded by the agent with `importRuntime`. One Claude Code process per run (the user's `claude` on PATH, Agent SDK 0.3.327), started with exactly the run's environment, ended on cancel (interrupt, then kill after 3 s) and after the run together with what it left in its process group (POSIX). Tiers `read` / `write` / `grant` map to `default` / `acceptEdits` with a tool allowlist and `permissions.ask` on shell and web tools; nothing is loaded from the workspace or the user's settings, claude.ai connectors and bundled skills are off. Site tools in process, site skills as a plugin under the run's scratch dir, per-site state through `CLAUDE_CONFIG_DIR` when `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` is set. Verified live with the user's shared state (docs/compatibility.md); per-site isolation with a credential has not been run live yet.
 
 ## 0.4.0

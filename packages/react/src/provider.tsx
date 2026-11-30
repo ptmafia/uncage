@@ -13,6 +13,8 @@ export interface UncageProviderProps {
   baseUrl?: string;
   /** Platform adapters: `@uncage/react/web` or `@uncage/react/native`. Read once. */
   adapters?: StoreAdapters;
+  /** Stable account ID, used to scope persisted drafts and the last session. Changing it opens a new store. */
+  userId?: string;
   children: ReactNode;
 }
 
@@ -20,20 +22,23 @@ export interface UncageProviderProps {
  * Provides one store to the hooks. Props are read once. A store the provider created is disposed
  * on unmount (and recreated if React remounts it, as StrictMode does).
  */
-export function UncageProvider({ store: given, client, baseUrl, adapters, children }: UncageProviderProps): JSX.Element {
+export function UncageProvider({ store, ...props }: UncageProviderProps): JSX.Element {
+  if (store) return <UncageStoreContext.Provider value={store}>{props.children}</UncageStoreContext.Provider>;
+  return <OwnedProvider key={props.userId} {...props} />;
+}
+
+function OwnedProvider({ client, baseUrl, adapters, userId, children }: Omit<UncageProviderProps, 'store'>): JSX.Element {
   const make = () => {
     if (!client && baseUrl === undefined) throw new Error('UncageProvider needs a store, a client or a baseUrl.');
-    return createUncageStore(client ?? createUncageClient({ baseUrl: baseUrl! }), adapters);
+    return createUncageStore(client ?? createUncageClient({ baseUrl: baseUrl! }), adapters, userId === undefined ? {} : { userId });
   };
-  const [owned, setOwned] = useState<UncageStore | undefined>(() => (given ? undefined : make()));
+  const [owned, setOwned] = useState(make);
   useEffect(() => {
-    if (!owned) return undefined;
     if (owned.disposed) {
       setOwned(make());
       return undefined;
     }
     return () => owned.dispose();
   }, [owned]);
-  const store = given ?? owned!;
-  return <UncageStoreContext.Provider value={store}>{children}</UncageStoreContext.Provider>;
+  return <UncageStoreContext.Provider value={owned}>{children}</UncageStoreContext.Provider>;
 }

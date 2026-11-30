@@ -167,7 +167,7 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
       const at = nowIso();
       const id = randomId('file_');
       const out = await store.tx(async (t) => {
-        const session = await ownSession(t, userId, params.id!);
+        const session = await ownSession(t, userId, params.id!, { forUpdate: true });
         const put = pre ?? (await t.blobs.put(bytes));
         const record: FileRecord = {
           id,
@@ -218,7 +218,7 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
     '/api/files/:id',
     auth.browser(async ({ params }, userId) => {
       const deleted = await store.tx(async (t) => {
-        const file = await t.getFile(params.id!);
+        const file = await t.getFile(params.id!, { forUpdate: true });
         if (!file || file.userId !== userId) return false;
         const session = await t.getSession(file.sessionId);
         if (!session || session.userId !== userId) return false;
@@ -251,7 +251,7 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
       const mediaType = mediaTypeOf(body.mediaType);
       const at = nowIso();
       const out = await store.tx(async (t) => {
-        const session = await t.getSession(body.sessionId);
+        const session = await t.getSession(body.sessionId, { forUpdate: true });
         if (!session || session.machineId !== machine.id) throw new HubHttpError(404, { code: 'not_found', message: 'Session not found' });
         if (body.runId !== undefined) {
           const run = await t.getRun(body.runId);
@@ -313,8 +313,9 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
       );
       const pre = external ? await putExternal(bytes) : null;
       await store.tx(async (t) => {
-        const cur = await t.getFile(f.id);
-        if (!cur || cur.state !== 'pending') return;
+        const cur = await t.getFile(f.id, { forUpdate: true });
+        if (!cur || cur.machineId !== machine.id || cur.createdAt !== f.createdAt) throw notFound();
+        if (cur.state !== 'pending') return;
         const put = pre ?? (await t.blobs.put(bytes));
         // A replay of the same chunk changes nothing; a different body replaces it (the old blob goes if unused).
         const prev = (await t.fileChunks(f.id)).find((c) => c.index === index);
@@ -358,11 +359,11 @@ export function registerFileRoutes(router: Router, deps: FileRoutesDeps, auth: F
       if ((await sha256Hex(all)) !== f.sha256) throw invalid('The uploaded bytes do not match the announced SHA-256');
       if (external) await putExternal(all);
       const out = await store.tx(async (t) => {
-        const cur = await t.getFile(f.id);
-        if (!cur || cur.state !== 'pending') return cur ?? f;
+        const cur = await t.getFile(f.id, { forUpdate: true });
+        if (!cur || cur.machineId !== machine.id || cur.createdAt !== f.createdAt) throw notFound();
+        if (cur.state !== 'pending') return cur;
         if (!external) await t.blobs.put(all);
-        // A sweep may have removed the file meanwhile (it was pending past the grace period).
-        if (!(await t.markFileReady(f.id))) return (await t.getFile(f.id)) ?? cur;
+        await t.markFileReady(f.id);
         await dropUnreferenced(t, await t.deleteFileChunks(f.id));
         return { ...cur, state: 'ready' as const };
       });

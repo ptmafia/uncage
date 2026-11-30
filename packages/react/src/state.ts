@@ -48,6 +48,8 @@ export interface UserMessageItem extends ItemBase {
   kind: 'user';
   id: string;
   text: string;
+  /** Internal: a completed message no longer accepts streamed deltas. */
+  completed?: true;
   permission?: string;
   attachments?: AttachmentRef[];
 }
@@ -106,10 +108,16 @@ export interface SessionState {
   items: SessionItem[];
   /** Internal: `${kind}:${id}` → index in `items`. */
   index: Record<string, number>;
-  /** Internal: received `message.delta` chunks per message, by `chunkIndex`. */
-  chunks: Record<string, Record<number, string>>;
+  /** Internal: contiguous text and any chunks past a gap, by message ID. */
+  chunks: Record<string, MessageChunks>;
   /** The most recent `system.warning`. */
   lastWarning?: { code: string; message: string; runId?: string };
+}
+
+interface MessageChunks {
+  next: number;
+  text: string;
+  pending?: Record<number, string>;
 }
 
 /** A file picked in the composer, uploaded to the session at once. */

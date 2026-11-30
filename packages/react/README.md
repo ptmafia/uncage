@@ -37,21 +37,29 @@ function Chat({ sessionId }: { sessionId: string }) {
 ## Provider and store
 
 `<UncageProvider>` takes one of `store` (yours; you dispose it), `client` (an `@uncage/client`
-instance) or `baseUrl` (the hub mount, e.g. `/uncage`), plus `adapters`. Props are read once.
+instance) or `baseUrl` (the hub mount, e.g. `/uncage`), plus `adapters`. Set `userId` to the
+authenticated account's stable ID to persist drafts and the last session. Changing `userId`
+creates a fresh store. The provider reads `client`, `baseUrl` and `adapters` when it creates a store.
 
-`createUncageStore(client, adapters?)` is the same store without React: `getState()`,
+`createUncageStore(client, adapters?, { userId }?)` is the same store without React: `getState()`,
 `subscribe(fn)` (called once per burst of changes), `actions`, `ready` (the last session id has been
 read from storage), `flushDrafts()`, `dispose()`.
 
 | Adapter | Shape | Default |
 | --- | --- | --- |
 | `visibility` | `{ visible(): boolean; subscribe(cb: (visible) => void): () => void }` | always visible |
-| `storage` | `{ get(k): Promise<string \| null>; set(k, v): Promise<void> }`: keeps the last session id (`uncage:lastSession`) and composer drafts (`uncage:draft:<sessionId>`) | in memory |
+| `storage` | `{ get(k): Promise<string \| null>; set(k, v): Promise<void>; clear?(prefix): Promise<void> }` for drafts and the last session | in memory |
 | `files` | `{ toUploadable(ref): Promise<File \| { uri, name, type }>; preview?(file) }` | `File`s and `{ uri, name, type }` as given |
 | `now` | `() => number` | `Date.now` |
 
 While `visibility` says hidden, every session stream is paused (the stream or long-poll is closed)
 and machine polling stops; when visible again each stream resumes from its cursor.
+
+Call `await store.actions.clearLocal()` in the sign-out handler before discarding the store. It
+clears the composer and selected session and waits for outstanding draft saves before deleting
+stored values. `webStorage()` and `asyncStorage(AsyncStorage)` remove keys by account prefix.
+Custom persistence adapters should implement `clear(prefix)` to remove values from prior visits.
+Without `userId`, drafts and the selected session stay in memory.
 
 ## Hooks
 
@@ -112,7 +120,7 @@ const client = createUncageClient({
   headers: async () => ({ authorization: `Bearer ${await appToken()}` }),
 });
 
-<UncageProvider client={client} adapters={nativeAdapters({ appState: AppState, storage: AsyncStorage })}>…</UncageProvider>;
+<UncageProvider client={client} userId={account.id} adapters={nativeAdapters({ appState: AppState, storage: AsyncStorage })}>…</UncageProvider>;
 ```
 
 - `appStateVisibility(AppState)`: `background` closes every stream and stops polling; returning to

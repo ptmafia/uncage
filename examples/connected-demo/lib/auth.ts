@@ -6,7 +6,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { verifyAppToken } from './app-token.ts';
 import { dataDir } from './config.ts';
 import { demoMode, MIN_SECRET_BYTES, requireFaasEnv, type DemoMode } from './mode.ts';
 
@@ -74,13 +73,13 @@ export function signUser(username: string, key: Buffer = secret()): string {
 }
 
 /** The username in a cookie value, or null when it is missing or tampered with. */
-export function verifyUser(value: string | undefined | null, key: Buffer = secret()): string | null {
+export function verifyUser(value: string | undefined | null, key?: Buffer): string | null {
   if (!value) return null;
   const dot = value.lastIndexOf('.');
   if (dot <= 0) return null;
   const name = normalizeUsername(value.slice(0, dot));
   if (!name || name !== value.slice(0, dot)) return null;
-  const want = Buffer.from(mac(name, key));
+  const want = Buffer.from(mac(name, key ?? secret()));
   const got = Buffer.from(value.slice(dot + 1));
   return got.length === want.length && timingSafeEqual(got, want) ? name : null;
 }
@@ -89,29 +88,19 @@ export function verifyUser(value: string | undefined | null, key: Buffer = secre
 export function readCookie(header: string | null | undefined, name: string = SESSION_COOKIE): string | undefined {
   for (const part of (header ?? '').split(';')) {
     const eq = part.indexOf('=');
-    if (eq !== -1 && part.slice(0, eq).trim() === name) return decodeURIComponent(part.slice(eq + 1).trim());
+    if (eq !== -1 && part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return undefined;
+      }
+    }
   }
   return undefined;
 }
 
-/**
- * The token of an `Authorization: Bearer <token>` header: undefined without one or with another
- * scheme (e.g. HTTP basic auth in front of a staging deploy), `''` for a malformed Bearer header.
- */
-export function bearerToken(req: Request): string | undefined {
-  const header = req.headers.get('authorization')?.trim();
-  if (!header || !/^Bearer(?:\s|$)/i.test(header)) return undefined;
-  const m = /^Bearer\s+(\S+)$/i.exec(header);
-  return m ? m[1] : '';
-}
-
-/**
- * The signed-in user of a Fetch `Request` (what the hub's `getUser` needs): the app's
- * `Authorization: Bearer <app token>` (lib/app-token.ts) when the header is present — a bad or
- * expired one is refused, never answered from a cookie sent alongside — else the sign-in cookie.
- */
-export function userFromRequest(req: Request, key: Buffer = secret()): { id: string; name: string } | null {
-  const bearer = bearerToken(req);
-  const name = bearer !== undefined ? verifyAppToken(bearer, { key }) : verifyUser(readCookie(req.headers.get('cookie')), key);
-  return name ? { id: name, name } : null;
+/** Returns the cookie identity in the shape expected by the hub. */
+export function cookieUser(req: Request): { id: string; label: string } | null {
+  const name = verifyUser(readCookie(req.headers.get('cookie')));
+  return name ? { id: name, label: name } : null;
 }

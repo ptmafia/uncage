@@ -62,7 +62,7 @@ export async function sweepStore(deps: SweepDeps, o: { graceMs: number; now: Dat
     for (const f of stale) {
       try {
         const removed = await store.tx(async (t) => {
-          const cur = await t.getFile(f.id);
+          const cur = await t.getFile(f.id, { forUpdate: true });
           if (!cur || cur.state !== 'pending' || cur.createdAt >= before) return false;
           const shas = await t.deleteFileChunks(cur.id);
           await t.deleteFile(cur.id);

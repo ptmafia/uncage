@@ -171,6 +171,19 @@ describe('ConnectHeadless', () => {
       await vi.advanceTimersByTimeAsync(ms);
     });
 
+  it('uses the lifetime from the hub timestamps for a shorter ticket', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const f = fakeClient({ machines: [] });
+    const issuedAt = Date.now() + 60 * 60_000;
+    f.client.issueTicket.mockResolvedValue({ ...skewedTicket(0), issuedAt: new Date(issuedAt).toISOString(), expiresAt: new Date(issuedAt + 5_000).toISOString() });
+    render(<ConnectHeadless client={f.client} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Connect a headless computer' }));
+    await screen.findByText('Expires in 0:05');
+    await advance(6000);
+    expect(screen.queryByText('cmd')).toBeNull();
+    expect(screen.getByText(/Checking whether/)).toBeTruthy();
+  });
+
   it('the command expires after the TTL on this clock; it keeps checking for a grace period, then polling stops', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const f = fakeClient({ machines: [] });
