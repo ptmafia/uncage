@@ -7,7 +7,7 @@ import { fakeRuntime, fakeRuntimeSource } from '@uncage/testkit';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ACP_REGISTRY_URL, loadRegistry, parseRegistry, refreshRegistry, registryCachePath, splitCommandLine } from '../acp-registry.js';
 import { configFile, loadConfig } from '../config.js';
-import { captureIo, fakeTerminal, writeFakeVersionCommand } from '../test-site.js';
+import { captureIo, fakeCommandEnv, fakeTerminal, writeFakeVersionCommand } from '../test-site.js';
 import { doctorCommand } from './doctor.js';
 import { runtimesCommand, type RuntimesDeps } from './runtimes.js';
 
@@ -34,7 +34,7 @@ const presets = async () => [
 const which = async (cmd: string) => (installed.has(cmd) ? join(bin, cmd) : null);
 let installed = new Set<string>();
 
-const deps = (o: Partial<RuntimesDeps> = {}): RuntimesDeps => ({ env: { UNCAGE_HOME: home, PATH: bin }, which, presets, acpPlatform: 'darwin-aarch64', ...o });
+const deps = (o: Partial<RuntimesDeps> = {}): RuntimesDeps => ({ env: { UNCAGE_HOME: home, ...fakeCommandEnv(bin) }, which, presets, acpPlatform: 'darwin-aarch64', ...o });
 
 async function run(args: string[], o: Partial<RuntimesDeps> = {}) {
   const io = captureIo();
@@ -66,7 +66,7 @@ describe('uncage runtimes list', () => {
       ]),
     );
     const io = captureIo();
-    await doctorCommand({ env: { UNCAGE_HOME: home, UNCAGE_TEST: '1', UNCAGE_SECRET_STORE: 'file', PATH: bin }, serviceUnit: async () => null }).run([], io);
+    await doctorCommand({ env: { UNCAGE_HOME: home, UNCAGE_TEST: '1', UNCAGE_SECRET_STORE: 'file', ...fakeCommandEnv(bin) }, serviceUnit: async () => null }).run([], io);
     expect(io.stdout.join('\n')).toMatch(/ok\s+runtime acp-gemini\s+Gemini CLI \(ACP\) 0\.9\.1/);
     expect(await startedWith(gemini)).toEqual(['--version', '--version']);
     expect(await startedWith(opencode)).toEqual(['--version', '--version']);

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import type { Runtime, RuntimeProbe } from '@uncage/protocol';
-import { findCommand, safeExecFile } from '@uncage/protocol/node';
+import { findCommand, isCmdLine, resolveCommand } from '@uncage/protocol/node';
 import type { AcpConfigEntry } from './config.js';
 
 /** How long the `--version` probe of a preset waits (the agent's own ACP handshake is never started). */
@@ -17,7 +17,7 @@ export type DetectExec = (file: string, args: string[], o: { env: NodeJS.Process
 
 const defaultExec: DetectExec = (file, args, o) =>
   new Promise((resolve, reject) => {
-    const child = execFile(file, args, { env: o.env, timeout: o.timeoutMs, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 64 * 1024 }, (err, stdout) =>
+    const child = execFile(file, args, { env: o.env, timeout: o.timeoutMs, killSignal: 'SIGKILL', windowsHide: true, windowsVerbatimArguments: isCmdLine(file, args), maxBuffer: 64 * 1024 }, (err, stdout) =>
       err ? reject(err) : resolve(String(stdout)),
     );
     child.stdin?.end();
@@ -53,7 +53,7 @@ export function detectOnlyAcpRuntime(
     if (exe === null) return { available: false, login: 'unknown', reason: `${name} was not found (${command[0] ?? 'no command'})`, ...(preset && { hint: preset.installHint }) };
     if (presetId === undefined || !VERSION_FLAG_PRESETS.has(presetId)) return { available: true, login: 'unknown' };
     try {
-      const cmd = await safeExecFile(exe, ['--version'], { env: o.env, platform: o.platform });
+      const cmd = await resolveCommand(exe, ['--version'], { env: o.env, platform: o.platform });
       if (!cmd) return { available: true, login: 'unknown' };
       const version = /\d+\.\d+\.\d+\S*/.exec(await exec(cmd.file, cmd.args, { env: o.env, timeoutMs: DETECT_VERSION_TIMEOUT_MS }))?.[0];
       return { available: true, login: 'unknown', ...(version && { version }) };

@@ -307,8 +307,10 @@ describe('createAgent trust wiring', () => {
     closers.push(() => agent.stop());
     await agent.start();
     await expect.poll(() => events.map((e) => e.version), poll).toEqual([2]);
+    await expect.poll(() => agent.status()[0]?.state, poll).toBe('online');
     await h.revokeMachine(r.machineId);
-    await expect.poll(() => listSites(a.home), poll).toEqual([]);
+    await expect.poll(() => agent.status()[0]?.state, poll).toBe('revoked');
+    await expect.poll(() => listSites(a.home), { ...poll, timeout: 10_000 }).toEqual([]);
     expect(await a.secrets.get(tokenAccount(r.siteKey))).toBeNull();
     expect(agent.status()[0]?.state).toBe('revoked');
   });

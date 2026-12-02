@@ -19,6 +19,11 @@ import { openContext } from './context.js';
 
 const USER_HEADER = 'x-test-user';
 
+export function fakeCommandEnv(bin: string): NodeJS.ProcessEnv {
+  if (process.platform !== 'win32') return { PATH: bin };
+  return { PATH: bin, SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec };
+}
+
 /** A runtime shim that logs its arguments and answers only the version probe. */
 export async function writeFakeVersionCommand(file: string, log: string, version: string, prefix = ''): Promise<void> {
   if (process.platform === 'win32') {

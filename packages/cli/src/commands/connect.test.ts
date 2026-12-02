@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../config.js';
 import type { CliContext } from '../context.js';
 import type { Notice } from '../notice.js';
-import { captureIo, cliWorld, fakeTerminal, writeFakeVersionCommand } from '../test-site.js';
+import { captureIo, cliWorld, fakeCommandEnv, fakeTerminal, writeFakeVersionCommand } from '../test-site.js';
 import { connectCommand } from './connect.js';
 import { confirmRuntimes } from './shared.js';
 
@@ -249,7 +249,7 @@ describe('uncage connect', () => {
       const defaults = await loadConfig(join(w.home, 'nowhere'));
       expect(defaults.runtimes.acp.map((e) => ('preset' in e ? e.preset : e.id))).toEqual(['gemini', 'opencode']);
       const config = { ...defaults, runtimes: { ...defaults.runtimes, claude: { enabled: false }, codex: { enabled: false } } };
-      const rows = await confirmRuntimes({ home: w.home, config } as CliContext, 'seatbelt', { PATH: bin }, { platform: process.platform });
+      const rows = await confirmRuntimes({ home: w.home, config } as CliContext, 'seatbelt', fakeCommandEnv(bin), { platform: process.platform });
       expect(rows.map((r) => [r.meta.id, r.available])).toEqual([
         ['acp-gemini', true],
         ['acp-opencode', true],
