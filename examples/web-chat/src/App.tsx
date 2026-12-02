@@ -59,7 +59,9 @@ export function App(): JSX.Element {
   // `uncage connect <this site>` opens this page in the computer's browser.
   if (path === '/uncage/pair') {
     const back = `${path}${location.search}`;
-    return <PairPage client={client} params={Object.fromEntries(params)} switchAccountHref={`/logout?next=${encodeURIComponent(back)}`} />;
+    const get = (key: string) => params.getAll(key).length === 1 ? params.get(key) : null;
+    const pair = { challenge: get('challenge'), callback: get('callback'), state: get('state') };
+    return <PairPage client={client} params={pair} switchAccountHref={`/logout?next=${encodeURIComponent(back)}`} />;
   }
 
   // Settings → Computers; also the target of the hub's "Not you? Disconnect" link.

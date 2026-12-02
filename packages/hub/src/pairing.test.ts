@@ -126,6 +126,13 @@ describe('loopback pairing', () => {
     expect((await send('GET', `/api/pair?challenge=${CHALLENGE}&callback=${encodeURIComponent(CALLBACK)}&state=s`)).status).toBe(401);
   });
 
+  it.each(['challenge', 'callback', 'state'])('rejects a repeated %s parameter in the pair link', async (name) => {
+    const query = new URLSearchParams({ challenge: CHALLENGE, callback: CALLBACK, state: 's' });
+    query.append(name, query.get(name)!);
+    const r = await send('GET', `/api/pair?${query}`, { user: 'u1' });
+    expect(r.status).toBe(400);
+  });
+
   it('pair info shows the signed-in account label', async () => {
     await reset({ getUser: async (req) => (req.headers.get('x-user') ? { id: 'u1', label: 'ada@example.com\u202E\n' } : null) });
     const r = await send('GET', `/api/pair?challenge=${CHALLENGE}&callback=${encodeURIComponent(CALLBACK)}&state=s`, { user: 'u1' });

@@ -24,7 +24,10 @@ PostgreSQL 16 and Redis 7. Historical records below cover the earlier versions i
 | Expo device app | <!-- id:expo-v1 status:preview --> Preview | A physical iOS or Android device run remains open. |
 | macOS service and diagnostics | <!-- id:launchd-v1 status:live --> Verified live | From the installed candidate in a temporary home, launchd installed and started the agent, status confirmed it, and uninstall removed the job and link handler. Doctor reported Seatbelt and Keychain available. |
 | Claude Code under Local Mode | <!-- id:claude-v1 status:unverified --> Not verified | Claude Code 2.1.332 started a run. The signed-in organization disables Claude Code subscription access, and the model request was refused. A permitted sign-in or an Anthropic API key is needed to complete it. |
-| Native Codex adapter | <!-- id:codex-v1-smoke status:live --> Verified live | A real pinned Codex 0.170.0 turn returned the expected text in the adapter smoke test. The sandboxed browser-to-agent path is a separate check. |
+| Native Codex adapter | <!-- id:codex-v1-smoke status:live --> Verified live | Codex CLI 0.172.0 completed real model turns, resumed a session, wrote to its workspace, honored read-only permissions, and cancelled without leaving a backend process. |
+| Codex under Local Mode | <!-- id:codex-v1-local status:unverified --> Model turn unverified | The browser correctly disabled sending and showed the `CODEX_API_KEY` or `OPENAI_API_KEY` hint with a ChatGPT login alone. A site with Seatbelt needs a credential usable from its own state directory. |
+
+On 2026-12-02, six targeted checks passed with the installed Codex CLI 0.172.0, Node 24.15.0 and a ChatGPT login on macOS. The native adapter replied with the expected text, created `hello.txt` in its temporary workspace, resumed the session, denied a write in the read tier, and stopped streaming 19 ms after cancellation with no backend process left. A fresh `CODEX_HOME` without a credential returned `auth_required` in 1.4 s. The paired-agent Seatbelt test skipped at the per-site credential gate, which was also reproduced in Chromium against `uncage serve`. The browser approval flow and model turn still need a run with an isolated-site credential.
 
 ## Live E2E run record
 

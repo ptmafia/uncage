@@ -56,6 +56,27 @@ it('uses the demo cookie to authorize a hub request', async () => {
   await t.settle();
 });
 
+it('refuses to approve a pair link with repeated parameters', async () => {
+  const t = setup();
+  const login = await t.call('/login', {
+    method: 'POST',
+    headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ username: 'demo' }),
+  });
+  expect(login.status).toBe(303);
+  const cookie = login.headers.get('set-cookie')!.split(';')[0]!;
+  const query = new URLSearchParams({
+    challenge: 'A'.repeat(43),
+    callback: 'http://127.0.0.1:53211/cb',
+    state: 'pair',
+  });
+  query.append('state', 'another-state');
+  const result = await t.call(`/uncage/pair?${query}`, { method: 'POST', headers: { cookie, origin } });
+  expect(result.status).toBe(400);
+  expect(result.headers.get('location')).toBeNull();
+  await t.settle();
+});
+
 it('sweeps stale pending files in the scheduled handler', async () => {
   const t = setup();
   const store = await postgresHubStore({ pool });

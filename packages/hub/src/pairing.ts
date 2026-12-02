@@ -152,7 +152,11 @@ export function registerPairingRoutes(router: Router, deps: PairingDeps, authed:
     'GET',
     '/api/pair',
     authed(async ({ url }, _userId, user) => {
-      const q = (k: string) => url.searchParams.get(k) ?? '';
+      const q = (key: string) => {
+        const values = url.searchParams.getAll(key);
+        if (values.length > 1) throw new HubHttpError(400, { code: 'invalid_request', message: `\`${key}\` must appear only once` });
+        return values[0] ?? '';
+      };
       checkPairRequest(q('challenge'), q('callback'), q('state'));
       return json(200, await pairInfo(user));
     }),

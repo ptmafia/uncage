@@ -171,8 +171,10 @@ async function pair(hub: Hub, req: Request, env: Env): Promise<Response> {
   api.pathname += '/approve';
   headers.set('content-type', 'application/json');
   headers.delete('content-length');
-  const { searchParams } = url;
-  const body = Object.fromEntries(['challenge', 'callback', 'state'].map((key) => [key, searchParams.get(key) ?? '']));
+  const body = Object.fromEntries(['challenge', 'callback', 'state'].map((key) => {
+    const values = url.searchParams.getAll(key);
+    return [key, values.length === 1 ? values[0] : ''];
+  }));
   const response = await hub.handle(new Request(api, { method: 'POST', headers, body: JSON.stringify(body) }));
   if (!response?.ok) return page('Pairing unavailable', '<p>Start a new pairing request from Uncage on your computer.</p>', response?.status ?? 400);
   const { redirect } = await response.json() as { redirect: string };
