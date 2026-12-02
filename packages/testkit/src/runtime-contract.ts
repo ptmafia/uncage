@@ -53,6 +53,13 @@ export const STANDARD_ENV_ADDITIONS = ['UNCAGE_SITE_MCP_TOKEN', 'CLAUDE_AGENT_SD
 /** The only variable the OS adds to every child on its own (macOS); exact-env checks ignore it. */
 const OS_INJECTED_ENV = new Set(['__CF_USER_TEXT_ENCODING']);
 
+// libuv fills these missing variables when spawning on Windows. Declare them in the input
+// so the exact-env assertion still checks their values and rejects any undeclared variables.
+const WINDOWS_SPAWN_ENV = [
+  'HOMEDRIVE', 'HOMEPATH', 'LOGONSERVER', 'SYSTEMDRIVE', 'SYSTEMROOT', 'TEMP',
+  'USERDOMAIN', 'USERNAME', 'USERPROFILE', 'WINDIR',
+] as const;
+
 /** The record file `contractExec(dir)` points the scripted backends at. */
 export const contractRecordFile = (dir: string): string => join(dir, 'record.jsonl');
 
@@ -63,11 +70,18 @@ export const contractRecordFile = (dir: string): string => join(dir, 'record.jso
  * inner sandbox off.
  */
 export function contractExec(dir: string, over: Partial<RunExec> = {}): RunExec {
+  const windowsEnv: Record<string, string> = {};
+  if (process.platform === 'win32') {
+    for (const name of WINDOWS_SPAWN_ENV) {
+      const value = process.env[name];
+      if (value !== undefined) windowsEnv[name] = value;
+    }
+  }
   const exec: RunExec = {
     workspace: join(dir, 'workspace'),
     scratchDir: join(dir, 'scratch'),
     stateDir: join(dir, 'state'),
-    env: { PATH: process.env.PATH ?? '', HOME: dir, [FAKE_RECORD_ENV]: contractRecordFile(dir) },
+    env: { ...windowsEnv, PATH: process.env.PATH ?? '', HOME: dir, [FAKE_RECORD_ENV]: contractRecordFile(dir) },
     shell: 'workspace',
     network: { allow: [] },
     proxy: null,

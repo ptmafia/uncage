@@ -189,11 +189,7 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @uncage/agent... build
-      - run: pnpm --filter @uncage/agent test
-      - run: pnpm --filter "@uncage/runtime-*..." build
-      - run: pnpm --filter "@uncage/runtime-*" test
-      - run: pnpm exec turbo run test --filter @uncage/cli
+      - run: pnpm exec turbo run test --filter @uncage/agent --filter "@uncage/runtime-*" --filter @uncage/cli --continue --concurrency=1
 
   # The real OS sandboxes (phase 4, spec §12.2): the gated suites in packages/agent/src/sandbox
   # (adversarial.sandbox.test.ts, escape.sandbox.test.ts) run the attack probe under Seatbelt on

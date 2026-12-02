@@ -10,7 +10,7 @@ import { appServerSpec, CODEX_META, createCodexRuntime, SITE_TOKEN_ENV } from '.
 
 let dir: string;
 beforeEach(async () => {
-  dir = realpathSync(await mkdtemp(join(tmpdir(), 'uncage-codex-')));
+  dir = realpathSync.native(await mkdtemp(join(tmpdir(), 'uncage-codex-')));
 });
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true, maxRetries: 3 });
