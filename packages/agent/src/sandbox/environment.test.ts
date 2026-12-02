@@ -128,8 +128,8 @@ describe('sandboxedRunEnvironment', () => {
     if (process.platform !== 'win32') expect((await stat(profileFile)).mode & 0o777).toBe(0o600);
     const profile = await readFile(profileFile, 'utf8');
     expect(profile).toContain('(remote ip "localhost:47001") (remote ip "localhost:47002")');
-    expect(profile).toContain(`(subpath "${run.scratchDir}")`);
-    expect(profile).toContain(`(subpath "${join(h, '.ssh')}")`);
+    expect(profile).toContain(`(subpath ${JSON.stringify(run.scratchDir)})`);
+    expect(profile).toContain(`(subpath ${JSON.stringify(join(h, '.ssh'))})`);
     // TMPDIR lives in the scratch dir; git does not read the user's config.
     expect(run.env).toMatchObject({ TMPDIR: join(run.scratchDir, 'tmp'), CLAUDE_CODE_TMPDIR: join(run.scratchDir, 'tmp'), GIT_CONFIG_GLOBAL: '/dev/null' });
     expect(await exists(join(run.scratchDir, 'tmp'))).toBe(true);
@@ -154,8 +154,8 @@ describe('sandboxedRunEnvironment', () => {
     expect(await exists(ws)).toBe(true);
     expect(await exists(join(h, 'Uncage', 'site.test'))).toBe(false);
     const profile = await readFile(run.wrap!({ file: '/bin/echo', args: [] }).args[1]!, 'utf8');
-    expect(profile).toContain(`(subpath "${ws}")`);
-    expect(profile).not.toContain(`(subpath "${join(h, 'Uncage', 'site.test')}")`);
+    expect(profile).toContain(`(subpath ${JSON.stringify(ws)})`);
+    expect(profile).not.toContain(`(subpath ${JSON.stringify(join(h, 'Uncage', 'site.test'))})`);
     await run.cleanup();
     // The home itself is refused.
     const bad = sandboxedRunEnvironment({ home: h, env: { PATH: '/usr/bin', X_KEY: 'k' }, grants: granted(manifest()), sandbox: 'seatbelt', platform: 'darwin', startProxy: fakeProxy().startProxy, workspaceOf: () => h });
@@ -167,8 +167,8 @@ describe('sandboxedRunEnvironment', () => {
     const run = await env.prepare(args(meta(), { permission: 'read' }));
     const profile = await readFile(run.wrap!({ file: '/bin/true', args: [] }).args[1]!, 'utf8');
     const rw = profile.split('\n').find((l) => l.startsWith('(allow file-read* file-write*'))!;
-    expect(rw).not.toContain(run.workspace);
-    expect(profile).toContain(`(allow file-read* (subpath "${run.workspace}"))`);
+    expect(rw).not.toContain(JSON.stringify(run.workspace));
+    expect(profile).toContain(`(allow file-read* (subpath ${JSON.stringify(run.workspace)}))`);
     await run.cleanup();
   });
 

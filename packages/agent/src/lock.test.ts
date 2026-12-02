@@ -64,19 +64,21 @@ describe('agent lock', () => {
     expect(await agentLockHolder(home)).toBeNull();
   });
 
-  it('a live pid started at another time (a reused pid) does not hold the lock', async () => {
+  it('checks an external holder for PID reuse when the platform can verify it', async () => {
     const other = liveChild();
     const linux = process.platform === 'linux';
     const ident = linux ? ((await systemProbe.linuxIdentity(other)) ?? undefined) : undefined;
     // The pid is alive, but the lock was written by a process started a day earlier (another boot).
     const earlier: LockOwner = { pid: other, start: Date.now() - 86_400_000, ...(linux && { ident: 'other-boot/1' }) };
-    expect(await ownerAlive(earlier)).toBe(false);
+    const canCheckExternalStart = process.platform !== 'win32';
+    expect(await ownerAlive(earlier)).toBe(!canCheckExternalStart);
     expect(await ownerAlive({ pid: other, start: Date.now(), ...(ident && { ident }) })).toBe(true);
     const home = await newHome();
     await writeFile(agentLockFile(home), `${other} ${earlier.start}${earlier.ident ? ` ${earlier.ident}` : ''}\n`);
     const release = await takeAgentLock(home);
-    expect(release).not.toBeNull();
-    await release!();
+    if (canCheckExternalStart) expect(release).not.toBeNull();
+    else expect(release).toBeNull();
+    await release?.();
   });
 
   it('two concurrent takers on a stale lock: exactly one holds it', async () => {

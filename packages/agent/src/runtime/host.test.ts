@@ -127,12 +127,12 @@ async function setup(
     reports.filter((r): r is Extract<OutgoingReport, { kind: 'event' }> => r.kind === 'event' && r.runId === runId);
   const types = (runId = 'r1') => events(runId).map((e) => e.type);
   const terminal = (runId = 'r1') => types(runId).filter((t) => /^run\.(completed|failed|cancelled|incomplete)$/.test(t));
-  const ended = (runId = 'r1') =>
+  const ended = (runId = 'r1', timeout = 1000) =>
     vi.waitFor(() => {
       expect(terminal(runId).length).toBeGreaterThan(0);
       expect(host.active()).not.toContain(runId);
       expect(state.activeRuns().map((r) => r.runId)).not.toContain(runId);
-    });
+    }, { timeout });
   const auditEntries = async () => {
     await audit.flush();
     return readAudit(auditFile);
@@ -855,11 +855,13 @@ describe('RuntimeHost', () => {
       });
       const h = await setup([rt]);
       const add = vi.spyOn(EventTarget.prototype, 'addEventListener');
-      await h.start();
-      await h.ended();
-      const count = add.mock.calls.filter(([type]) => type === 'abort').length;
-      add.mockRestore();
-      return { count, h };
+      try {
+        await h.start();
+        await h.ended('r1', 10_000);
+        return { count: add.mock.calls.filter(([type]) => type === 'abort').length, h };
+      } finally {
+        add.mockRestore();
+      }
     };
     const short = await abortListenersFor(10);
     const N = 10_000;

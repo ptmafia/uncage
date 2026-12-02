@@ -72,7 +72,9 @@ describe('AuditLog', () => {
 
   it('reports write errors via onError instead of throwing', async () => {
     const errs: unknown[] = [];
-    const log = new AuditLog('/nonexistent-root-dir/x/audit.jsonl', 's', { onError: (e) => errs.push(e) });
+    const file = await tmp();
+    await writeFile(file, 'Not a directory');
+    const log = new AuditLog(join(file, 'audit.jsonl'), 's', { onError: (e) => errs.push(e) });
     await log.append({ action: 'x', grantRef: null, decision: 'deny' });
     expect(errs).toHaveLength(1);
   });

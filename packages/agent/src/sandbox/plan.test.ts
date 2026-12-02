@@ -1,6 +1,9 @@
 import type { RuntimeMeta } from '@uncage/protocol';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { checkWorkspaceDir, planSandbox, type PlanArgs, type PlanFs } from './plan.js';
+
+// These fixtures describe Unix filesystems even when the CI runner is Windows.
+vi.mock('node:path', async (load) => (await load<typeof import('node:path')>()).posix);
 
 const HOME = '/home/u';
 const meta = (over: Partial<RuntimeMeta> = {}): RuntimeMeta => ({

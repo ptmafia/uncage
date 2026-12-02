@@ -442,8 +442,8 @@ describe('createAgent: workspaceOf (uncage serve --workspace)', () => {
     const { fileSecretStore } = await import('./secrets/file.js');
     const { manifestHash } = await import('@uncage/protocol');
     const { TEST_CAPABILITIES } = await import('./runtime/test-support.js');
-    const home = realpathSync(await mkdtemp(join(tmpdir(), 'uncage-agent-')));
-    const custom = join(realpathSync(await mkdtemp(join(tmpdir(), 'uncage-ws-'))), 'project');
+    const home = realpathSync.native(await mkdtemp(join(tmpdir(), 'uncage-agent-')));
+    const custom = join(realpathSync.native(await mkdtemp(join(tmpdir(), 'uncage-ws-'))), 'project');
     const store = new GrantStore({ home, key: await loadSigningKey(fileSecretStore(home)) });
     const manifest = { version: 1 as const, files: 'workspace' as const, network: { allow: [] }, shell: 'workspace' as const, tools: [], skills: [], maxPermission: 'write' as const };
     await store.save('a.test', { siteOrigin: 'https://a.test', manifest, manifestHash: await manifestHash(manifest), acceptedAt: new Date().toISOString() });
@@ -479,7 +479,7 @@ describe('createAgent: workspaceOf (uncage serve --workspace)', () => {
     }
     const { symlink } = await import('node:fs/promises');
     mapped = join(custom, '..', 'link');
-    await symlink(join(home, '.uncage'), mapped);
+    await symlink(join(home, '.uncage'), mapped, process.platform === 'win32' ? 'junction' : 'dir');
     await expect(env.prepare(prepareArgs)).rejects.toThrow();
   });
 });
