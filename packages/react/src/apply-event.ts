@@ -1,285 +1,292 @@
-import type { ApprovalRequest, Run, Session, SessionSettings, SessionSnapshot, UncageEvent } from '@uncage/protocol';
+import type { ErrorBody, FileRef, HubEvent, SpilledField } from '@uncage/client';
+import { parseEvent, SpilledFieldsSchema } from '@uncage/protocol';
 import {
   ACTIVE_RUN_STATES,
-  latestRun,
-  userMessageId,
-  type MessageView,
+  type ApprovalItem,
+  type AssistantMessageItem,
+  type RunItem,
+  type SessionItem,
   type SessionState,
-  type TimelineItem,
-  type ToolView,
+  type ToolItem,
+  type UserMessageItem,
 } from './state.js';
 
-const isTerminal = (state: Run['state']) => !ACTIVE_RUN_STATES.has(state);
-
-export const sameSettings = (a: SessionSettings, b: SessionSettings): boolean =>
-  a.model === b.model && a.effort === b.effort && a.permissionMode === b.permissionMode;
-
-/**
- * Sets the session (and its settings). A settings change while a run is active applies from the
- * next run: it stays pending (`pendingSettingsRunId`) until that run ends, or until the settings
- * return to the values the run started with (`pendingSettingsBase`, captured at the first change).
- */
-export function withSessionSettings(s: SessionState, session: Session): SessionState {
-  const { pendingSettingsRunId: _id, pendingSettingsBase: _base, ...rest } = s;
-  void _id;
-  void _base;
-  const current = latestRun(s.runs);
-  if (current === undefined || isTerminal(current.state)) return { ...rest, session };
-  const base = s.pendingSettingsRunId === current.id && s.pendingSettingsBase ? s.pendingSettingsBase : s.session.settings;
-  if (sameSettings(base, session.settings)) return { ...rest, session };
-  return { ...rest, session, pendingSettingsRunId: current.id, pendingSettingsBase: base };
+export function emptySessionState(id: string): SessionState {
+  return { id, cursor: 0, connection: 'connecting', runs: {}, runOrder: [], items: [], index: {}, chunks: {} };
 }
 
-export function emptySessionState(session: Session): SessionState {
-  return {
-    session,
-    lastSequence: 0,
-    connection: 'connecting',
-    replayIncomplete: false,
-    runs: {},
-    messages: {},
-    tools: {},
-    approvals: {},
-    timeline: [],
-    chunks: {},
-  };
-}
-
-/**
- * State derived from a snapshot alone: session, runs (each with its user prompt in the
- * timeline) and pending approvals, with `lastSequence = snap.lastSequence`. A snapshot carries no
- * assistant messages or tools; to restore those, start from an empty history and replay from 0.
- */
-export function initialSessionState(snap: SessionSnapshot): SessionState {
-  return mergeSnapshot(emptySessionState(snap.session), snap);
-}
-
-/**
- * Overlays a (newer) snapshot onto existing state: the snapshot is authoritative for session and
- * run states; approvals are replaced only by a newer version; missing user prompts and
- * approvals are appended to the timeline. Existing messages and tools are kept.
- */
-export function mergeSnapshot(s: SessionState, snap: SessionSnapshot): SessionState {
-  let next: SessionState = { ...s, session: snap.session, lastSequence: Math.max(s.lastSequence, snap.lastSequence) };
-  const runs = [...snap.runs].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  for (const r of runs) {
-    next = upsertRun(next, r, true);
-    if (isTerminal(r.state)) next = finishRun(next, r.id, r.state);
+/** The most recently queued run that is still `queued` or `running`. */
+export function activeRun(s: SessionState): RunItem | undefined {
+  for (let i = s.runOrder.length - 1; i >= 0; i--) {
+    const r = s.runs[s.runOrder[i]!];
+    if (r && ACTIVE_RUN_STATES.has(r.state)) return r;
   }
-  for (const a of snap.pendingApprovals) next = upsertApproval(next, a);
-  return next;
+  return undefined;
 }
 
-/** Merges only a snapshot's pending approvals (version-guarded); runs and sequence untouched. */
-export function mergeSnapshotApprovals(s: SessionState, snap: SessionSnapshot): SessionState {
-  return snap.pendingApprovals.reduce(upsertApproval, s);
-}
+const isEnded = (state: string) => !ACTIVE_RUN_STATES.has(state);
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 
 /**
- * Applies a Run returned by the API (e.g. from cancel). Never regresses a terminal run; if the
- * resulting run is terminal, its streaming messages and running tools are settled.
+ * Pure reducer over the session log. An event at or below `s.cursor` returns `s` itself (the client
+ * already dedupes by `seq`; this keeps a replay idempotent). Unknown types and malformed payloads
+ * only advance the cursor (I5).
  */
-export function settleRun(s: SessionState, run: Run): SessionState {
-  const next = upsertRun(s, run);
-  const merged = next.runs[run.id]!;
-  return isTerminal(merged.state) ? finishRun(next, run.id, merged.state, merged.endedAt) : next;
+export function applyEvent(s: SessionState, e: HubEvent): SessionState {
+  if (e.seq <= s.cursor) return s;
+  const decoded = parseEvent(e);
+  const next = decoded.kind === 'known' ? reduce(s, decoded.value) : s;
+  return { ...next, cursor: e.seq };
 }
 
-/**
- * Adds or updates a run and its user prompt message (`user_<runId>`). Unless `authoritative`,
- * a terminal run is never moved back to a non-terminal state (replayed or late events).
- */
-export function upsertRun(s: SessionState, run: Run, authoritative = false): SessionState {
-  const prev = s.runs[run.id];
-  const merged = prev && !authoritative && isTerminal(prev.state) && !isTerminal(run.state) ? { ...run, ...prev } : run;
-  let next: SessionState = { ...s, runs: { ...s.runs, [run.id]: merged } };
-  const id = userMessageId(run.id);
-  if (!next.messages[id]) {
-    const message: MessageView = {
-      id,
-      runId: run.id,
-      role: 'user',
-      text: run.prompt,
-      streaming: false,
-      startedAt: run.createdAt,
-    };
-    next = { ...next, messages: { ...next.messages, [id]: message }, timeline: [...next.timeline, { kind: 'message', id }] };
-  }
-  return next;
+/** Records a decision the hub confirmed before its `approval.resolved` event arrived. */
+export function markApproval(s: SessionState, approvalId: string, decision: string): SessionState {
+  const at = s.index[`approval:${approvalId}`];
+  if (at === undefined) return s;
+  return replaceItem(s, at, { ...(s.items[at] as ApprovalItem), state: decision });
 }
 
-/** Replaces an approval only with a newer version (server bumps it on every transition); adds its timeline item once. */
-export function upsertApproval(s: SessionState, a: ApprovalRequest): SessionState {
-  const prev = s.approvals[a.id];
-  const approvals = prev && prev.version >= a.version ? s.approvals : { ...s.approvals, [a.id]: a };
-  const listed = s.timeline.some((i) => i.kind === 'approval' && i.id === a.id);
-  const timeline: TimelineItem[] = listed ? s.timeline : [...s.timeline, { kind: 'approval', id: a.id }];
-  return approvals === s.approvals && timeline === s.timeline ? s : { ...s, approvals, timeline };
+function spilledOf(payload: Record<string, unknown>): { spilled?: SpilledField[]; file?: FileRef } {
+  const spilled = SpilledFieldsSchema.parse(payload.spilled) as SpilledField[] | undefined;
+  if (!spilled || spilled.length === 0) return {};
+  return { spilled, file: spilled[0]!.file };
 }
 
-function patchRun(s: SessionState, runId: string, patch: Partial<Run>): SessionState {
-  const prev = s.runs[runId];
-  if (!prev) return s;
-  if (isTerminal(prev.state) && patch.state !== undefined) return s;
-  return { ...s, runs: { ...s.runs, [runId]: { ...prev, ...patch } } };
+/** Merges the spilled fields of a later event into an item (a field spilled again replaces the earlier ref). */
+function withSpilled<T extends SessionItem>(item: T, payload: Record<string, unknown>): T {
+  const { spilled } = spilledOf(payload);
+  if (!spilled) return item;
+  const merged = [...(item.spilled ?? []).filter((x) => !spilled.some((y) => y.field === x.field)), ...spilled];
+  return { ...item, spilled: merged, file: merged[0]!.file };
 }
 
-/** Stops any still-streaming message and still-running tool of a run that has ended. */
-function finishRun(s: SessionState, runId: string, state: Run['state'], at?: string): SessionState {
-  let messages = s.messages;
-  for (const m of Object.values(s.messages)) {
-    if (m.runId === runId && m.streaming) {
-      messages = { ...messages, [m.id]: { ...m, streaming: false, ...(at ? { endedAt: at } : {}) } };
+function replaceItem(s: SessionState, at: number, item: SessionItem): SessionState {
+  const items = s.items.slice();
+  items[at] = item;
+  return { ...s, items };
+}
+
+function addItem(s: SessionState, item: SessionItem): SessionState {
+  const key = `${item.kind}:${item.id}`;
+  if (s.index[key] !== undefined) return s;
+  return { ...s, items: [...s.items, item], index: { ...s.index, [key]: s.items.length } };
+}
+
+function getItem<T extends SessionItem>(s: SessionState, kind: T['kind'], id: string): [T, number] | undefined {
+  const at = s.index[`${kind}:${id}`];
+  return at === undefined ? undefined : [s.items[at] as T, at];
+}
+
+function patchItem<T extends SessionItem>(s: SessionState, kind: T['kind'], id: string, patch: (item: T) => T): SessionState {
+  const found = getItem<T>(s, kind, id);
+  return found ? replaceItem(s, found[1], patch(found[0])) : s;
+}
+
+const base = (e: HubEvent) => ({ ...(e.runId !== undefined ? { runId: e.runId } : {}), seq: e.seq, at: e.at });
+
+function upsertRun(s: SessionState, id: string, patch: Partial<RunItem>): SessionState {
+  const prev = s.runs[id];
+  // A run that ended never moves back (a late or replayed lifecycle event).
+  if (prev && isEnded(prev.state) && patch.state !== undefined) return s;
+  const run: RunItem = { ...(prev ?? { id, state: 'queued' }), ...patch, id };
+  return { ...s, runs: { ...s.runs, [id]: run }, runOrder: prev ? s.runOrder : [...s.runOrder, id] };
+}
+
+/** A run ended: its streaming messages stop, running tools fail, pending approvals expire. */
+function endRun(s: SessionState, id: string, patch: Partial<RunItem>, e: HubEvent): SessionState {
+  const prev = s.runs[id];
+  if (prev && isEnded(prev.state)) return s;
+  const next = upsertRun(s, id, { ...patch, endedAt: e.at });
+  let items = next.items;
+  next.items.forEach((item, i) => {
+    if (item.runId !== id) return;
+    let settled: SessionItem | undefined;
+    if (item.kind === 'assistant' && item.streaming) settled = { ...item, streaming: false };
+    else if (item.kind === 'tool' && item.status === 'running') settled = { ...item, status: patch.state === 'completed' ? 'completed' : 'failed' };
+    else if (item.kind === 'approval' && item.state === 'pending') settled = { ...item, state: 'expired' };
+    if (settled) {
+      if (items === next.items) items = items.slice();
+      items[i] = settled;
     }
-  }
-  let tools = s.tools;
-  for (const t of Object.values(s.tools)) {
-    if (t.runId === runId && t.status === 'running') {
-      tools = { ...tools, [t.id]: { ...t, status: state === 'completed' ? 'completed' : 'failed' } };
+  });
+  return items === next.items ? next : { ...next, items };
+}
+
+function lifecycleRunId(e: HubEvent, p: Record<string, unknown>): string | undefined {
+  return e.runId ?? str(p.runId) ?? (isRecord(p.run) ? str(p.run.id) : undefined);
+}
+
+function ensureAssistant(s: SessionState, messageId: string, e: HubEvent): SessionState {
+  if (s.index[`assistant:${messageId}`] !== undefined) return s;
+  const item: AssistantMessageItem = { kind: 'assistant', id: messageId, ...base(e), text: '', streaming: true };
+  return addItem(s, item);
+}
+
+function appendDelta(s: SessionState, message: AssistantMessageItem | UserMessageItem, index: number, text: string, payload: Record<string, unknown>): SessionState {
+  const id = message.id;
+  const previous = Object.hasOwn(s.chunks, id) ? s.chunks[id]! : { next: 0, text: message.text };
+  if (index < previous.next || (previous.pending && Object.hasOwn(previous.pending, index))) return s;
+
+  let chunk: SessionState['chunks'][string] = { next: previous.next + 1, text: previous.text + text };
+  let display = chunk.text;
+  if (index !== previous.next || previous.pending) {
+    // In normal order no previous chunks need to be copied, sorted or joined again.
+    const pending = { ...previous.pending, [index]: text };
+    chunk = { next: previous.next, text: previous.text };
+    while (Object.hasOwn(pending, chunk.next)) {
+      chunk.text += pending[chunk.next]!;
+      delete pending[chunk.next++];
     }
+    const waiting = Object.keys(pending).map(Number).sort((a, b) => a - b);
+    if (waiting.length > 0) chunk.pending = pending;
+    display = chunk.text + waiting.map((key) => pending[key]).join('');
   }
-  return messages === s.messages && tools === s.tools ? s : { ...s, messages, tools };
+  const next = { ...s, chunks: { ...s.chunks, [id]: chunk } };
+  return replaceItem(next, s.index[`${message.kind}:${id}`]!, withSpilled({ ...message, text: display }, payload));
 }
 
-function endRun(s: SessionState, runId: string, state: Run['state'], at: string, extra: Partial<Run> = {}) {
-  return finishRun(patchRun(s, runId, { state, endedAt: at, ...extra }), runId, state, at);
-}
-
-function ensureMessage(s: SessionState, messageId: string, runId: string, at: string): SessionState {
-  if (s.messages[messageId]) return s;
-  const message: MessageView = { id: messageId, runId, role: 'assistant', text: '', streaming: true, startedAt: at };
-  return {
-    ...s,
-    messages: { ...s.messages, [messageId]: message },
-    timeline: [...s.timeline, { kind: 'message', id: messageId }],
-    chunks: { ...s.chunks, [messageId]: { next: 0, buffered: {} } },
-  };
-}
-
-function setMessage(s: SessionState, id: string, patch: Partial<MessageView>): SessionState {
-  return { ...s, messages: { ...s.messages, [id]: { ...s.messages[id]!, ...patch } } };
-}
-
-function setTool(s: SessionState, id: string, patch: Partial<ToolView>): SessionState {
-  const prev = s.tools[id];
-  return prev ? { ...s, tools: { ...s.tools, [id]: { ...prev, ...patch } } } : s;
-}
-
-/** Appends a tool to the open tools group of its run, or opens a new group. */
-function addToolToTimeline(timeline: TimelineItem[], runId: string, toolId: string): TimelineItem[] {
-  const last = timeline.at(-1);
-  if (last?.kind === 'tools' && last.runId === runId) {
-    if (last.toolIds.includes(toolId)) return timeline;
-    return [...timeline.slice(0, -1), { ...last, toolIds: [...last.toolIds, toolId] }];
-  }
-  return [...timeline, { kind: 'tools', runId, toolIds: [toolId] }];
-}
-
-/**
- * Pure reducer. Returns `s` unchanged for an event whose sequence is not newer than
- * `s.lastSequence`, which makes replays and reconnect overlaps idempotent.
- */
-export function applyEvent(s: SessionState, e: UncageEvent): SessionState {
-  if (e.sequence <= s.lastSequence) return s;
-  return { ...reduce(s, e), lastSequence: e.sequence };
-}
-
-function reduce(s: SessionState, e: UncageEvent): SessionState {
-  const at = e.occurredAt;
-  const runId = e.runId ?? '';
+function reduce(s: SessionState, e: HubEvent): SessionState {
+  const p = e.payload as Record<string, unknown>;
   switch (e.type) {
     case 'session.created':
-      return { ...s, session: e.payload.session };
-    case 'session.updated':
-      // A settings PATCH (no runId) during an active run applies from the next run. A run-scoped
-      // update (e.g. `setting_reset` at run start) already applies to that run.
-      return e.runId === undefined ? withSessionSettings(s, e.payload.session) : { ...s, session: e.payload.session };
+    case 'session.updated': {
+      const session = p.session as Record<string, unknown> & { id: string };
+      return { ...s, session: { ...s.session, ...session, id: s.id } };
+    }
 
-    case 'run.started':
-      return upsertRun(s, e.payload.run);
-    case 'run.updated':
-      if (isTerminal(e.payload.state)) return endRun(s, e.payload.runId, e.payload.state, at);
-      return patchRun(s, e.payload.runId, {
-        state: e.payload.state,
-        ...(e.payload.state === 'running' && !s.runs[e.payload.runId]?.startedAt ? { startedAt: at } : {}),
-      });
-    case 'run.completed':
-      return endRun(s, e.payload.runId, 'completed', at);
-    case 'run.failed':
-      return endRun(s, e.payload.runId, 'failed', at, { error: e.payload.error });
-    case 'run.cancelled':
-      return endRun(s, e.payload.runId, 'cancelled', at);
-    case 'run.interrupted':
-      return endRun(s, e.payload.runId, 'interrupted', at);
+    case 'run.queued': {
+      const id = lifecycleRunId(e, p)!;
+      const prompt = p.prompt as string;
+      const permission = p.permission as string;
+      const attachments = p.attachments as RunItem['attachments'];
+      const next = upsertRun(s, id, { state: 'queued', prompt, permission, ...(attachments ? { attachments } : {}), queuedAt: e.at });
+      const user: UserMessageItem = {
+        kind: 'user',
+        id,
+        ...base(e),
+        runId: id,
+        text: prompt,
+        permission,
+        ...(attachments ? { attachments } : {}),
+      };
+      return addItem(next, withSpilled(user, p));
+    }
+    case 'run.started': {
+      const id = lifecycleRunId(e, p);
+      return id ? upsertRun(s, id, { state: 'running', startedAt: e.at }) : s;
+    }
+    case 'run.completed': {
+      const id = lifecycleRunId(e, p);
+      return id ? endRun(s, id, { state: 'completed', durationMs: p.durationMs as number }, e) : s;
+    }
+    case 'run.failed': {
+      const id = lifecycleRunId(e, p);
+      return id ? endRun(s, id, { state: 'failed', error: p.error as ErrorBody }, e) : s;
+    }
+    case 'run.cancelled': {
+      const id = lifecycleRunId(e, p);
+      return id ? endRun(s, id, { state: 'cancelled' }, e) : s;
+    }
+    case 'run.incomplete': {
+      const id = lifecycleRunId(e, p);
+      return id ? endRun(s, id, { state: 'incomplete', incompleteReason: p.reason as string }, e) : s;
+    }
 
-    case 'message.started':
-      return ensureMessage(s, e.payload.messageId, runId, at);
-    case 'message.delta': {
-      const { messageId, chunkIndex, text } = e.payload;
-      const next = ensureMessage(s, messageId, runId, at);
-      const cursor = next.chunks[messageId] ?? { next: 0, buffered: {} };
-      if (chunkIndex < cursor.next || !next.messages[messageId]!.streaming) return next;
-      const buffered = { ...cursor.buffered, [chunkIndex]: text };
-      let index = cursor.next;
-      let appended = '';
-      while (buffered[index] !== undefined) {
-        appended += buffered[index];
-        delete buffered[index];
-        index++;
+    case 'message.started': {
+      const messageId = p.messageId as string;
+      if (p.role === 'user') {
+        const user: UserMessageItem = { kind: 'user', id: messageId, ...base(e), text: '' };
+        return addItem(s, user);
       }
-      const withCursor = { ...next, chunks: { ...next.chunks, [messageId]: { next: index, buffered } } };
-      return appended ? setMessage(withCursor, messageId, { text: next.messages[messageId]!.text + appended }) : withCursor;
+      return ensureAssistant(s, messageId, e);
+    }
+    case 'message.delta': {
+      const { messageId, chunkIndex, text } = p as { messageId: string; chunkIndex: number; text: string };
+      const user = getItem<UserMessageItem>(s, 'user', messageId)?.[0];
+      if (user) return user.completed ? s : appendDelta(s, user, chunkIndex, text, p);
+      const next = ensureAssistant(s, messageId, e);
+      const [msg] = getItem<AssistantMessageItem>(next, 'assistant', messageId)!;
+      return msg.streaming ? appendDelta(next, msg, chunkIndex, text, p) : next;
     }
     case 'message.completed': {
-      const { messageId, text } = e.payload;
-      const next = ensureMessage(s, messageId, runId, at);
-      const { [messageId]: _done, ...chunks } = next.chunks;
+      const { messageId, text } = p as { messageId: string; text: string };
+      const { [messageId]: _done, ...chunks } = s.chunks;
       void _done;
-      return { ...setMessage(next, messageId, { text, streaming: false, endedAt: at }), chunks };
+      const next = { ...s, chunks };
+      if (s.index[`user:${messageId}`] !== undefined) {
+        return patchItem<UserMessageItem>(next, 'user', messageId, (m) => withSpilled({ ...m, text, completed: true }, p));
+      }
+      // A spilled text is only a preview of the answer: keep a longer streamed text that it begins.
+      const spilledText = spilledOf(p).spilled?.some((x) => x.field === 'text') === true;
+      return patchItem<AssistantMessageItem>(ensureAssistant(next, messageId, e), 'assistant', messageId, (m) =>
+        withSpilled({ ...m, text: spilledText && m.text.length > text.length && m.text.startsWith(text) ? m.text : text, streaming: false }, p),
+      );
     }
 
     case 'tool.started': {
-      const { toolId, name, title, category } = e.payload;
-      const tool: ToolView = { id: toolId, runId, name, title, category, status: 'running', startedAt: at };
-      return {
-        ...s,
-        tools: { ...s.tools, [toolId]: { ...tool, ...(s.tools[toolId] ? { status: s.tools[toolId].status } : {}) } },
-        timeline: addToolToTimeline(s.timeline, runId, toolId),
+      const { toolId, name, title, input } = p as { toolId: string; name: string; title?: string; input?: unknown };
+      if (s.index[`tool:${toolId}`] !== undefined) return s;
+      const tool: ToolItem = {
+        kind: 'tool',
+        id: toolId,
+        ...base(e),
+        name,
+        ...(title !== undefined ? { title } : {}),
+        ...(input !== undefined ? { input } : {}),
+        status: 'running',
       };
+      return addItem(s, withSpilled(tool, p));
     }
     case 'tool.updated': {
-      const { toolId, output } = e.payload;
-      if (output === undefined) return s;
-      return setTool(s, toolId, { output: (s.tools[toolId]?.output ?? '') + output });
+      const { toolId, output, replace } = p as { toolId: string; output?: string; replace?: boolean };
+      return patchItem<ToolItem>(s, 'tool', toolId, (t) =>
+        withSpilled(output === undefined ? t : { ...t, output: replace === true ? output : (t.output ?? '') + output }, p),
+      );
     }
     case 'tool.completed': {
-      const { toolId, output, durationMs } = e.payload;
-      return setTool(s, toolId, {
-        status: 'completed',
-        ...(output !== undefined ? { output } : {}),
-        ...(durationMs !== undefined ? { durationMs } : {}),
-      });
+      const { toolId, output, durationMs } = p as { toolId: string; output?: string; durationMs?: number };
+      return patchItem<ToolItem>(s, 'tool', toolId, (t) =>
+        withSpilled(
+          { ...t, status: 'completed', ...(output !== undefined ? { output } : {}), ...(durationMs !== undefined ? { durationMs } : {}) },
+          p,
+        ),
+      );
     }
-    case 'tool.failed':
-      return setTool(s, e.payload.toolId, {
-        status: e.payload.declined ? 'declined' : 'failed',
-        error: e.payload.error,
-      });
+    case 'tool.failed': {
+      const { toolId, error, declined } = p as { toolId: string; error: string; declined?: boolean };
+      return patchItem<ToolItem>(s, 'tool', toolId, (t) => withSpilled({ ...t, status: declined ? 'declined' : 'failed', error }, p));
+    }
 
-    case 'approval.requested':
-    case 'approval.updated':
-    case 'approval.resolved':
-      return upsertApproval(s, e.payload.approval);
+    case 'approval.requested': {
+      const a = p.approval as { id: string; runId?: string; title?: string; detail?: unknown };
+      const runId = e.runId ?? a.runId;
+      const ended = runId !== undefined && s.runs[runId] !== undefined && isEnded(s.runs[runId]!.state);
+      const approval: ApprovalItem = {
+        kind: 'approval',
+        id: a.id,
+        ...base(e),
+        ...(runId !== undefined ? { runId } : {}),
+        title: a.title ?? 'Approval needed',
+        ...(a.detail !== undefined ? { detail: a.detail } : {}),
+        state: ended ? 'expired' : 'pending',
+      };
+      return addItem(s, withSpilled(approval, p));
+    }
+    case 'approval.resolved': {
+      const a = p.approval as { id: string; state?: string };
+      const decision = str(p.decision) ?? a.state ?? 'resolved';
+      const decidedBy = str(p.decidedBy);
+      return patchItem<ApprovalItem>(s, 'approval', a.id, (x) => ({ ...x, state: decision, ...(decidedBy !== undefined ? { decidedBy } : {}) }));
+    }
 
     case 'system.warning': {
-      const { code, message } = e.payload;
-      // A warning not raised for a run belongs to the run that was latest when it arrived.
-      const id = e.runId ?? latestRun(s.runs)?.id;
-      return { ...s, lastWarning: { code, message, ...(id !== undefined ? { runId: id } : {}) } };
+      const { code, message } = p as { code: string; message: string };
+      const runId = e.runId ?? s.runOrder.at(-1);
+      return { ...s, lastWarning: { code, message, ...(runId !== undefined ? { runId } : {}) } };
     }
 
     default:
-      // An event type from a newer daemon: ignored (applyEvent still advances lastSequence).
       return s;
   }
 }

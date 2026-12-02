@@ -1,10 +1,20 @@
 // @ts-check
+import { URL } from 'node:url';
+
 /**
  * The site's reading order: the sidebar (astro.config.mjs) and /llms.txt + /llms-full.txt are built
  * from this one list, so agents read the pages in the same order people do.
  */
-/** The deployment origin: env SITE_URL (an empty value counts as unset; trailing slashes are dropped), else the default. */
-export const SITE_ORIGIN = (process.env.SITE_URL || 'https://uncage-dev.vercel.app').replace(/\/+$/, '');
+/** @param {string} value */
+export function siteOrigin(value) {
+  const origin = URL.parse(value);
+  if (!origin || origin.protocol !== 'https:' || value.replace(/\/+$/, '') !== origin.origin) {
+    throw new Error('SITE_URL must be a canonical HTTPS origin such as https://uncage-dev.vercel.app.');
+  }
+  return origin.origin;
+}
+
+export const SITE_ORIGIN = siteOrigin(process.env.SITE_URL || 'https://uncage-dev.vercel.app');
 export const SITE_URL = `${SITE_ORIGIN}/docs`;
 
 /** Locale directories of the translated pages (English is the root). */
@@ -35,7 +45,7 @@ export const sections = [
     label: 'Concepts',
     zh: '概念',
     ja: 'コンセプト',
-    items: ['concepts', 'concepts/trust-model', 'reference/glossary'],
+    items: ['concepts', 'concepts/pairing', 'concepts/grants', 'concepts/trust-model', 'reference/glossary'],
   },
   {
     label: 'Guides',
@@ -51,8 +61,6 @@ export const sections = [
       'guides/one-click-connect',
       'guides/define-tools',
       'guides/write-skills',
-      'guides/select-manifest',
-      'guides/site-storage',
       'guides/multi-node',
       'guides/custom-ui',
       'guides/local-policy',
@@ -67,12 +75,23 @@ export const sections = [
     items: [
       'reference/cli',
       'reference/local-mode',
+      'reference/background-service',
+      'reference/agent-protocol',
+      'reference/attachments',
+      'reference/client',
       'reference/http-api',
       'reference/errors',
+      'reference/pairing-ui',
+      'reference/push-and-app-tokens',
+      'reference/react',
+      'reference/react-ui',
+      'reference/runtimes',
+      'reference/sandbox',
       'reference/security',
       'reference/troubleshooting',
-      'reference/migrate-from-0-2',
+      'reference/migrate-from-0x',
       'reference/changelog',
     ],
   },
+  { label: 'Archive', zh: '归档', ja: 'アーカイブ', items: ['archive/0x'] },
 ];

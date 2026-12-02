@@ -1,74 +1,96 @@
-import { describe, expect, it, vi } from 'vitest';
+import { createUncageStore } from '@uncage/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AUTH_KEY,
+  appAdapters,
   bearerHeaders,
   clearAuth,
   createAppClient,
+  createTokenSource,
   hubBaseUrl,
   isEventStream,
   loadAuth,
-  needsRenewal,
+  needsRefresh,
   normalizeSiteUrl,
-  requestAppToken,
+  refreshAuth,
   routedFetch,
   saveAuth,
-  sessionKey,
-  sessionStorageAdapter,
+  secureStoreStorage,
+  signIn,
   SiteError,
-  type KeyValueStore,
   type StoredAuth,
 } from './uncage';
+import { memoryStore } from './test-fixtures';
 
 type FetchFn = (u: RequestInfo | URL, i?: RequestInit) => Promise<Response>;
 
-/** An in-memory SecureStore. */
-function memoryStore(initial: Record<string, string> = {}): KeyValueStore & { data: Map<string, string> } {
-  const data = new Map(Object.entries(initial));
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const NOW = Date.parse('2026-11-19T12:00:00Z');
+const auth = (over: Partial<StoredAuth> = {}): StoredAuth => ({
+  accessToken: 'uat_a1',
+  refreshToken: 'urt_r1',
+  tokenId: 'tok_1',
+  expiresAt: '2026-11-19T12:15:00.000Z',
+  user: { id: 'alice', name: 'alice' },
+  ...over,
+});
+const headersOf = (init: RequestInit | undefined): Record<string, string> => (init?.headers ?? {}) as Record<string, string>;
+
+/** A fake React Native `AppState`. */
+function fakeAppState(initial = 'active') {
+  const listeners = new Set<(s: string) => void>();
+  const appState = {
+    currentState: initial as string,
+    addEventListener: (_t: 'change', l: (s: string) => void) => {
+      listeners.add(l);
+      return { remove: () => void listeners.delete(l) };
+    },
+  };
   return {
-    data,
-    getItemAsync: async (k) => data.get(k) ?? null,
-    setItemAsync: async (k, v) => void data.set(k, v),
-    deleteItemAsync: async (k) => void data.delete(k),
+    appState,
+    set(s: string) {
+      appState.currentState = s;
+      for (const l of [...listeners]) l(s);
+    },
   };
 }
 
-const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const NOW = Date.parse('2026-11-09T12:00:00Z');
-const auth = (over: Partial<StoredAuth> = {}): StoredAuth => ({
-  token: 'uat1.alice.1790000000.sig',
-  user: { id: 'alice', name: 'alice' },
-  expiresAt: '2026-12-09T12:00:00.000Z',
-  ...over,
-});
+/** An SSE body that stays open until the request is aborted; `push` sends one event. */
+function sseResponse(signal: AbortSignal | null | undefined) {
+  const enc = new TextEncoder();
+  let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (c) => void (ctrl = c) });
+  signal?.addEventListener('abort', () => {
+    try {
+      ctrl.error(new DOMException('aborted', 'AbortError'));
+    } catch {
+      // already closed
+    }
+  });
+  return {
+    res: new Response(body, { headers: { 'content-type': 'text/event-stream' } }),
+    push: (seq: number, type: string, payload: unknown) =>
+      ctrl.enqueue(enc.encode(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify({ seq, sessionId: 'ses_1', type, v: 1, at: '2026-11-19T12:00:00.000Z', payload })}\n\n`)),
+  };
+}
 
 describe('site URL', () => {
   it('normalizes EXPO_PUBLIC_HUB_URL and refuses non-http or credentialed URLs', () => {
     expect(normalizeSiteUrl(' http://192.168.1.20:3200/ ')).toBe('http://192.168.1.20:3200');
     expect(normalizeSiteUrl('https://demo.example.com/app//')).toBe('https://demo.example.com/app');
     expect(normalizeSiteUrl(undefined)).toBeUndefined();
-    expect(normalizeSiteUrl('')).toBeUndefined();
     expect(normalizeSiteUrl('javascript:alert(1)')).toBeUndefined();
-    expect(normalizeSiteUrl('ftp://x.example')).toBeUndefined();
     expect(normalizeSiteUrl('https://user:pw@x.example')).toBeUndefined();
     expect(normalizeSiteUrl('not a url')).toBeUndefined();
-    expect(hubBaseUrl('https://demo.example.com')).toBe('https://demo.example.com/api/uncage');
+    expect(hubBaseUrl('https://demo.example.com')).toBe('https://demo.example.com/uncage');
   });
 });
 
-describe('headers', () => {
-  it('bearerHeaders: Authorization only with a token', () => {
-    expect(bearerHeaders('t0k')).toEqual({ authorization: 'Bearer t0k' });
-    expect(bearerHeaders(undefined)).toEqual({});
-    expect(bearerHeaders('')).toEqual({});
-  });
-
-  it('the hub client sends the current bearer on requests and event streams; uploads use the plain fetch', async () => {
+describe('client created with bearer headers', () => {
+  it('sends the current access token on requests and event streams; only streams use the streaming fetch', async () => {
     let token: string | undefined = 'first';
-    const plain = vi.fn(async (_u: RequestInfo | URL, init?: RequestInit) => {
-      void init;
-      return json([]);
-    });
-    const stream = vi.fn(async () => new Response(new ReadableStream({ start: (c) => c.close() }), { headers: { 'content-type': 'text/event-stream' } }));
+    const plain = vi.fn<FetchFn>(async () => json({ sessions: [] }));
+    const stream = vi.fn<FetchFn>(async () => new Response(new ReadableStream({ start: (c) => c.close() }), { headers: { 'content-type': 'text/event-stream' } }));
     const client = createAppClient({
       siteUrl: 'http://192.168.1.20:3200',
       getToken: async () => token,
@@ -77,31 +99,19 @@ describe('headers', () => {
     });
 
     await client.listSessions();
-    expect(String(plain.mock.calls[0]![0])).toBe('http://192.168.1.20:3200/api/uncage/sessions');
-    expect((plain.mock.calls[0]![1]!.headers as Record<string, string>).authorization).toBe('Bearer first');
+    expect(String(plain.mock.calls[0]![0])).toBe('http://192.168.1.20:3200/uncage/api/sessions');
+    expect(new Headers(plain.mock.calls[0]![1]!.headers).get('authorization')).toBe('Bearer first');
 
     token = 'renewed';
     await client.listSessions();
-    expect((plain.mock.calls[1]![1]!.headers as Record<string, string>).authorization).toBe('Bearer renewed');
+    expect(new Headers(plain.mock.calls[1]![1]!.headers).get('authorization')).toBe('Bearer renewed');
 
-    // An upload (a named Blob, as lib/attachments.ts makes) goes through the plain fetch with a Blob body.
-    plain.mockResolvedValueOnce(
-      json({ id: 'att_1', sessionId: 'ses_1', name: 'p.jpg', mime: 'image/jpeg', size: 3, kind: 'image', sha256: 'x', createdAt: '2026-11-09T00:00:00Z' }),
-    );
-    const file = Object.assign(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/jpeg' }), { name: 'p.jpg' });
-    await client.uploadAttachment('ses_1', file);
-    const up = plain.mock.calls[2]!;
-    expect(String(up[0])).toBe('http://192.168.1.20:3200/api/uncage/sessions/ses_1/attachments');
-    expect(up[1]!.body).toBeInstanceOf(Blob);
-    expect((up[1]!.headers as Record<string, string>).authorization).toBe('Bearer renewed');
-
-    // The event stream goes through the streaming fetch (expo/fetch), with the bearer.
-    const stop = client.subscribe('ses_1', { after: 0, onEvent: () => undefined });
+    const sub = client.subscribe('ses_1', { onEvent: () => undefined }, { after: 0 });
     await vi.waitFor(() => expect(stream).toHaveBeenCalled());
-    const [url, init] = stream.mock.calls[0]! as unknown as [string, RequestInit];
-    expect(url).toContain('/api/uncage/sessions/ses_1/events');
-    expect((init.headers as Record<string, string>).authorization).toBe('Bearer renewed');
-    stop();
+    const [url, init] = stream.mock.calls[0]!;
+    expect(String(url)).toContain('/uncage/api/sessions/ses_1/events');
+    expect(new Headers(init!.headers).get('authorization')).toBe('Bearer renewed');
+    sub.close();
   });
 
   it('routedFetch sends only text/event-stream requests to the streaming fetch', async () => {
@@ -115,96 +125,182 @@ describe('headers', () => {
     expect(stream).toHaveBeenCalledTimes(2);
     expect(plain).toHaveBeenCalledTimes(2);
     expect(isEventStream({ headers: { accept: 'application/json' } })).toBe(false);
+    expect(bearerHeaders('')).toEqual({});
+  });
+});
+
+describe('store wiring', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('AppState background pauses the stream; foreground resumes from the cursor', async () => {
+    const calls: Array<{ url: string; push: ReturnType<typeof sseResponse>['push']; signal: AbortSignal }> = [];
+    const stream = vi.fn<FetchFn>(async (u, init) => {
+      const s = sseResponse(init?.signal);
+      calls.push({ url: String(u), push: s.push, signal: init!.signal! });
+      return s.res;
+    });
+    const plain = vi.fn<FetchFn>(async () => json({ sessions: [] }));
+    const client = createAppClient({ siteUrl: 'https://s.example', getToken: () => 'tok', streamFetch: stream as unknown as typeof fetch, plainFetch: plain as unknown as typeof fetch });
+    const app = fakeAppState('active');
+    const store = createUncageStore(client, appAdapters({ appState: app.appState, store: memoryStore(), userId: 'alice' }));
+
+    const stop = store.actions.watchSession('ses_1');
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    calls[0]!.push(1, 'run.queued', { runId: 'run_1', prompt: 'hi' });
+    await vi.waitFor(() => expect(store.getState().live.ses_1?.cursor).toBe(1));
+    expect(store.getState().live.ses_1?.connection).toBe('live');
+
+    // iOS `inactive` (Control Center) keeps the stream.
+    app.set('inactive');
+    expect(store.getState().visible).toBe(true);
+    expect(calls[0]!.signal.aborted).toBe(false);
+
+    app.set('background');
+    expect(store.getState().visible).toBe(false);
+    await vi.waitFor(() => expect(store.getState().live.ses_1?.connection).toBe('paused'));
+    expect(calls[0]!.signal.aborted).toBe(true);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls).toHaveLength(1); // no reconnect while in the background
+
+    app.set('active');
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]!.url).toContain('after=1');
+    stop();
+    store.dispose();
+  });
+
+  it('restores an account draft across stores and clears it on sign-out without touching another account', async () => {
+    const app = fakeAppState();
+    const kv = memoryStore({ 'uncage.alice.uncage_lastSession': 'ses_legacy', 'uncage.alice.uncage_draft_ses_old': 'old draft' });
+    const fetch = vi.fn<FetchFn>(async () => new Response('{}'));
+    const client = createAppClient({ siteUrl: 'https://s.example', getToken: async () => 'uat', streamFetch: fetch as unknown as typeof globalThis.fetch, plainFetch: fetch as unknown as typeof globalThis.fetch });
+    const open = (userId: string) => createUncageStore(client, appAdapters({ appState: app.appState, store: kv, userId }), { userId });
+    const alice = open('alice');
+    const bob = open('bob');
+    await alice.ready;
+    expect(alice.getState().currentSessionId).toBe('ses_legacy');
+    alice.actions.setDraft('ses_current', 'private draft');
+    bob.actions.setDraft('ses_current', 'another draft');
+    await Promise.all([alice.flushDrafts(), bob.flushDrafts()]);
+    alice.dispose();
+    const restarted = open('alice');
+    await restarted.ready;
+    restarted.actions.loadDraft('ses_current');
+    await vi.waitFor(() => expect(restarted.getState().composers.ses_current?.draft).toBe('private draft'));
+    await restarted.actions.clearLocal();
+    restarted.dispose();
+    const after = open('alice');
+    await after.ready;
+    expect(after.getState().currentSessionId).toBeUndefined();
+    const reloaded = secureStoreStorage(kv, 'alice');
+    expect(await reloaded.get('uncage:user:alice:draft:ses_current')).toBeNull();
+    expect(await reloaded.get('uncage:user:alice:draft:ses_old')).toBeNull();
+    expect(await secureStoreStorage(kv, 'bob').get('uncage:user:bob:draft:ses_current')).toBe('another draft');
+    after.dispose();
+    bob.dispose();
+  });
+
+  it('keeps the last session and drafts in SecureStore, namespaced per user with valid keys', async () => {
+    const kv = memoryStore();
+    const alice = secureStoreStorage(kv, 'alice@example.com');
+    const bob = secureStoreStorage(kv, 'bob');
+    await alice.set('uncage:lastSession', 'ses_1');
+    await alice.set('uncage:draft:ses_1', 'half a thought');
+    expect(await alice.get('uncage:lastSession')).toBe('ses_1');
+    expect(await bob.get('uncage:lastSession')).toBeNull();
+    for (const k of kv.data.keys()) expect(k).toMatch(/^[A-Za-z0-9._-]+$/);
+    await alice.set('uncage:draft:ses_1', '');
+    expect(await alice.get('uncage:draft:ses_1')).toBeNull();
+    const broken = secureStoreStorage({ ...kv, getItemAsync: () => Promise.reject(new Error('locked')) }, 'a');
+    expect(await broken.get('x')).toBeNull();
   });
 });
 
 describe('sign-in persistence (SecureStore)', () => {
-  it('saves, loads and clears the app token', async () => {
+  it('saves, loads and clears the app token pair; drops corrupt entries', async () => {
     const store = memoryStore();
-    expect(await loadAuth(store, NOW)).toBeUndefined();
+    expect(await loadAuth(store)).toBeUndefined();
     await saveAuth(store, auth());
-    expect(await loadAuth(store, NOW)).toEqual(auth());
+    expect(await loadAuth(store)).toEqual(auth());
     await clearAuth(store);
     expect(store.data.has(AUTH_KEY)).toBe(false);
-  });
 
-  it('drops corrupt or expired entries', async () => {
     const corrupt = memoryStore({ [AUTH_KEY]: '{not json' });
-    expect(await loadAuth(corrupt, NOW)).toBeUndefined();
+    expect(await loadAuth(corrupt)).toBeUndefined();
     expect(corrupt.data.has(AUTH_KEY)).toBe(false);
-
-    const wrongShape = memoryStore({ [AUTH_KEY]: JSON.stringify({ token: 1 }) });
-    expect(await loadAuth(wrongShape, NOW)).toBeUndefined();
-
-    const expired = memoryStore({ [AUTH_KEY]: JSON.stringify(auth({ expiresAt: '2026-11-01T00:00:00Z' })) });
-    expect(await loadAuth(expired, NOW)).toBeUndefined();
-    expect(expired.data.has(AUTH_KEY)).toBe(false);
+    const old04 = memoryStore({ [AUTH_KEY]: JSON.stringify({ token: 'uat1.x', user: { id: 'a', name: 'a' } }) });
+    expect(await loadAuth(old04)).toBeUndefined();
+    const locked = { ...memoryStore(), getItemAsync: async () => Promise.reject(new Error('locked')) };
+    expect(await loadAuth(locked)).toBeUndefined();
   });
 
-  it('a failing keychain reads as signed out', async () => {
-    const store = { ...memoryStore(), getItemAsync: async () => Promise.reject(new Error('locked')) };
-    expect(await loadAuth(store, NOW)).toBeUndefined();
-  });
-
-  it('renews within 7 days of expiry', () => {
-    expect(needsRenewal(auth(), NOW)).toBe(false);
-    expect(needsRenewal(auth({ expiresAt: '2026-11-12T00:00:00Z' }), NOW)).toBe(true);
-    expect(needsRenewal(auth({ expiresAt: undefined }), NOW)).toBe(false);
+  it('refreshes within a minute of expiry', () => {
+    expect(needsRefresh(auth(), NOW)).toBe(false);
+    expect(needsRefresh(auth({ expiresAt: '2026-11-19T12:00:30Z' }), NOW)).toBe(true);
+    expect(needsRefresh(auth({ expiresAt: 'garbage' }), NOW)).toBe(true);
   });
 });
 
-describe('POST /api/app/token', () => {
-  it('signs in with { username } and returns the token, user and expiry', async () => {
-    const f = vi.fn<FetchFn>(async () =>
-      json({ token: 'uat1.bob.1.s', user: { id: 'bob', name: 'bob' }, expiresAt: '2026-12-09T00:00:00.000Z' }),
-    );
-    const got = await requestAppToken('http://h:3200', f as unknown as typeof fetch, { username: 'bob' });
-    expect(got).toEqual({ token: 'uat1.bob.1.s', user: { id: 'bob', name: 'bob' }, expiresAt: '2026-12-09T00:00:00.000Z' });
+describe('site app-token routes', () => {
+  it('signs in with POST /api/app/sign-in { username }', async () => {
+    const f = vi.fn<FetchFn>(async () => json({ accessToken: 'a', refreshToken: 'r', tokenId: 't', expiresAt: '2026-11-19T12:15:00Z', user: { id: 'bob', name: 'bob' } }));
+    const got = await signIn('http://h:3200', f as unknown as typeof fetch, 'bob', 'Pixel 9');
+    expect(got).toEqual({ accessToken: 'a', refreshToken: 'r', tokenId: 't', expiresAt: '2026-11-19T12:15:00Z', user: { id: 'bob', name: 'bob' } });
     const [url, init] = f.mock.calls[0]!;
-    expect(url).toBe('http://h:3200/api/app/token');
+    expect(url).toBe('http://h:3200/api/app/sign-in');
     expect(init!.method).toBe('POST');
-    expect(JSON.parse(String(init!.body))).toEqual({ username: 'bob' });
-    expect((init!.headers as Record<string, string>).authorization).toBeUndefined();
+    expect(JSON.parse(String(init!.body))).toEqual({ username: 'bob', device: 'Pixel 9' });
+    expect(headersOf(init).authorization).toBeUndefined();
   });
 
-  it('renews with the bearer token', async () => {
-    const f = vi.fn<FetchFn>(async () => json({ token: 'new', user: { id: 'a', name: 'a' } }));
-    await requestAppToken('http://h', f as unknown as typeof fetch, { token: 'old' });
-    expect((f.mock.calls[0]![1]!.headers as Record<string, string>).authorization).toBe('Bearer old');
-    expect(JSON.parse(String(f.mock.calls[0]![1]!.body))).toEqual({});
+  it('refreshes with POST /api/app/token/refresh { refreshToken }; the user carries over', async () => {
+    const f = vi.fn<FetchFn>(async () => json({ accessToken: 'a2', refreshToken: 'r2', tokenId: 'tok_1', expiresAt: '2026-11-19T12:30:00Z' }));
+    const next = await refreshAuth('http://h', f as unknown as typeof fetch, auth());
+    expect(next).toMatchObject({ accessToken: 'a2', refreshToken: 'r2', user: { id: 'alice' } });
+    expect(f.mock.calls[0]![0]).toBe('http://h/api/app/token/refresh');
+    expect(JSON.parse(String(f.mock.calls[0]![1]!.body))).toEqual({ refreshToken: 'urt_r1' });
   });
 
   it('surfaces the site error message and status, and network failures', async () => {
-    const refuse = async () => json({ error: { code: 'unauthorized', message: 'The app token is invalid or expired. Sign in again.' } }, 401);
-    await expect(requestAppToken('http://h', refuse as unknown as typeof fetch, { token: 'x' })).rejects.toMatchObject({
-      status: 401,
-      code: 'unauthorized',
-      message: 'The app token is invalid or expired. Sign in again.',
-    });
+    const refuse = async () => json({ error: { code: 'unauthorized', message: 'Sign in again.' } }, 401);
+    await expect(refreshAuth('http://h', refuse as unknown as typeof fetch, auth())).rejects.toMatchObject({ status: 401, code: 'unauthorized', message: 'Sign in again.' });
     const down = async () => Promise.reject(new TypeError('Network request failed'));
-    const err = await requestAppToken('http://h', down as unknown as typeof fetch).catch((e: unknown) => e);
+    const err = await signIn('http://h', down as unknown as typeof fetch, 'a').catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SiteError);
     expect((err as SiteError).code).toBe('network_error');
-    const empty = async () => json({ ok: true });
-    await expect(requestAppToken('http://h', empty as unknown as typeof fetch)).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(signIn('http://h', (async () => json({ ok: true })) as unknown as typeof fetch, 'a')).rejects.toMatchObject({ code: 'invalid_response' });
   });
 });
 
-describe('session persistence adapter (usePersistSession)', () => {
-  it('remembers the open session per user and forgets it on undefined', async () => {
-    const store = memoryStore();
-    const alice = sessionStorageAdapter(store, 'alice');
-    const bob = sessionStorageAdapter(store, 'bob');
-    expect(await alice.get()).toBeNull();
-    await alice.set('ses_1');
-    expect(await alice.get()).toBe('ses_1');
-    expect(await bob.get()).toBeNull();
-    await alice.set(undefined);
-    expect(await alice.get()).toBeNull();
+describe('token source', () => {
+  it('refreshes once for concurrent callers, saves the new pair, then serves it', async () => {
+    const kv = memoryStore();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const f = vi.fn<FetchFn>(async () => {
+      await gate;
+      return json({ accessToken: 'a2', refreshToken: 'r2', tokenId: 'tok_1', expiresAt: '2026-11-19T12:30:00.000Z' });
+    });
+    const tokens = createTokenSource({ siteUrl: 'http://h', fetch: f as unknown as typeof fetch, store: kv, initial: auth({ expiresAt: '2026-11-19T12:00:10Z' }), now: () => NOW });
+    const both = Promise.all([tokens.accessToken(), tokens.accessToken()]);
+    release();
+    expect(await both).toEqual(['a2', 'a2']);
+    expect(f).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(kv.data.get(AUTH_KEY)!).refreshToken).toBe('r2');
+    expect(await tokens.accessToken()).toBe('a2');
+    expect(f).toHaveBeenCalledTimes(1);
   });
 
-  it('keys are valid SecureStore keys', () => {
-    expect(sessionKey('alice')).toBe('uncage.session.alice');
-    expect(sessionKey('a b/c@d')).toMatch(/^[A-Za-z0-9._-]+$/);
+  it('a refused refresh signs out; a network failure keeps the pair', async () => {
+    const kv = memoryStore({ [AUTH_KEY]: JSON.stringify(auth()) });
+    const onSignedOut = vi.fn();
+    const expiring = auth({ expiresAt: '2026-11-19T12:00:10Z' });
+    const refused = createTokenSource({ siteUrl: 'http://h', fetch: (async () => json({ code: 'unauthorized', message: 'no' }, 401)) as unknown as typeof fetch, store: kv, initial: expiring, onSignedOut, now: () => NOW });
+    expect(await refused.accessToken()).toBeUndefined();
+    expect(onSignedOut).toHaveBeenCalledTimes(1);
+    expect(kv.data.has(AUTH_KEY)).toBe(false);
+
+    const offline = createTokenSource({ siteUrl: 'http://h', fetch: (async () => Promise.reject(new TypeError('offline'))) as unknown as typeof fetch, store: kv, initial: expiring, now: () => NOW });
+    expect(await offline.accessToken()).toBe('uat_a1');
   });
 });

@@ -1,98 +1,100 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import type { ExecFn } from '@uncage/agent';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { launchdPlist, launchdService, parsePlist, plistPath } from './launchd.js';
-import type { ServiceSpec } from './types.js';
+import { join, posix } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { LAUNCHD_LABEL, launchdPlist, launchdService, parsePlist, plistPath } from './launchd.js';
+import { instanceId } from './spec.js';
+import { fakeLaunchctl, specFor } from './test-helpers.js';
 
-/** The exact plist the pre-0.3 `installLaunchAgent` wrote for these inputs (generated from the old code). */
-const GOLDEN = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>dev.uncage.agent</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/usr/local/bin/node</string>
-    <string>/usr/local/lib/node_modules/@uncage/cli/dist/bin.js</string>
-    <string>agent</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>ThrottleInterval</key>
-  <integer>10</integer>
-  <key>ProcessType</key>
-  <string>Background</string>
-  <key>WorkingDirectory</key>
-  <string>/Users/me</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/bin:/bin</string>
-    <key>HOME</key>
-    <string>/Users/me</string>
-  </dict>
-  <key>StandardOutPath</key>
-  <string>/Users/me/.uncage/logs/agent.log</string>
-  <key>StandardErrorPath</key>
-  <string>/Users/me/.uncage/logs/agent.err.log</string>
-</dict>
-</plist>
-`;
-
-const cleanups: string[] = [];
+let home: string;
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), 'uncage-launchd-'));
+});
 afterEach(async () => {
-  for (const d of cleanups.splice(0)) await rm(d, { recursive: true, force: true });
+  await rm(home, { recursive: true, force: true });
 });
 
-const spec = (home: string): ServiceSpec => ({
-  nodePath: '/usr/local/bin/node',
-  cliEntry: '/usr/local/lib/node_modules/@uncage/cli/dist/bin.js',
-  args: ['agent'],
-  env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', HOME: home },
-  workingDir: home,
-  logsDir: `${home}/.uncage/logs`,
-});
+/** The user's own home: no UNCAGE_HOME, so the label is not suffixed. */
+const svc = (exec: ReturnType<typeof fakeLaunchctl>['exec'], env: NodeJS.ProcessEnv = {}) =>
+  launchdService({ platform: 'darwin', home, osHome: home, env, exec, uid: 501 });
 
 describe('launchd', () => {
-  it('writes byte-for-byte the plist the old installLaunchAgent wrote', () => {
-    expect(launchdPlist(spec('/Users/me'))).toBe(GOLDEN);
-    expect(parsePlist(GOLDEN)).toEqual(spec('/Users/me'));
+  it('launchd plist uses absolute node and bin paths', () => {
+    const text = launchdPlist(specFor('/Users/me'));
+    const args = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)![1]!;
+    expect([...args.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1])).toEqual([
+      '/opt/node/bin/node',
+      '/opt/node/lib/node_modules/@uncage/cli/dist/bin.js',
+      'agent',
+      '--foreground',
+    ]);
+    expect(text).toContain(`<string>${LAUNCHD_LABEL}</string>`);
+    expect(text).toMatch(/<key>RunAtLoad<\/key>\s*<true\/>/);
+    expect(text).toMatch(/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/);
+    expect(parsePlist(text)).toEqual(specFor('/Users/me'));
     expect(parsePlist('<plist/>')).toBeNull();
+    // Values are XML-escaped and read back exactly.
+    const odd = specFor('/Users/a&b <c>', { env: { PATH: '/usr/bin', HOME: '/Users/a&b <c>', UNCAGE_HOME: "/tmp/it's" } });
+    expect(parsePlist(launchdPlist(odd))).toEqual(odd);
+    expect(() => launchdPlist(specFor('/Users/x\ny'))).toThrow(/line break/);
   });
 
-  it('status reads the pinned spec back, asks launchctl print whether it runs, and checks the pinned Node', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'uncage-launchd-'));
-    cleanups.push(home);
-    const exec = vi.fn<ExecFn>(async (file, args) => {
-      if (file === 'launchctl' && args[0] === 'print') return { stdout: 'gui/501/dev.uncage.agent = {\n\tstate = running\n\tpid = 4242\n}', stderr: '' };
-      if (file === process.execPath) return { stdout: 'v22.23.4\n', stderr: '' };
-      return { stdout: '', stderr: '' };
-    });
-    const svc = launchdService({ platform: 'darwin', home, env: {}, exec, uid: 501 });
-    expect(await svc.status()).toMatchObject({ kind: 'launchd', installed: false, running: false, spec: null, nodeExists: null });
-    const s = { ...spec(home), nodePath: process.execPath };
-    await svc.install(s);
-    expect(await svc.status()).toEqual({
-      kind: 'launchd',
-      installed: true,
-      running: true,
-      spec: s,
-      nodeExists: true,
-      nodeVersion: 'v22.23.4',
-      definitionPath: plistPath(home),
-      detail: 'pid 4242',
-    });
-    expect(exec).toHaveBeenCalledWith('launchctl', ['print', 'gui/501/dev.uncage.agent']);
-    // The pinned Node was removed (e.g. an nvm version uninstalled).
-    await writeFile(plistPath(home), launchdPlist({ ...s, nodePath: join(home, 'gone', 'node') }));
-    expect(await svc.status()).toMatchObject({ installed: true, nodeExists: false, nodeVersion: null });
+  it('install bootstraps gui/<uid>, status reads the pid back, stop and start, uninstall twice', async () => {
+    const lc = fakeLaunchctl();
+    const s = svc(lc.exec);
+    expect(await s.status()).toMatchObject({ installed: false, running: false, pid: null, unitPath: null });
+    const r = await s.install(specFor(home));
+    expect(r).toEqual({ unitPath: plistPath(home), change: 'installed', notes: [] });
+    expect(lc.calls).toContainEqual(['launchctl', 'bootstrap', 'gui/501', plistPath(home)]);
+    expect(await s.status()).toMatchObject({ kind: 'launchd', installed: true, running: true, pid: 4242, unitPath: plistPath(home), spec: specFor(home) });
+    expect(await s.stop()).toBe(true);
+    expect(await s.status()).toMatchObject({ installed: true, running: false, pid: null });
+    expect(await s.start()).toBe(true);
+    expect(await s.status()).toMatchObject({ running: true });
+    expect(await s.uninstall()).toEqual({ removed: true });
+    expect(lc.loaded.size).toBe(0);
+    expect(await s.uninstall()).toEqual({ removed: false });
+    expect(await s.start()).toBe(false);
+    expect(await s.stop()).toBe(false);
+  });
+
+  it('install replaces a unit with stale paths', async () => {
+    const lc = fakeLaunchctl();
+    const s = svc(lc.exec);
+    await s.install(specFor(home, { nodePath: '/old/node/bin/node' }));
+    lc.calls.length = 0;
+    // Same paths again: nothing rewritten, nothing restarted.
+    expect((await s.install(specFor(home, { nodePath: '/old/node/bin/node' }))).change).toBe('unchanged');
+    expect(lc.calls.filter((c) => c[1] === 'bootout' || c[1] === 'bootstrap')).toEqual([]);
+    // Another Node: the plist is rewritten, the old agent booted out and the new one bootstrapped.
+    const r = await s.install(specFor(home));
+    expect(r.change).toBe('replaced');
+    expect(parsePlist(await readFile(plistPath(home), 'utf8'))?.nodePath).toBe('/opt/node/bin/node');
+    const order = lc.calls.map((c) => c[1]).filter((c) => c === 'bootout' || c === 'bootstrap');
+    expect(order).toEqual(['bootout', 'bootstrap']);
+    expect(await s.status()).toMatchObject({ running: true });
+  });
+
+  it('a custom UNCAGE_HOME gets a suffixed label, never the user own dev.uncage.agent', async () => {
+    const lc = fakeLaunchctl();
+    const env = { UNCAGE_HOME: home };
+    const id = instanceId(env, '/Users/someone-else')!;
+    const s = launchdService({ platform: 'darwin', home, osHome: '/Users/someone-else', env, exec: lc.exec, uid: 501 });
+    expect(s.name).toBe(`dev.uncage.agent.${id}`);
+    const r = await s.install(specFor(home));
+    expect(r.unitPath).toBe(posix.join(home, 'Library', 'LaunchAgents', `dev.uncage.agent.${id}.plist`));
+    expect([...lc.loaded]).toEqual([`gui/501/dev.uncage.agent.${id}`]);
+    expect(await readFile(r.unitPath, 'utf8')).toContain(`<string>dev.uncage.agent.${id}</string>`);
+    await s.uninstall();
+  });
+
+  it('status of a plist that is not loaded says so', async () => {
+    const lc = fakeLaunchctl();
+    const s = svc(lc.exec);
+    await s.install(specFor(home));
+    lc.loaded.clear();
+    expect(await s.status()).toMatchObject({ installed: true, running: false, detail: 'not loaded (run: uncage service start)' });
+    await writeFile(plistPath(home), 'not a plist');
+    expect((await s.status()).spec).toBeNull();
   });
 });

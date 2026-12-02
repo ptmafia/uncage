@@ -1,234 +1,252 @@
-import { execFile } from 'node:child_process';
 import { homedir, hostname, release } from 'node:os';
-import { promisify } from 'node:util';
-import type { RuntimeAdapter, TransportKind } from '@uncage/protocol';
-import { isCmdLine } from '@uncage/protocol/node';
-import pino from 'pino';
+import type { ProtocolRange, RuntimeInfo } from '@uncage/protocol';
 import pkg from '../package.json' with { type: 'json' };
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { execTarget, selfUpgradeCommand } from './exe.js';
-import { agentDir, ensureAgentDir, updateAgentSites, type AgentConfig } from './config.js';
-import { DEFAULT_TIMING, SiteAgent, type AgentLogger, type AgentTiming, type SiteState } from './site.js';
+import type { GrantGuard } from './grants.js';
+import { takeAgentLock } from './lock.js';
+import { silentLogger, type AgentLogger } from './logger.js';
+import { siteKey, workspaceDir } from './paths.js';
+import type { RunEnvironment } from './runtime/environment.js';
+import type { RuntimeSource } from './runtime/load.js';
+import { RuntimeRegistry } from './runtime/registry.js';
+import { removeSite } from './pairing/sites.js';
+import { sandboxedRunEnvironment, sweepSocketDirs } from './sandbox/environment.js';
+import type { SecretStore } from './secrets/index.js';
+import { SiteLink, type GrantPendingEvent, type SiteLinkOptions, type SiteOptions, type SiteStatus } from './site-link.js';
+import type { GrantStore } from './trust/grant-store.js';
+import { createGrantGuard } from './trust/guard.js';
 
+/** This package's version, sent in `hello` by default. */
 export const AGENT_VERSION: string = pkg.version;
 
-/** Never log secrets: tokens and auth headers are censored wherever they appear. */
-export const AGENT_REDACT_PATHS = ['token', '*.token', 'authorization', '*.authorization', 'headers.authorization', 'machineKey', '*.machineKey'];
-
-/**
- * The agent's JSON logger: stderr, or appended to `logFile` (`uncage agent --log-file`; Windows
- * scheduled tasks have no stdout redirect, so the agent writes its own log there).
- */
-export function createAgentLogger(level = process.env.UNCAGE_LOG_LEVEL ?? 'info', logFile?: string): AgentLogger {
-  const dest = logFile ? pino.destination({ dest: logFile, append: true, mkdir: true, sync: true }) : pino.destination(2);
-  return pino({ level, redact: { paths: AGENT_REDACT_PATHS, censor: '[redacted]' } }, dest);
-}
-
-export type ExecFn = (file: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
-const execFileAsync = promisify(execFile);
-/**
- * Runs a command without a shell. On Windows the console window is hidden, a bare name never comes
- * from the current directory (system tools run from `System32`, anything else is resolved on PATH),
- * and a `cmd.exe /d /s /c "<line>"` from `resolveCommand` is passed verbatim (Node would otherwise
- * re-quote the line).
- */
-export const defaultExec: ExecFn = async (file0, args0) => {
-  const { file, args } = await execTarget(file0, args0);
-  const verbatim = process.platform === 'win32' && isCmdLine(file, args);
-  const r = await execFileAsync(file, args, { encoding: 'utf8', windowsHide: true, ...(verbatim ? { windowsVerbatimArguments: true } : {}) });
-  return { stdout: r.stdout, stderr: r.stderr };
+export type AgentOptions = {
+  /** Default `os.homedir()`; state lives under `<home>/.uncage`. */
+  home?: string;
+  /** The hubs to connect to; two sites may not share a `siteKey`. */
+  sites: SiteOptions[];
+  runtimes: RuntimeSource[];
+  /**
+   * The guard deciding every command and runtime action. Only without `grantStore` (tests, embedders
+   * with their own policy); with `grantStore` the agent builds the guard itself (`createGrantGuard`
+   * over that store, with each runtime's model hosts from the loaded runtimes), so the guard and the
+   * manifests the links store can never disagree (review A12). Passing both throws.
+   */
+  grants?: GrantGuard;
+  /**
+   * The signed grants and the manifests awaiting local confirmation. The agent's guard reads it, and
+   * the links store a site's new manifest in it as pending. Without it a site's new manifest is never
+   * fetched.
+   */
+  grantStore?: GrantStore;
+  /**
+   * The secret store holding the machine tokens. With `grantStore`, a site the hub revoked is
+   * forgotten locally (`removeSite`: token, grant, pending manifest, registry entry).
+   */
+  secrets?: SecretStore;
+  /** A site's new manifest awaits local confirmation (`uncage sites accept <site>`). */
+  onGrantPending?: (e: GrantPendingEvent) => void;
+  /**
+   * Where runs execute (workspace, scratch and state dirs, child environment, shell, sandbox).
+   * Default `sandboxedRunEnvironment`: the OS sandbox and egress proxy, built from each site's
+   * accepted grant in `grantStore` (without one, no site has a grant: shell `none`, only the site
+   * origin and model hosts reachable).
+   */
+  environment?: RunEnvironment;
+  /**
+   * A site's workspace (by site key) instead of `<home>/Uncage/<siteKey>`, e.g. the folder
+   * `uncage serve --workspace` names; return the default for sites you do not map. The grant guard's
+   * file checks and the default environment use it; an `environment` you pass must be built with the
+   * same mapping (`sandboxedRunEnvironment({ workspaceOf })`). A dir other than the default must be
+   * an absolute real path and is refused on every run when it is the home or an ancestor of it, or
+   * contains or lies inside a tree no run may use (`checkWorkspaceDir`).
+   */
+  workspaceOf?: (siteKey: string) => string;
+  /** Default `os.hostname()`. */
+  name?: string;
+  /** Default `${process.platform} ${os.release()}`. */
+  os?: string;
+  /** Default this package's version. */
+  agentVersion?: string;
+  /** Override the supported protocol range for version-skew tests. */
+  protocolRange?: ProtocolRange;
+  outbox?: { maxBytes?: number; maxAgeMs?: number };
+  /**
+   * Each site's spool of oversized report fields waiting for upload. Past `maxBytes` (default
+   * 512 MiB) the oldest entries are evicted; each evicted field is reported like an upload that failed
+   * after its retries (preview kept, marked truncated, the run ends `run.incomplete`).
+   */
+  spool?: { maxBytes?: number };
+  logger?: AgentLogger;
+  fetch?: typeof fetch;
+  /**
+   * Connection tuning passed to every site link: reconnect `backoff` (default 250 ms to 30 s) and
+   * `flushDelayMs` (default 20 ms). Mainly for tests that need fast reconnection.
+   */
+  link?: Pick<SiteLinkOptions, 'backoff' | 'flushDelayMs'>;
 };
 
-/**
- * The POSIX form of the self-upgrade command. The agent runs `selfUpgradeCommand()` instead, which
- * resolves npm for the Node in use (on Windows: `node npm-cli.js`, never `npm.cmd`).
- * @deprecated use `selfUpgradeCommand()`.
- */
-export const SELF_UPGRADE: [string, string[]] = ['npm', ['i', '-g', '@uncage/cli@latest']];
-
-/** Exit code after a self-upgrade: non-zero so the service manager (launchd / systemd / Task Scheduler) restarts the new version. */
-export const UPGRADE_EXIT_CODE = 75;
-
-export interface CreateAgentOptions {
-  config: AgentConfig;
-  /** Runtime adapters, or a factory called once per site (each site gets its own core instance). */
-  adapters: RuntimeAdapter[] | ((siteId: string) => RuntimeAdapter[]);
-  /** Defaults to the user's home directory (`~/.uncage`, `~/Uncage`). */
-  home?: string;
-  logger?: AgentLogger;
-  timing?: Partial<AgentTiming>;
-  /** Machine name / OS reported to websites. Default: host name, `darwin <release>`. */
-  machine?: { name?: string; os?: string };
-  /** Overrides the version sent in `hello` (tests). */
-  agentVersion?: string;
-  /** Runs commands (the self-upgrade). Injectable for tests. */
-  exec?: ExecFn;
-  /** The self-upgrade command. Default `selfUpgradeCommand()` (resolved when an upgrade is needed). */
-  upgradeCommand?: [string, string[]];
-  /** Called after a self-upgrade attempt. Default `process.exit`. */
-  exit?: (code: number) => void;
-  /** HTTP client for `/agent/info` and the HTTP streaming transport. Default: the global `fetch` (tests inject one). */
-  fetch?: typeof fetch;
-}
-
-export interface Agent {
-  close(): Promise<void>;
-  /** Per configured site: connecting, connected, upgrade_failed, failed (could not start), revoked, replaced, closed. */
-  status(): Record<string, SiteStatus>;
-  /** Per running site: the transport of its live link (`ws` / `http`), `null` while not connected. */
-  transports(): Record<string, TransportKind | null>;
-}
-
-/**
- * The Connected Mode daemon: one link per configured (non-revoked) site — WebSocket, or HTTP
- * streaming when the site only offers that or WebSocket keeps failing — each with its own core
- * instance, workspace root and activity log. Revocation (4401 / HTTP 401) marks the site in
- * `agent.yaml` and stops dialing it; replacement (4409) stops that connection without fighting;
- * `upgrade_required` runs `npm i -g @uncage/cli@latest` and, if that worked, exits non-zero so
- * launchd restarts (a failed upgrade keeps only that site offline, retried at most hourly). A site
- * that fails to start is logged and skipped; only if every site fails does this throw.
- */
-export async function createAgent(o: CreateAgentOptions): Promise<Agent> {
-  const home = o.home ?? homedir();
-  const logger = o.logger ?? createAgentLogger();
-  const timing: AgentTiming = { ...DEFAULT_TIMING, ...o.timing };
-  const exec = o.exec ?? defaultExec;
-  const exit = o.exit ?? ((code: number) => process.exit(code));
-  const version = o.agentVersion ?? AGENT_VERSION;
-  const machine = {
-    name: o.machine?.name ?? hostname().replace(/\.local$/, ''),
-    os: o.machine?.os ?? `${process.platform} ${release()}`,
-  };
-  await ensureAgentDir(home);
-  const sites: SiteAgent[] = [];
-  const status = new Map<string, SiteStatus>();
-  let upgrading: Promise<number> | undefined;
-  let closed = false;
-
-  const close = async () => {
-    closed = true;
-    await Promise.allSettled(sites.map((s) => s.close()));
-  };
-
+export type Agent = {
   /**
-   * Runs the self-upgrade at most once at a time. Success → close everything and exit non-zero
-   * (launchd restarts the new version). Failure → persisted, so the same upgrade (same current
-   * version and required version) is not retried for an hour, even across restarts; resolves the
-   * wait before the next try.
+   * Loads the runtimes once, takes the agent lock (`<home>/.uncage/agent.lock`) and starts every site
+   * link (resolves once each loop has started, not once connected). Only while holding the lock
+   * does a link remove the run scratch dirs a crashed process left behind.
    */
-  const upgrade = (site: SiteAgent, minAgentVersion: string | undefined): Promise<number> => {
-    const run = (upgrading ??= (async () => {
-      const min = minAgentVersion ?? 'unknown';
-      const last = await readUpgradeState(home);
-      if (last && last.fromVersion === version && last.minAgentVersion === min) {
-        const wait = Date.parse(last.failedAt) + UPGRADE_RETRY_MS - Date.now();
-        if (wait > 0) {
-          logger.warn({ minAgentVersion: min, retryInMs: wait }, 'self-upgrade failed recently; not retrying yet');
-          return wait;
-        }
-      }
-      logger.warn({ minAgentVersion: min, current: version }, 'website requires a newer agent; upgrading with npm');
-      const cmd = o.upgradeCommand ?? (await selfUpgradeCommand());
-      try {
-        // Backstop: a test must never run the real global `npm i -g` (it happened once). Tests inject
-        // `exec` or `upgradeCommand`; anything else under Vitest fails like a failed upgrade.
-        if (!o.exec && !o.upgradeCommand && process.env.VITEST) throw new Error('self-upgrade refused under Vitest (inject exec or upgradeCommand)');
-        await exec(...cmd);
-      } catch (err) {
-        logger.error({ err: (err as Error).message }, `self-upgrade failed; run: npm i -g @uncage/cli@latest`);
-        await writeUpgradeState(home, { fromVersion: version, minAgentVersion: min, failedAt: new Date().toISOString() }).catch(
-          (e: unknown) => logger.error({ err: e }, 'could not record the failed upgrade'),
-        );
-        return UPGRADE_RETRY_MS;
-      }
-      logger.info({}, 'upgrade installed; exiting so the service restarts with the new version');
-      // Not awaited here: closing waits for the site loops, which are waiting on this promise.
-      void close().finally(() => exit(UPGRADE_EXIT_CODE));
-      return UPGRADE_RETRY_MS;
-    })().finally(() => {
-      upgrading = undefined;
-    }));
-    return run.then((wait) => {
-      if (!closed) {
-        void site.recordActivity({ kind: 'upgrade', ok: false, code: 'upgrade_failed', detail: { minAgentVersion: minAgentVersion ?? 'unknown', retryInMs: wait } });
-      }
-      return wait;
-    });
-  };
+  start(): Promise<void>;
+  /**
+   * Stops every site link (active runs end as `run.incomplete`, queued reports flushed best-effort),
+   * then releases the agent lock. Resolves once every run's backend has exited or `STOP_WAIT_MS`
+   * passed, and its environment is cleaned up.
+   */
+  stop(): Promise<void>;
+  /**
+   * Starts a link for a site connected while the agent runs (another process paired it). Before
+   * `start()` the site is only added (started with the others). Rejects with code `already_running`
+   * when a site with its `siteKey` is linked, `stopped` after `stop()`. A link of that `siteKey` the hub
+   * revoked (or whose token it refused) is replaced: that is a re-pair.
+   */
+  addSite(site: SiteOptions): Promise<void>;
+  /**
+   * Stops and forgets the link of `siteKey` (its active runs end `run.incomplete`, queued reports
+   * flushed best-effort), waiting for its runs' backends like `stop()` does. Unknown keys are a no-op.
+   * The site's files are left alone (`removeSite` / `revokeSite` forget it locally).
+   */
+  removeSite(siteKey: string): Promise<void>;
+  status(): SiteStatus[];
+  /** Every runtime source's status (empty until `start()` has loaded them). */
+  runtimes(): RuntimeInfo[];
+};
 
-  for (const site of o.config.sites) {
-    if (site.revokedAt) {
-      logger.info({ site: site.id }, 'site was revoked; skipping (run uncage setup to reconnect)');
-      status.set(site.id, 'revoked');
-      continue;
+/** An agent connecting one machine's runtimes to one or more hubs. Throws if two sites share a `siteKey`. */
+export function createAgent(opts: AgentOptions): Agent {
+  const seen = new Map<string, string>();
+  for (const site of opts.sites) {
+    const key = siteKey(site.hubUrl);
+    const prev = seen.get(key);
+    if (prev !== undefined) {
+      throw new Error(`sites ${prev} and ${site.hubUrl} share the site key "${key}"; use one entry per host`);
     }
-    const s: SiteAgent = new SiteAgent({
+    seen.set(key, site.hubUrl);
+  }
+  if (opts.grants && opts.grantStore) {
+    throw new Error('pass either grants or grantStore: with a grant store the agent builds its own guard from it');
+  }
+  const logger = opts.logger ?? silentLogger;
+  const home = opts.home ?? homedir();
+  const registry = new RuntimeRegistry(opts.runtimes, logger);
+  const workspaceOf = (key: string): string => opts.workspaceOf?.(key) ?? workspaceDir(home, key);
+  const { grantStore, secrets } = opts;
+  const guard: GrantGuard | undefined =
+    opts.grants ??
+    (grantStore &&
+      createGrantGuard({
+        store: grantStore,
+        siteKeyOf: (s) => s,
+        workspaceOf,
+        // The model hosts each loaded runtime declares (review B6).
+        runtimeHostsOf: (id) => registry.get(id)?.runtime.meta.modelHosts ?? [],
+      }));
+  if (!guard) throw new Error('createAgent needs grants or grantStore');
+  const environment =
+    opts.environment ??
+    sandboxedRunEnvironment({
+      home,
+      grants: { manifest: async (site) => (grantStore ? ((await grantStore.get(site))?.manifest ?? null) : null) },
+      ...(opts.workspaceOf && { workspaceOf }),
+    });
+  const hello = {
+    agentVersion: opts.agentVersion ?? AGENT_VERSION,
+    name: opts.name ?? hostname(),
+    os: opts.os ?? `${process.platform} ${release()}`,
+  };
+  const makeLink = (site: SiteOptions) =>
+    new SiteLink({
       site,
       home,
-      adapters: typeof o.adapters === 'function' ? o.adapters(site.id) : o.adapters,
-      localPolicy: o.config.localPolicy,
+      registry,
+      environment,
+      guard,
+      hello,
       logger,
-      timing,
-      machine,
-      agentVersion: version,
-      ...(o.fetch ? { fetch: o.fetch } : {}),
-      onStop: (reason) => {
-        if (closed) return;
-        if (reason === 'revoked') {
-          void updateAgentSites(home, (all) =>
-            all.map((x) => (x.id === site.id && x.token === site.token ? { ...x, revokedAt: new Date().toISOString() } : x)),
-          ).catch((err: unknown) => logger.error({ err, site: site.id }, 'could not mark the site revoked'));
-        }
-      },
-      onUpgradeRequired: (min) => upgrade(s, min),
+      ...(opts.protocolRange && { protocolRange: opts.protocolRange }),
+      ...(grantStore && { grants: grantStore }),
+      ...(opts.onGrantPending && { onGrantPending: opts.onGrantPending }),
+      ...(grantStore && secrets && { onRevoked: (siteKey: string) => removeSite({ home, siteKey, secrets, grants: grantStore }) }),
+      ...(opts.outbox && { outbox: opts.outbox }),
+      ...(opts.spool && { spool: opts.spool }),
+      ...(opts.fetch && { fetch: opts.fetch }),
+      ...(opts.link?.backoff && { backoff: opts.link.backoff }),
+      ...(opts.link?.flushDelayMs !== undefined && { flushDelayMs: opts.link.flushDelayMs }),
     });
-    try {
-      await s.start();
-      sites.push(s);
-    } catch (err) {
-      // One broken site (corrupt data dir, lock held, …) must not take the others down.
-      logger.error({ err, site: site.id }, 'could not start site; continuing with the others');
-      status.set(site.id, 'failed');
-    }
-  }
-  const attempted = o.config.sites.filter((x) => !x.revokedAt).length;
-  if (attempted > 0 && sites.length === 0) {
-    throw new Error(`No website could be started (${attempted} configured); see the log above.`);
-  }
-  if (attempted === 0) logger.warn({}, 'no connected websites; run: uncage setup <url>');
-  return {
-    close,
-    status: () => ({ ...Object.fromEntries(status), ...Object.fromEntries(sites.map((x) => [x.site.id, x.state])) }),
-    transports: () => Object.fromEntries(sites.map((x) => [x.site.id, x.transport])),
+  /** The links by site key, in the order they were added. */
+  const links = new Map<string, SiteLink>(opts.sites.map((site) => [siteKey(site.hubUrl), makeLink(site)]));
+  // A tampered or unsigned grant is audited in the site's own log (review B6, ledger X14).
+  grantStore?.wireAudit((key, e) => links.get(key)?.appendAudit(e));
+
+  let phase: 'new' | 'started' | 'stopped' = 'new';
+  let releaseLock: (() => Promise<void>) | null = null;
+  /** start, stop, addSite and removeSite run one at a time, in call order. */
+  let chain: Promise<unknown> = Promise.resolve();
+  const serial = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = chain.then(fn, fn);
+    chain = next.catch(() => {});
+    return next;
   };
-}
+  let starting: Promise<void> | undefined;
+  const coded = (code: string, message: string) => Object.assign(new Error(message), { code });
 
-/** `failed`: could not start; `revoked` here also covers sites skipped because agent.yaml marks them. */
-export type SiteStatus = SiteState | 'failed';
-
-/** Wait before retrying the same failed self-upgrade. */
-export const UPGRADE_RETRY_MS = 60 * 60 * 1000;
-
-export interface UpgradeState {
-  fromVersion: string;
-  minAgentVersion: string;
-  failedAt: string;
-}
-
-export const upgradeStatePath = (home: string): string => join(agentDir(home), 'upgrade.json');
-
-export async function readUpgradeState(home: string): Promise<UpgradeState | null> {
-  try {
-    const v = JSON.parse(await readFile(upgradeStatePath(home), 'utf8')) as Partial<UpgradeState>;
-    return typeof v.fromVersion === 'string' && typeof v.minAgentVersion === 'string' && typeof v.failedAt === 'string'
-      ? (v as UpgradeState)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-async function writeUpgradeState(home: string, st: UpgradeState): Promise<void> {
-  await writeFile(upgradeStatePath(home), `${JSON.stringify(st)}\n`, { mode: 0o600 });
+  return {
+    start() {
+      starting ??= serial(async () => {
+        if (phase !== 'new') return;
+        await registry.load();
+        releaseLock = await takeAgentLock(home, logger);
+        const sweepRuns = releaseLock !== null;
+        // Bridge socket dirs a crashed run left in the temp dir (review B12; only dead pids' ones).
+        await sweepSocketDirs(logger).catch(() => {});
+        phase = 'started';
+        await Promise.all([...links.values()].map((l) => l.start({ sweepRuns })));
+      });
+      return starting;
+    },
+    stop() {
+      return serial(async () => {
+        if (phase === 'stopped') return;
+        phase = 'stopped';
+        await Promise.all([...links.values()].map((l) => l.stop()));
+        const release = releaseLock;
+        releaseLock = null;
+        await release?.();
+      });
+    },
+    addSite(site) {
+      return serial(async () => {
+        const key = siteKey(site.hubUrl);
+        if (phase === 'stopped') throw coded('stopped', 'the agent has stopped');
+        const old = links.get(key);
+        if (old && old.status().state !== 'revoked') throw coded('already_running', `a link for site "${key}" is already running`);
+        // A link the hub revoked (or whose token it refused) has stopped for good: a re-pair replaces it
+        // (review M2).
+        if (old) {
+          await old.stop();
+          links.delete(key);
+        }
+        const link = makeLink(site);
+        links.set(key, link);
+        if (phase === 'started') {
+          logger.info('site added', { site: key });
+          await link.start({ sweepRuns: releaseLock !== null });
+        }
+      });
+    },
+    removeSite(key) {
+      return serial(async () => {
+        const link = links.get(key);
+        if (!link) return;
+        await link.stop();
+        links.delete(key);
+        if (phase === 'started') logger.info('site removed', { site: key });
+      });
+    },
+    status: () => [...links.values()].map((l) => l.status()),
+    runtimes: () => registry.describe(),
+  };
 }

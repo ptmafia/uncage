@@ -1,41 +1,40 @@
-import { useSession, useStoreSelector, useUncageError } from '@uncage/react';
-import { CloudOff, Info, RefreshCw, X } from 'lucide-react';
+import { useConnection, useUncageError } from '@uncage/react';
+import { CloudOff, RefreshCw, X } from 'lucide-react';
 import type { JSX } from 'react';
-import { useUi } from '../context.js';
+import { useChatController, useUi } from '../context.js';
 import { errorText } from '../i18n.js';
 
 /**
- * Banners above the conversation: the live stream is reconnecting / offline, the history replay
- * was incomplete, or the last request failed (dismissable). Renders nothing when all is well.
+ * Banners above the conversation: the session's stream is reconnecting, offline (the client gave
+ * up after repeated failures) or failed (refused), each terminal state with Retry; or the last
+ * request failed (dismissable). Renders nothing when all is well (a hidden tab's pause included).
  */
 export function ConnectionBanner(): JSX.Element | null {
   const { t } = useUi();
-  const { session, connection, replayIncomplete } = useSession();
+  const { sessionId } = useChatController();
+  const { state, error: streamError, reconnect } = useConnection(sessionId);
   const { error, dismiss } = useUncageError();
-  const runtimes = useStoreSelector((s) => s.runtimes);
-  const conn = session && (connection === 'reconnecting' || connection === 'offline') ? connection : undefined;
-  if (!conn && !(session && replayIncomplete) && !error) return null;
-  const shown = error && errorText(t, error, (id) => runtimes.find((r) => r.id === id)?.displayName ?? id);
+  const conn = sessionId && (state === 'reconnecting' || state === 'offline' || state === 'failed') ? state : undefined;
+  if (!conn && !error) return null;
+  const shown = error && errorText(t, error);
   return (
     <div className="uc-banners">
       {conn && (
-        <p className="uc-banner" data-tone={conn === 'offline' ? 'err' : 'warn'} role="status">
-          {conn === 'offline' ? <CloudOff aria-hidden /> : <RefreshCw aria-hidden />}
-          <span>{conn === 'offline' ? t.offline : t.reconnecting}</span>
-        </p>
-      )}
-      {session && replayIncomplete && (
-        <p className="uc-banner" data-tone="info" role="status">
-          <Info aria-hidden />
-          <span>{t.replayIncomplete}</span>
-        </p>
+        <div className="uc-banner" data-tone={conn === 'reconnecting' ? 'warn' : 'err'} role="status">
+          {conn === 'reconnecting' ? <RefreshCw aria-hidden /> : <CloudOff aria-hidden />}
+          <span className="uc-banner-text">
+            {conn === 'reconnecting' ? t.reconnecting : conn === 'offline' ? t.offline : t.streamFailed(streamError ? errorText(t, streamError).message : '')}
+          </span>
+          {conn !== 'reconnecting' && (
+            <button type="button" className="uc-btn uc-btn-secondary uc-btn-sm" onClick={reconnect}>
+              {t.retry}
+            </button>
+          )}
+        </div>
       )}
       {shown && (
         <div className="uc-banner" data-tone="err" role="alert">
-          <span className="uc-banner-text">
-            {shown.message}
-            {shown.hint && <span className="uc-banner-hint"> {shown.hint}</span>}
-          </span>
+          <span className="uc-banner-text">{shown.message}</span>
           <button type="button" className="uc-btn uc-btn-ghost uc-btn-icon-sm" aria-label={t.dismiss} onClick={dismiss}>
             <X aria-hidden />
           </button>

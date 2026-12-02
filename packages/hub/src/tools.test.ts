@@ -1,390 +1,363 @@
-import type { HubFrame, Run, Session } from '@uncage/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import type { Command } from '@uncage/protocol';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import {
-  connectFakeAgent,
-  fakeMachine,
-  pullServer,
-  sleep,
-  startTestHub,
-  until,
-  type FakeAgent,
-  type TestHub,
-} from './test-utils.js';
-import { defineTool, normalizeToolResult, toToolSpec, type SiteTool, type ToolContext } from './tools.js';
+import { memoryBus, type Bus } from './bus/index.js';
+import { createHub, type Hub, type HubOptions } from './hub.js';
+import { pgliteHubStore } from './node/index.js';
+import type { HubStore } from './store/types.js';
+import { insertMachineWithToken } from './test-helpers.js';
+import { defineTool, type ToolContext } from './tools.js';
 
-let th: TestHub | undefined;
-const agents: FakeAgent[] = [];
+const AT = '2026-11-16T00:00:00.000Z';
+const TOKEN = 'tok_m1';
+const machine = {
+  id: 'm1', userId: 'u1', name: 'mac', os: 'darwin', agentVersion: '1.0.0',
+  protocol: [1, 0] as const, createdAt: AT, lastSeenAt: AT,
+};
+
+let store: HubStore;
+let bus: Bus;
+let now: Date;
+let hubs: Hub[];
+let echo: ReturnType<typeof vi.fn<(input: { q: string }, ctx: ToolContext) => Promise<unknown>>>;
+
+const echoTool = () =>
+  defineTool({
+    name: 'echo',
+    description: 'Echo the query',
+    input: z.object({ q: z.string() }),
+    handler: (input, ctx) => echo(input, ctx),
+  });
+
+const make = (over: Partial<HubOptions> = {}) => {
+  const hub = createHub({
+    publicUrl: 'https://site.test', getUser: async () => null, store, bus, now: () => now,
+    tools: [echoTool()], nodeId: 'node-a', ...over,
+  });
+  hubs.push(hub);
+  return hub;
+};
+
+beforeEach(async () => {
+  store = await pgliteHubStore({});
+  bus = memoryBus();
+  now = new Date('2026-11-16T12:00:00.000Z');
+  hubs = [];
+  echo = vi.fn(async (input: { q: string }) => ({ echoed: input.q }));
+  await insertMachineWithToken(store, TOKEN, machine);
+  await store.tx(async (t) => {
+    await t.insertSession({ id: 's1', userId: 'u1', machineId: 'm1', runtime: 'claude', status: 'ready', settings: {}, lastSeq: 0, createdAt: AT });
+    await t.insertRun({ id: 'r1', sessionId: 's1', state: 'running', createdAt: AT, tools: ['echo', 'gone'] });
+  });
+});
 afterEach(async () => {
-  for (const a of agents.splice(0)) await a.close().catch(() => undefined);
-  await th?.close();
-  th = undefined;
+  for (const h of hubs) await h.close();
+  await store.close();
 });
 
-const post = (body: unknown): RequestInit => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-type ToolResultFrame = Extract<HubFrame, { t: 'tool_result' }>;
+const post = async (hub: Hub, from: number, reports: unknown[]) => {
+  const res = await hub.handle(
+    new Request('https://site.test/uncage/agent/reports', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ from, reports }),
+    }),
+  );
+  expect(res!.status).toBe(200);
+  return (await res!.json()) as { cursor: number; skipped: number };
+};
+const call = (seq: number, toolCallId: string, name = 'echo', input: unknown = { q: 'hi' }) => ({
+  seq, at: AT, kind: 'toolCall', toolCallId, sessionId: 's1', runId: 'r1', name, input,
+});
+const event = (seq: number) => ({ seq, at: AT, kind: 'event', sessionId: 's1', type: 'message.delta', payload: { messageId: 'x', chunkIndex: seq, text: 't' } });
+const toolResults = async (): Promise<Command[]> =>
+  (await store.tx((t) => t.readCommands('m1', 0, 100))).filter((c) => c.op === 'toolResult');
 
-/** A hub with `tools`, a fake machine paired to alice, one session and one run started through the hub. */
-async function setup(
-  tools: SiteTool[],
-  o: { onFrame?: Parameters<typeof connectFakeAgent>[0]['onFrame']; hub?: Parameters<typeof startTestHub>[0] } = {},
-) {
-  const t = (th = await startTestHub({ tools, runIndexWaitMs: 200, ...o.hub }));
-  const fm = fakeMachine();
-  const { machineToken, machineId } = await t.pair('alice');
-  const a = await connectFakeAgent({ url: t.wsUrl, token: machineToken, onCommand: fm.handler, ...(o.onFrame ? { onFrame: o.onFrame } : {}) });
-  agents.push(a);
-  const s = (await (await t.as('alice', '/sessions', post({ runtime: 'fake' }))).json()) as Session;
-  const startRun = async (sessionId = s.id, key = `k-${Math.random()}`): Promise<Run> => {
-    const res = await t.as('alice', `/sessions/${sessionId}/runs`, { ...post({ prompt: 'go' }), headers: { 'content-type': 'application/json', 'idempotency-key': key } });
-    expect(res.status).toBe(202);
-    return (await res.json()) as Run;
-  };
-  const run = await startRun();
-  let n = 0;
-  const send = (tool: string, args: unknown, runId = run.id, sessionId = s.id): string => {
-    const id = `tc_${++n}`;
-    a.send({ t: 'tool_call', id, sessionId, runId, tool, args });
-    return id;
-  };
-  const result = async (id: string) => (await a.waitFor((f) => f.t === 'tool_result' && f.id === id, 8000)) as ToolResultFrame;
-  const call = async (tool: string, args: unknown, runId = run.id): Promise<ToolResultFrame> => result(send(tool, args, runId));
-  return { t, a, s, fm, machineId, machineToken, run, startRun, send, result, call };
-}
+describe('site tools', () => {
+  it('a tool call runs its handler once even when reported twice', async () => {
+    const a = make();
+    const b = make({ nodeId: 'node-b' });
+    const machineHints: number[] = [];
+    bus.subscribe({ kind: 'machine', id: 'm1' }, (seq) => machineHints.push(seq));
+    await post(a, 0, [call(1, 'tc1')]);
+    // the same call again under a new seq, a replay of the old seq, and a second node ingesting
+    await Promise.all([post(a, 1, [call(2, 'tc1')]), post(b, 0, [call(1, 'tc1'), call(2, 'tc1'), call(3, 'tc1')])]);
+    await Promise.all(hubs.map((h) => h.idle()));
 
-describe('defineTool / normalizeToolResult', () => {
-  it('turns zod input into JSON Schema for the manifest', () => {
-    const spec = toToolSpec(
-      defineTool({ name: 'find_order', description: 'Find', input: z.object({ id: z.string(), limit: z.number().default(5) }), handler: async () => 'x' }),
+    expect(echo).toHaveBeenCalledTimes(1);
+    const [input, ctx] = echo.mock.calls[0]!;
+    expect(input).toEqual({ q: 'hi' });
+    expect(ctx).toMatchObject({ user: { id: 'u1' }, sessionId: 's1', runId: 'r1' });
+    expect(ctx.signal).toBeInstanceOf(AbortSignal);
+    expect(ctx.signal.aborted).toBe(false);
+    const results = await toolResults();
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ id: 'tool:tc1', args: { toolCallId: 'tc1', ok: true, result: { echoed: 'hi' } } });
+    expect(machineHints).toContain(results[0]!.seq);
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', outcome: { ok: true, result: { echoed: 'hi' } } });
+  });
+
+  it('an unoffered tool is refused with tool_not_offered', async () => {
+    const hub = make();
+    // `nope` was not offered to the run; `gone` was offered but no longer registered on this hub
+    await post(hub, 0, [call(1, 'tc1', 'nope'), call(2, 'tc2', 'gone')]);
+    await hub.idle();
+    expect(echo).not.toHaveBeenCalled();
+    const results = await toolResults();
+    expect(results.map((c) => c.id)).toEqual(['tool:tc1', 'tool:tc2']);
+    for (const c of results) {
+      expect(c.args).toMatchObject({ ok: false, error: { code: 'tool_not_offered' } });
+    }
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', outcome: { ok: false, error: { code: 'tool_not_offered' } } });
+  });
+
+  it('invalid input completes with invalid_request without calling the handler', async () => {
+    const hub = make();
+    await post(hub, 0, [call(1, 'tc1', 'echo', { q: 42 })]);
+    await hub.idle();
+    expect(echo).not.toHaveBeenCalled();
+    const results = await toolResults();
+    expect(results).toHaveLength(1);
+    expect(results[0]!.args).toMatchObject({ toolCallId: 'tc1', ok: false, error: { code: 'invalid_request' } });
+  });
+
+  it('an expired lease is retried on the next ingest', async () => {
+    const hub = make();
+    await store.tx(async (t) => {
+      await t.insertToolCall({ id: 'tc1', sessionId: 's1', runId: 'r1', machineId: 'm1', name: 'echo', input: { q: 'late' }, state: 'pending', createdAt: AT });
+      // a node that claimed the call and died
+      await t.claimToolCall('m1', 'tc1', 'dead-node', new Date(now.getTime() + 60_000).toISOString(), now.toISOString());
+    });
+    await post(hub, 0, [event(1)]);
+    await hub.idle();
+    expect(echo).not.toHaveBeenCalled(); // lease still held
+
+    now = new Date(now.getTime() + 60_001);
+    await post(hub, 1, [event(2)]);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledTimes(1);
+    expect(await toolResults()).toHaveLength(1);
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', claimedBy: 'node-a' });
+  });
+
+  it('an orphaned lease is retried by the machine\'s next command poll, without any report', async () => {
+    const hub = make({ longPollMs: 1 });
+    await store.tx(async (t) => {
+      await t.insertToolCall({ id: 'tc1', sessionId: 's1', runId: 'r1', machineId: 'm1', name: 'echo', input: { q: 'late' }, state: 'pending', createdAt: AT });
+      await t.claimToolCall('m1', 'tc1', 'dead-node', new Date(now.getTime() + 60_000).toISOString(), now.toISOString());
+    });
+    now = new Date(now.getTime() + 60_001);
+    const res = await hub.handle(
+      new Request('https://site.test/uncage/agent/commands?after=0', { headers: { authorization: `Bearer ${TOKEN}` } }),
     );
-    expect(spec).toMatchObject({ name: 'find_order', requiresConfirmation: false, inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } });
+    expect(res!.status).toBe(200);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledTimes(1);
+    expect(await toolResults()).toHaveLength(1);
   });
 
-  it('normalizes strings, objects and ToolCallResults', () => {
-    expect(normalizeToolResult('hi')).toEqual({ content: [{ type: 'text', text: 'hi' }] });
-    expect(normalizeToolResult({ a: 1 })).toEqual({ content: [{ type: 'json', json: { a: 1 } }] });
-    expect(normalizeToolResult([1, 2])).toEqual({ content: [{ type: 'json', json: [1, 2] }] });
-    const r = { content: [{ type: 'text' as const, text: 'x' }], isError: true };
-    expect(normalizeToolResult(r)).toEqual(r);
-    expect(normalizeToolResult(undefined)).toEqual({ content: [] });
-  });
-});
-
-describe('site tool execution on the hub', () => {
-  it('validates args with the zod input, runs the handler as the session owner, normalizes and audits', async () => {
-    let seen: { args: unknown; ctx: ToolContext } | undefined;
-    const lookup = defineTool({
-      name: 'lookup_order',
-      description: 'Look up an order',
-      input: z.object({ id: z.string(), limit: z.number().default(5) }),
-      handler: async (args, ctx) => {
-        seen = { args, ctx };
-        return { order: args.id, user: ctx.user.id };
-      },
-    });
-    const { t, s, call, machineId, run } = await setup([lookup]);
-    const r = await call('lookup_order', { id: 'A-1' });
-    expect(r).toEqual({ t: 'tool_result', id: 'tc_1', ok: true, result: { content: [{ type: 'json', json: { order: 'A-1', user: 'alice' } }] } });
-    expect(seen!.args).toEqual({ id: 'A-1', limit: 5 }); // parsed (defaults applied)
-    expect(seen!.ctx).toMatchObject({ user: { id: 'alice' }, sessionId: s.id, runId: run.id });
-    const audit = await until(async () => {
-      const rows = await t.store.listToolCalls(s.id);
-      return rows[0]?.status === 'ok' ? rows : null;
-    });
-    expect(audit!).toEqual([
-      expect.objectContaining({ callId: 'tc_1', sessionId: s.id, runId: run.id, userId: 'alice', machineId, tool: 'lookup_order', args: { id: 'A-1' }, status: 'ok' }),
-    ]);
-    expect(audit![0]!.durationMs).toBeGreaterThanOrEqual(0);
-  });
-
-  it('refuses args that fail the zod input (handler not called) with invalid_request', async () => {
-    let called = false;
-    const tool = defineTool({ name: 'strict_tool', description: 'x', input: z.object({ n: z.number().int().max(10) }), handler: async () => ((called = true), 'x') });
-    const { t, s, call } = await setup([tool]);
-    const r = await call('strict_tool', { n: 99 });
-    expect(r).toMatchObject({ ok: false, error: { code: 'invalid_request', message: expect.stringContaining('n:') } });
-    expect(called).toBe(false);
-    await until(async () => (await t.store.listToolCalls(s.id))[0]?.status === 'invalid');
-  });
-
-  it('a handler error becomes tool_failed with its message', async () => {
-    const tool = defineTool({ name: 'boom', description: 'x', input: z.object({}), handler: async () => { throw new Error('inventory service down'); } });
-    const { t, s, call } = await setup([tool]);
-    expect(await call('boom', {})).toMatchObject({ ok: false, error: { code: 'tool_failed', message: 'inventory service down' } });
-    const row = await until(async () => (await t.store.listToolCalls(s.id)).find((x) => x.status === 'error'));
-    expect(row).toMatchObject({ errorCode: 'tool_failed', errorMessage: 'inventory service down' });
-  });
-
-  it('times out slow handlers (and aborts their signal)', async () => {
-    let signal: AbortSignal | undefined;
-    const tool = defineTool({
-      name: 'slow',
-      description: 'x',
-      input: z.object({}),
-      handler: (_a, ctx) => {
-        signal = ctx.signal;
-        return new Promise(() => undefined);
-      },
-    });
-    const { t, s, call } = await setup([tool], { hub: { toolTimeoutMs: 150 } });
-    expect(await call('slow', {})).toMatchObject({ ok: false, error: { code: 'tool_failed', message: expect.stringContaining('did not finish') } });
-    expect(signal?.aborted).toBe(true);
-    await until(async () => (await t.store.listToolCalls(s.id))[0]?.status === 'timeout');
-  });
-
-  it('drops a pending call when its run ends (no tool_result, handler signal aborted)', async () => {
-    let signal: AbortSignal | undefined;
-    const tool = defineTool({
-      name: 'waits',
-      description: 'x',
-      input: z.object({}),
-      handler: (_a, ctx) => {
-        signal = ctx.signal;
-        return new Promise((resolve) => ctx.signal.addEventListener('abort', () => resolve('late')));
-      },
-    });
-    const { t, a, s, fm, run, send } = await setup([tool]);
-    const id = send('waits', {});
-    await until(() => signal !== undefined);
-    a.sendEvents(s.id, [fm.append(s.id, 'run.cancelled', { runId: run.id }, run.id)]);
-    await until(() => signal!.aborted);
-    await sleep(100);
-    expect(a.frames.some((f) => f.t === 'tool_result' && f.id === id)).toBe(false);
-    await until(async () => (await t.store.listToolCalls(s.id))[0]?.status === 'cancelled');
-  });
-
-  it('a dropped connection does not abort the handler: it finishes and the result reaches the reconnected machine', async () => {
-    let signal: AbortSignal | undefined;
-    let runs = 0;
+  it('a claimant whose lease was taken over cannot complete', async () => {
+    const a = make();
+    const b = make({ nodeId: 'node-b' });
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    const tool = defineTool({
-      name: 'gated',
-      description: 'x',
-      input: z.object({}),
-      handler: async (_a, ctx) => {
-        runs++;
-        signal = ctx.signal;
-        await gate;
-        return 'finished';
-      },
-    });
-    const { t, a, s, fm, send, machineToken } = await setup([tool]);
-    const id = send('gated', {});
-    await until(() => signal !== undefined);
-    await a.close();
-    await sleep(50);
-    expect(signal!.aborted).toBe(false);
-    const b = await connectFakeAgent({ url: t.wsUrl, token: machineToken, onCommand: fm.handler });
-    agents.push(b);
-    release();
-    expect(await b.waitFor((f) => f.t === 'tool_result' && f.id === id)).toMatchObject({ ok: true, result: { content: [{ type: 'text', text: 'finished' }] } });
-    expect(signal!.aborted).toBe(true); // released once the call finished
-    expect(runs).toBe(1);
-    await until(async () => (await t.store.listToolCalls(s.id))[0]?.status === 'ok');
-  });
-
-  it('refuses unknown tools, foreign sessions, runs of another session and runs not started through the hub', async () => {
-    let calls = 0;
-    const tool = defineTool({ name: 'ok_tool', description: 'x', input: z.object({}), handler: async () => ((calls++), 'ok') });
-    const { s, call, send, result, startRun } = await setup([tool]);
-    expect(await call('nope_tool', {})).toMatchObject({ ok: false, error: { code: 'tool_failed', details: { reason: 'not_in_manifest' } } });
-    expect(await result(send('ok_tool', {}, undefined, 'ses_other'))).toMatchObject({ ok: false, error: { code: 'not_found' } });
-    // A run of another session of this machine.
-    const s2 = (await (await th!.as('alice', '/sessions', post({ runtime: 'fake' }))).json()) as Session;
-    const run2 = await startRun(s2.id);
-    expect(await call('ok_tool', {}, run2.id)).toMatchObject({ ok: false, error: { code: 'not_found' } });
-    // A run id the hub never started (and never sees bound): refused after the short wait.
-    expect(await call('ok_tool', {}, 'run_made_up')).toMatchObject({ ok: false, error: { code: 'not_found', details: { reason: 'run_not_indexed' } } });
-    expect(calls).toBe(0);
-    expect(await call('ok_tool', {})).toMatchObject({ ok: true });
-    expect(calls).toBe(1);
-    void s;
-  });
-
-  it('only tools in the run\'s manifest can be called: a registered tool selectManifest withheld is refused', async () => {
-    let secretRuns = 0;
-    const open = defineTool({ name: 'open_tool', description: 'x', input: z.object({}), handler: async () => 'open' });
-    const secret = defineTool({ name: 'admin_tool', description: 'x', input: z.object({}), handler: async () => ((secretRuns++), 'secret') });
-    const { call, fm, run } = await setup([open, secret], { hub: { selectManifest: async () => ({ tools: ['open_tool'], skills: [] }) } });
-    expect(fm.manifests.get(run.id)?.tools.map((x) => x.name)).toEqual(['open_tool']);
-    expect(await call('admin_tool', {})).toMatchObject({ ok: false, error: { code: 'tool_failed', details: { reason: 'not_in_manifest' } } });
-    expect(secretRuns).toBe(0);
-    expect(await call('open_tool', {})).toMatchObject({ ok: true, result: { content: [{ type: 'text', text: 'open' }] } });
-  });
-
-  it('a tool call racing the startRun result waits for the run to be bound', async () => {
-    const tool = defineTool({ name: 'ok_tool', description: 'x', input: z.object({}), handler: async () => 'ok' });
-    const { t, s, fm, run, send, result, a } = await setup([tool], { hub: { runIndexWaitMs: 5000 } });
-    // Hold the hub's binding of the next run id back: the machine calls the tool before it lands.
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    const bind = t.store.bindRunManifest.bind(t.store);
-    t.store.bindRunManifest = async (k, id) => {
+    echo.mockImplementationOnce(async () => {
       await gate;
-      return bind(k, id);
-    };
-    const pending = t.as('alice', `/sessions/${s.id}/runs`, { ...post({ prompt: 'go' }), headers: { 'content-type': 'application/json', 'idempotency-key': 'race' } });
-    const runId = await until(() => [...fm.manifests.keys()].find((id) => id !== run.id));
-    const id = send('ok_tool', {}, runId);
-    await sleep(300);
-    expect(a.frames.some((f) => f.t === 'tool_result' && f.id === id)).toBe(false);
+      return { from: 'a' };
+    });
+    await post(a, 0, [call(1, 'tc1')]);
+    await vi.waitFor(() => expect(echo).toHaveBeenCalledTimes(1));
+    now = new Date(now.getTime() + 60_001);
+    await post(b, 1, [event(2)]);
+    await b.idle();
+    expect(echo).toHaveBeenCalledTimes(2);
     release();
-    expect(await result(id)).toMatchObject({ ok: true });
-    expect((await pending).status).toBe(202);
+    await a.idle();
+    const results = await toolResults();
+    expect(results).toHaveLength(1);
+    expect(results[0]!.args).toMatchObject({ ok: true, result: { echoed: 'hi' } });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ claimedBy: 'node-b', outcome: { ok: true, result: { echoed: 'hi' } } });
   });
 
-  it('caps concurrent tool calls per connection (too_many_concurrent)', async () => {
-    let started = 0;
-    let release!: () => void;
-    const gate = new Promise<string>((r) => (release = () => r('done')));
-    const tool = defineTool({ name: 'slow_tool', description: 'x', input: z.object({}), handler: async () => ((started++), gate) });
-    const { send, result } = await setup([tool], { hub: { maxConcurrentToolCalls: 2 } });
-    const ids = [send('slow_tool', {}), send('slow_tool', {}), send('slow_tool', {})];
-    expect(await result(ids[2]!)).toMatchObject({ ok: false, error: { code: 'tool_failed', details: { reason: 'too_many_concurrent' } } });
-    await until(() => started === 2);
-    release();
-    expect(await result(ids[0]!)).toMatchObject({ ok: true });
-    expect(await result(ids[1]!)).toMatchObject({ ok: true });
-    expect(await result(send('slow_tool', {}))).toMatchObject({ ok: true }); // slots freed
+  it('a throwing handler completes with internal and the error message only', async () => {
+    const warnings: unknown[] = [];
+    const hub = make({ logger: { warn: (_m, d) => void warnings.push(d) } });
+    echo.mockRejectedValueOnce(new Error('db down'));
+    await post(hub, 0, [call(1, 'tc1')]);
+    await hub.idle();
+    const results = await toolResults();
+    expect(results).toHaveLength(1);
+    expect(results[0]!.args).toEqual({ toolCallId: 'tc1', ok: false, error: { code: 'internal', message: 'db down' } });
   });
 
-  it('fails cleanly when the result is too large for one frame', async () => {
-    const tool = defineTool({ name: 'huge', description: 'x', input: z.object({}), handler: async () => 'x'.repeat(2_000_000) });
-    const { call } = await setup([tool]);
-    expect(await call('huge', {})).toMatchObject({ ok: false, error: { code: 'tool_failed', message: expect.stringContaining('too large') } });
-  });
-});
-
-describe('ctx.files (file channel)', () => {
-  const big = Buffer.alloc(600 * 1024, 120);
-  const tree = { 'site/index.html': '<h1>hi</h1>', 'site/css/app.css': big, 'site/js/app.js': 'console.log(1)', 'notes.txt': 'n' };
-
-  it('pull streams every file of a directory (multi-chunk files reassembled)', async () => {
-    const got: Array<{ path: string; size: number; text?: string }> = [];
-    const tool = defineTool({
-      name: 'publish_site',
-      description: 'x',
-      input: z.object({ dir: z.string() }),
-      handler: async (args, ctx) => {
-        for await (const f of ctx.files.pull(args.dir)) got.push({ path: f.path, size: f.data.byteLength, ...(f.data.byteLength < 100 ? { text: Buffer.from(f.data).toString() } : {}) });
-        return `published ${got.length} files`;
-      },
-    });
-    const ps = pullServer(tree);
-    const { call, s } = await setup([tool], { onFrame: ps.onFrame });
-    expect(await call('publish_site', { dir: 'site' })).toMatchObject({ ok: true, result: { content: [{ type: 'text', text: 'published 3 files' }] } });
-    expect(got).toEqual([
-      { path: 'site/css/app.css', size: big.length },
-      { path: 'site/index.html', size: 11, text: '<h1>hi</h1>' },
-      { path: 'site/js/app.js', size: 14, text: 'console.log(1)' },
-    ]);
-    expect(ps.pulls[0]).toMatchObject({ sessionId: s.id, path: 'site', maxBytes: 50 * 1024 * 1024 });
+  it('a result with no JSON form is answered internal once and never re-run', async () => {
+    const hub = make();
+    echo.mockResolvedValueOnce({ n: 1n });
+    await post(hub, 0, [call(1, 'tc1')]);
+    await hub.idle();
+    const results = await toolResults();
+    expect(results).toHaveLength(1);
+    expect(results[0]!.args).toEqual({ toolCallId: 'tc1', ok: false, error: { code: 'internal', message: 'Tool result is not JSON-serializable' } });
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done' });
+    now = new Date(now.getTime() + 120_000);
+    await post(hub, 1, [event(2)]);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledTimes(1);
+    expect(await toolResults()).toHaveLength(1);
   });
 
-  it('an error result mid-pull discards received chunks and rejects the pull', async () => {
-    let yielded = 0;
-    const tool = defineTool({
-      name: 'pull_fail',
-      description: 'x',
-      input: z.object({}),
-      handler: async (_a, ctx) => {
-        for await (const f of ctx.files.pull('site')) yielded += f ? 1 : 0;
-        return 'unreachable';
-      },
-    });
-    const ps = pullServer(tree, { fail: true });
-    const { call } = await setup([tool], { onFrame: ps.onFrame });
-    const r = await call('pull_fail', {});
-    expect(r).toMatchObject({ ok: false, error: { code: 'tool_failed', message: expect.stringContaining('changed while it was being pulled') } });
-    expect(yielded).toBe(0);
+  it('a result or input containing NUL / lone surrogates completes once, cleaned', async () => {
+    const hub = make();
+    echo.mockResolvedValueOnce({ text: 'a\u0000b', bad: '\ud800', ['k\u0000']: 1 });
+    await post(hub, 0, [call(1, 'tc1', 'echo', { q: 'q\u0000' })]);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledWith({ q: 'q\ufffd' }, expect.anything());
+    const results = await toolResults();
+    expect(results).toHaveLength(1);
+    expect(results[0]!.args).toEqual({ toolCallId: 'tc1', ok: true, result: { text: 'a\ufffdb', bad: '\ufffd', ['k\ufffd']: 1 } });
+    now = new Date(now.getTime() + 120_000);
+    await post(hub, 1, [event(2)]);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledTimes(1);
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc1'))).toMatchObject({ state: 'done', outcome: { ok: true, result: { text: 'a\ufffdb' } } });
   });
 
-  it('reports files the machine skipped; read() returns one file and refuses directories', async () => {
-    let skipped: unknown;
-    let text = '';
-    let dirErr: unknown;
-    let missingErr: unknown;
-    let escapeErr: unknown;
-    const tool = defineTool({
-      name: 'inspect',
-      description: 'x',
-      input: z.object({}),
-      handler: async (_a, ctx) => {
-        const pull = ctx.files.pull('site', { maxBytes: 5 * 1024 * 1024 });
-        for await (const f of pull) void f;
-        skipped = pull.skipped;
-        text = Buffer.from(await ctx.files.read('./notes.txt')).toString(); // normalized to notes.txt
-        dirErr = await ctx.files.read('site/').catch((e: unknown) => e);
-        missingErr = await ctx.files.read('nope.txt').catch((e: unknown) => e);
-        escapeErr = await ctx.files.read('../etc/passwd').catch((e: unknown) => e);
-        return 'ok';
-      },
-    });
-    const ps = pullServer(tree, { skipped: [{ path: 'site/link.bin', reason: 'more than one hard link' }] });
-    const { call } = await setup([tool], { onFrame: ps.onFrame });
-    expect(await call('inspect', {})).toMatchObject({ ok: true });
-    expect(skipped).toEqual([{ path: 'site/link.bin', reason: 'more than one hard link' }]);
-    expect(text).toBe('n');
-    expect(dirErr).toMatchObject({ code: 'invalid_request', message: '"site" is a directory, not a file.', details: { reason: 'is_directory' } });
-    expect(missingErr).toMatchObject({ code: 'not_found', message: '"nope.txt" does not exist in the session workspace.' });
-    expect(escapeErr).toMatchObject({ code: 'invalid_request' });
-    expect(ps.pulls.map((p) => [p.path, p.maxBytes])).toEqual([
-      ['site', 5 * 1024 * 1024],
-      ['notes.txt', 10 * 1024 * 1024],
-      ['site', 10 * 1024 * 1024],
-      ['nope.txt', 10 * 1024 * 1024],
-    ]);
-  });
-
-  it('refuses chunks that break the stream rules (out of order / more than maxBytes)', async () => {
-    const errors: unknown[] = [];
-    const tool = defineTool({
-      name: 'strict_pull',
-      description: 'x',
-      input: z.object({ max: z.number() }),
-      handler: async (a, ctx) => {
-        try {
-          for await (const f of ctx.files.pull('x', { maxBytes: a.max })) void f;
-        } catch (e) {
-          errors.push(e);
-        }
-        return 'done';
-      },
-    });
-    const onFrame: Parameters<typeof connectFakeAgent>[0]['onFrame'] = (f, send) => {
-      if (f.t !== 'file_pull') return;
-      if (f.maxBytes === 1) {
-        send({ t: 'file_chunk', id: f.id, path: 'x/a', seq: 0, data: Buffer.from('abc').toString('base64'), last: true });
-      } else {
-        send({ t: 'file_chunk', id: f.id, path: 'x/a', seq: 1, data: '', last: true });
-      }
-      send({ t: 'file_done', id: f.id, files: [{ path: 'x/a', size: 3 }] });
+  it('a failed completion transaction is retried once, then left for lease expiry', async () => {
+    let failures = 0;
+    const flaky: HubStore = {
+      shared: store.shared,
+      blobs: store.blobs,
+      close: () => store.close(),
+      tx: (fn) =>
+        store.tx((t) =>
+          fn({
+            ...t,
+            completeToolCall: async (...args) => {
+              if (failures > 0) {
+                failures--;
+                throw new Error('connection reset');
+              }
+              return t.completeToolCall(...args);
+            },
+          }),
+        ),
     };
-    const { call } = await setup([tool], { onFrame });
-    await call('strict_pull', { max: 1 });
-    await call('strict_pull', { max: 100 });
-    expect(errors).toHaveLength(2);
-    expect(errors[0]).toMatchObject({ message: expect.stringContaining('maxBytes') });
-    expect(errors[1]).toMatchObject({ message: expect.stringContaining('order') });
+    const warnings: string[] = [];
+    const hub = make({ store: flaky, logger: { warn: (m) => void warnings.push(m) } });
+    failures = 1;
+    await post(hub, 0, [call(1, 'tc1')]);
+    await hub.idle();
+    expect(await toolResults()).toHaveLength(1);
+    expect(echo).toHaveBeenCalledTimes(1);
+
+    failures = 2;
+    await post(hub, 1, [call(2, 'tc2')]);
+    await hub.idle();
+    expect(await toolResults()).toHaveLength(1);
+    expect(await store.tx((t) => t.getToolCall('m1', 'tc2'))).toMatchObject({ state: 'running', claimedBy: 'node-a' });
+    expect(warnings).toContain('uncage hub: tool call completion failed; left for lease expiry');
+    // after the lease, the next ingest runs it again
+    now = new Date(now.getTime() + 60_001);
+    await post(hub, 2, [event(3)]);
+    await hub.idle();
+    expect(echo).toHaveBeenCalledTimes(3);
+    expect((await toolResults()).map((c) => c.id)).toEqual(['tool:tc1', 'tool:tc2']);
   });
-});
 
+  it('runs at most 20 handlers at once per hub; the rest run later', async () => {
+    const hub = make();
+    let inFlight = 0;
+    let max = 0;
+    let open!: () => void;
+    const full = new Promise<void>((r) => (open = r));
+    echo.mockImplementation(async (input) => {
+      inFlight++;
+      max = Math.max(max, inFlight);
+      if (inFlight === 20) open();
+      await full;
+      await new Promise((r) => setTimeout(r, 1));
+      inFlight--;
+      return { echoed: input.q };
+    });
+    await post(hub, 0, Array.from({ length: 30 }, (_, i) => call(i + 1, `tc${i}`)));
+    await hub.idle();
+    expect(max).toBe(20);
+    expect(echo).toHaveBeenCalledTimes(30);
+    const results = await toolResults();
+    expect(results).toHaveLength(30);
+    expect(new Set(results.map((c) => c.id)).size).toBe(30);
+  });
 
-describe('run-manifest retention sweep', () => {
-  it('the hub periodically drops unbound manifests older than their TTL', async () => {
-    const t = (th = await startTestHub({ maintenance: { intervalMs: 50 }, manifestSweep: { unboundTtlMs: 5_000, boundTtlMs: 60_000 } }));
-    const at = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
-    await t.store.putRunManifest({ key: 'stale', sessionId: 's', tools: [], createdAt: at(10_000), nonce: 'n' });
-    await t.store.putRunManifest({ key: 'fresh', sessionId: 's', tools: [], createdAt: at(0), nonce: 'n' });
-    await t.store.putRunManifest({ key: 'bound', sessionId: 's', tools: [], createdAt: at(10_000), nonce: 'n' });
-    await t.store.bindRunManifest('bound', 'run_b');
-    await sleep(300);
-    // stale (unbound, past TTL) is gone: binding it now finds nothing
-    await t.store.bindRunManifest('stale', 'run_s');
-    expect(await t.store.getRunTools('run_s')).toBeNull();
-    expect(await t.store.getRunTools('run_b')).not.toBeNull(); // bound TTL not reached
-    await t.store.bindRunManifest('fresh', 'run_f');
-    expect(await t.store.getRunTools('run_f')).not.toBeNull();
+  it('the handler signal aborts when the lease runs out on the injected clock', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      // the injected clock moves 50 s between the claim and the handler start: 10 s of lease left
+      const slowClock: HubStore = {
+        shared: store.shared,
+        blobs: store.blobs,
+        close: () => store.close(),
+        tx: (fn) =>
+          store.tx((t) =>
+            fn({
+              ...t,
+              claimToolCall: async (...args) => {
+                const ok = await t.claimToolCall(...args);
+                now = new Date(now.getTime() + 50_000);
+                return ok;
+              },
+            }),
+          ),
+      };
+      const hub = make({ store: slowClock });
+      let release!: () => void;
+      let started!: (s: AbortSignal) => void;
+      const signalP = new Promise<AbortSignal>((r) => (started = r));
+      echo.mockImplementationOnce(async (_input, ctx) => {
+        started(ctx.signal);
+        await new Promise<void>((r) => (release = r));
+        return null;
+      });
+      await post(hub, 0, [call(1, 'tc1')]);
+      const signal = await signalP;
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(signal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal.aborted).toBe(true);
+      release();
+      await hub.idle();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('background work goes through waitUntil when given', async () => {
+    const promises: Promise<unknown>[] = [];
+    const hub = make({ waitUntil: (p) => void promises.push(p) });
+    await post(hub, 0, [call(1, 'tc1')]);
+    expect(promises.length).toBeGreaterThan(0);
+    await Promise.all(promises);
+    expect(echo).toHaveBeenCalledTimes(1);
+    expect(await toolResults()).toHaveLength(1);
+  });
+
+  it('startRun records the offered tool names on the run', async () => {
+    await store.tx((t) => t.updateSession('s1', { status: 'ready' }));
+    await store.tx((t) => t.transitionRun('r1', ['running'], 'completed', AT));
+    const hub = make({ getUser: async () => ({ id: 'u1' }) });
+    const res = await hub.handle(
+      new Request('https://site.test/uncage/api/sessions/s1/runs', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt: 'hi', idempotencyKey: 'k1' }),
+      }),
+    );
+    expect(res!.status).toBe(202);
+    const { run } = (await res!.json()) as { run: { id: string } };
+    expect(run).not.toHaveProperty('tools');
+    expect((await store.tx((t) => t.getRun(run.id)))!.tools).toEqual(['echo']);
+  });
+
+  it('createHub refuses duplicate tool names', () => {
+    expect(() => make({ tools: [echoTool(), echoTool()] })).toThrow(/echo/);
   });
 });

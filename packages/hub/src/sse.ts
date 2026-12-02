@@ -1,234 +1,112 @@
-import { UncageError } from '@uncage/core/errors';
-import type { UncageEvent } from '@uncage/protocol';
-import { formatErrorFrame, formatEvent, formatReconnectFrame, SSE_HEADERS, SSE_HEARTBEAT } from '@uncage/server/wire';
-import { unrefTimer } from './web.js';
+import { EVENT_TYPE_PATTERN, type HubEvent } from '@uncage/protocol';
+import { waitForLog, type Bus, type LogRef } from './bus/index.js';
+import { HubHttpError } from './http/errors.js';
+import type { HubLogger } from './logger.js';
 
-export interface EventSource {
-  /** Events with `sequence > after`, ascending; an empty page means "caught up". */
-  history(after: number, limit: number): Promise<UncageEvent[]>;
-  /** Live events (may overlap history or arrive out of order; the stream dedupes by sequence). */
-  subscribe(fn: (events: UncageEvent[]) => void): Promise<() => void>;
+/**
+ * One SSE frame per event: `id` is the event seq, so a reconnect's `Last-Event-ID` is the cursor.
+ * The `event:` line is written only for a type matching `EVENT_TYPE_PATTERN`, so a stored type can
+ * never inject fields or frames; `data` (one JSON line) always carries the full event.
+ */
+export function sseFrame(e: HubEvent): string {
+  const event = EVENT_TYPE_PATTERN.test(e.type) ? `event: ${e.type}\n` : '';
+  return `id: ${e.seq}\n${event}data: ${JSON.stringify(e)}\n\n`;
 }
 
-const HISTORY_PAGE = 200;
-/**
- * How long a live event beyond the next sequence waits for the missing ones to become readable
- * from history (a write committed after a later one, a cluster that delivered out of order) before
- * the stream ends with `event: reconnect`, so the client resumes after the last event it got.
- */
-const DEFAULT_GAP_WAIT_MS = 2_000;
-/**
- * A gap in history this process first saw at least this long ago (hub clock) is a permanent hole:
- * no commit lags that long. It is crossed after one wait instead of ending every stream with
- * `reconnect`. Event timestamps are never used for this (they are stamped by the machine's clock).
- */
-const PERMANENT_GAP_MS = 5 * 60_000;
-const GAPS_SEEN_MAX = 10_000;
-/**
- * `sessionId:missingSequence` → when this process first saw that gap, shared by every stream of
- * the process; least recently seen first, capped, and pruned when the sequence is emitted. A fresh
- * instance (FaaS) starts empty and keeps waiting: it fails safe, and the client accepts a gap
- * still there after one resume, which bounds rotations on a real hole.
- */
-const gapsSeen = new Map<string, number>();
-const gapKey = (sessionId: string, sequence: number) => `${sessionId}:${sequence}`;
+export const SSE_PING = ': ping\n\n';
 
-/** When the gap was first seen (records it now on first sight). */
-function gapFirstSeen(key: string, now: number): number {
-  const seen = gapsSeen.get(key) ?? now;
-  gapsSeen.delete(key);
-  gapsSeen.set(key, seen);
-  if (gapsSeen.size > GAPS_SEEN_MAX) gapsSeen.delete(gapsSeen.keys().next().value!);
-  return seen;
-}
-
-/** Reads history pages after `after` until caught up or `limit` events are collected. */
-export async function readHistory(src: EventSource, after: number, limit: number): Promise<UncageEvent[]> {
-  const out: UncageEvent[] = [];
-  let cursor = after;
-  while (out.length < limit) {
-    const page = await src.history(cursor, Math.min(HISTORY_PAGE, limit - out.length));
-    const fresh = page.filter((e) => e.sequence > cursor);
-    if (fresh.length === 0) break;
-    out.push(...fresh);
-    cursor = fresh.at(-1)!.sequence;
-  }
-  return out;
-}
+export type EventStreamOptions = {
+  bus: Bus;
+  log: LogRef;
+  /** Events with `seq > after` are sent. */
+  after: number;
+  read: (after: number) => Promise<HubEvent[]>;
+  /** The stream closes this long after it opened; the client resumes by cursor. */
+  maxMs: number;
+  pollIntervalMs: number;
+  heartbeatMs: number;
+  /** The request's signal: abort = client gone. */
+  signal?: AbortSignal;
+  logger: HubLogger;
+};
 
 /**
- * An SSE response with the daemon's framing (`id` / `event` / `data`, `: ping` heartbeats,
- * `event: error` then close on replay failure): history after `after`, then live events, each
- * sequence at most once and in order. After `maxDurationMs` it writes `event: reconnect` between
- * two event frames and ends, so a platform never cuts it mid-frame; the client resumes at once
- * with Last-Event-ID (on any instance: the new stream starts from history).
+ * A Web-standard SSE body that sends every event after the cursor, a `: ping` comment every
+ * `heartbeatMs`, and closes at `maxMs`. On client abort or body cancel it stops at once: the
+ * heartbeat and deadline timers are cleared and the in-flight `waitForLog` (with its bus
+ * subscription) is aborted.
  */
-export function eventStreamResponse(
-  src: EventSource,
-  o: { after: number; heartbeatMs: number; maxDurationMs: number; gapWaitMs?: number; signals: AbortSignal[]; requestId: string },
-): Response {
-  const encoder = new TextEncoder();
-  const ac = new AbortController();
-  const abort = () => ac.abort();
-  for (const s of o.signals) {
-    if (s.aborted) ac.abort();
-    else s.addEventListener('abort', abort, { once: true });
-  }
+export function eventStream(o: EventStreamOptions): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  const halt = new AbortController();
+  let cursor = o.after;
+  let done = false;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const deadlineAt = Date.now() + o.maxMs;
 
-  const body = new ReadableStream<Uint8Array>({
-    start(controller) {
-      const write = (s: string) => {
-        if (!ac.signal.aborted) controller.enqueue(encoder.encode(s));
-      };
-      void pump(write).finally(() => {
-        for (const s of o.signals) s.removeEventListener('abort', abort);
-        try {
-          controller.close();
-        } catch {
-          // already cancelled by the consumer
-        }
-      });
-    },
-    cancel() {
-      ac.abort();
-    },
-  });
-
-  async function pump(write: (s: string) => void): Promise<void> {
-    let last = o.after;
-    const queue: UncageEvent[] = [];
-    let wake: (() => void) | undefined;
-    const notify = () => {
-      wake?.();
-      wake = undefined;
-    };
-    ac.signal.addEventListener('abort', notify, { once: true });
-    const heartbeat = setInterval(() => write(SSE_HEARTBEAT), o.heartbeatMs);
-    unrefTimer(heartbeat);
-    let rotate = false;
-    const rotation = setTimeout(() => {
-      rotate = true;
-      notify();
-    }, o.maxDurationMs);
-    unrefTimer(rotation);
-    const stop = () => ac.signal.aborted || rotate;
-    const gapWaitMs = o.gapWaitMs ?? DEFAULT_GAP_WAIT_MS;
-    /** Sleeps up to `ms`; rotation or abort cut it short. */
-    const pause = (ms: number) =>
-      new Promise<void>((resolve) => {
-        const t = setTimeout(done, ms);
-        unrefTimer(t);
-        wake = done;
-        function done() {
-          clearTimeout(t);
-          if (wake === done) wake = undefined;
-          resolve();
-        }
-      });
-    let unsubscribe: (() => void) | undefined;
-
-    const emit = (e: UncageEvent) => {
-      if (e.sequence <= last) return;
-      last = e.sequence;
-      if (gapsSeen.size > 0) gapsSeen.delete(gapKey(e.sessionId, e.sequence));
-      write(formatEvent(e));
-    };
-    const permanentHole = (next: UncageEvent) => {
-      const key = gapKey(next.sessionId, last + 1);
-      const now = Date.now();
-      if (now - gapFirstSeen(key, now) < PERMANENT_GAP_MS) return false;
-      gapsSeen.delete(key);
-      return true;
-    };
-    /**
-     * Emits history after `last` up to the first gap, never past it: a missing sequence is waited
-     * for (it may be committed after a later one) up to `gapWaitMs`, then the stream rotates so the
-     * client resumes after `last`. A hole this process has seen for PERMANENT_GAP_MS is crossed after the wait.
-     */
-    const catchUp = async () => {
-      let deadline: number | undefined;
-      let delay = 25;
-      for (;;) {
-        const page = await src.history(last, HISTORY_PAGE);
-        const fresh = page.filter((e) => e.sequence > last);
-        if (fresh.length === 0) return;
-        let gap: UncageEvent | undefined;
-        for (const e of fresh) {
-          if (e.sequence > last + 1) {
-            gap = e;
-            break;
-          }
-          emit(e);
-        }
-        if (stop()) return;
-        if (!gap) continue;
-        // Recorded on first sight, so a hole's age counts from the first stream that met it.
-        gapFirstSeen(gapKey(gap.sessionId, last + 1), Date.now());
-        deadline ??= Date.now() + gapWaitMs;
-        if (Date.now() >= deadline) {
-          if (permanentHole(gap)) {
-            emit(gap);
-            deadline = undefined;
-            delay = 25;
-            continue;
-          }
-          rotate = true;
-          return;
-        }
-        await pause(Math.min(delay, deadline - Date.now()));
-        delay = Math.min(delay * 2, 400);
-        if (stop()) return;
-      }
-    };
-
+  const release = () => {
+    if (done) return;
+    done = true;
+    clearInterval(heartbeat);
+    clearTimeout(deadline);
+    o.signal?.removeEventListener('abort', finish);
+    halt.abort();
+  };
+  function finish() {
+    if (done) return;
+    release();
     try {
-      // Subscribe before reading history so nothing committed in between is missed.
-      unsubscribe = await src.subscribe((events) => {
-        queue.push(...events);
-        notify();
-      });
-      await catchUp();
-      while (!stop()) {
-        if (queue.length === 0) {
-          await new Promise<void>((resolve) => (wake = resolve));
-          continue;
-        }
-        queue.sort((a, b) => a.sequence - b.sequence);
-        const e = queue.shift()!;
-        if (e.sequence <= last) continue;
-        // A gap: fetch what is missing from history first, never emitting past it.
-        if (e.sequence > last + 1) {
-          await catchUp();
-          const deadline = Date.now() + gapWaitMs;
-          let delay = 25;
-          while (e.sequence > last + 1 && !stop() && Date.now() < deadline) {
-            await pause(Math.min(delay, deadline - Date.now()));
-            delay = Math.min(delay * 2, 400);
-            await catchUp();
-          }
-          // Rotating mid catch-up, or still missing: the next stream reads it from history.
-          if (stop()) break;
-          if (e.sequence > last + 1) {
-            rotate = true;
-            break;
-          }
-        }
-        emit(e);
-      }
-      // Rotation: everything up to `last` was written whole; the client resumes after it.
-      if (!ac.signal.aborted) write(formatReconnectFrame());
-    } catch (err) {
-      if (!ac.signal.aborted) {
-        const uerr = err instanceof UncageError ? err : new UncageError('internal_error');
-        write(formatErrorFrame(uerr.toBody(o.requestId)));
-      }
-    } finally {
-      clearInterval(heartbeat);
-      clearTimeout(rotation);
-      unsubscribe?.();
-      ac.signal.removeEventListener('abort', notify);
+      controller.close();
+    } catch {
+      // already closed or errored
     }
   }
 
-  return new Response(body, { status: 200, headers: SSE_HEADERS });
+  return new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+      if (o.signal?.aborted) return finish();
+      o.signal?.addEventListener('abort', finish, { once: true });
+      heartbeat = setInterval(() => {
+        if (!done) c.enqueue(enc.encode(SSE_PING));
+      }, o.heartbeatMs);
+      deadline = setTimeout(finish, o.maxMs);
+    },
+    async pull(c) {
+      // Loop until there is something to send: a pull that enqueues nothing is not pulled again.
+      while (!done) {
+        let rows: HubEvent[];
+        try {
+          rows = await waitForLog({
+            bus: o.bus,
+            log: o.log,
+            after: cursor,
+            read: o.read,
+            timeoutMs: Math.max(0, deadlineAt - Date.now()),
+            pollIntervalMs: o.pollIntervalMs,
+            signal: halt.signal,
+          });
+        } catch (e) {
+          // The client resumes by cursor; a failed read only ends this window early.
+          if (!(e instanceof HubHttpError && e.status === 404)) {
+            o.logger.warn('uncage hub: event stream read failed', { log: o.log, after: cursor, error: String(e) });
+          }
+          return finish();
+        }
+        if (done) return;
+        if (rows.length === 0) {
+          if (Date.now() >= deadlineAt) return finish();
+          continue;
+        }
+        for (const e of rows) c.enqueue(enc.encode(sseFrame(e)));
+        cursor = rows[rows.length - 1]!.seq;
+        return;
+      }
+    },
+    cancel() {
+      release();
+    },
+  });
 }

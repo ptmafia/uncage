@@ -1,18 +1,19 @@
-import { useSessionSettings } from '@uncage/react';
-import type { PermissionMode } from '@uncage/protocol';
+import type { PermissionMapping } from '@uncage/protocol';
+import type { RunPermission } from '@uncage/react';
 import { ChevronDown, Shield, ShieldAlert } from 'lucide-react';
 import { useEffect, useId, useRef, useState, type JSX } from 'react';
 import { useUi } from '../../context.js';
+import type { ComposerModel } from './model.js';
 import { Popover } from './Popover.js';
 
-const BYPASS: PermissionMode = 'bypassPermissions';
+const GRANT: RunPermission = 'grant';
 
 /**
- * "Agent will run any command without asking. Continue?" — Cancel (focused) / Enable. Modal: Esc
+ * "The agent will act without asking … Continue?" — Cancel (focused) / Enable. Modal: Esc
  * cancels and Tab cycles between the two buttons wherever focus is (also after a click on the
  * dialog's text, which focuses the dialog itself).
  */
-function BypassConfirm({ onCancel, onConfirm }: { onCancel(): void; onConfirm(): void }): JSX.Element {
+function GrantConfirm({ onCancel, onConfirm }: { onCancel(): void; onConfirm(): void }): JSX.Element {
   const { t } = useUi();
   const id = useId();
   const dialog = useRef<HTMLDivElement>(null);
@@ -57,11 +58,11 @@ function BypassConfirm({ onCancel, onConfirm }: { onCancel(): void; onConfirm():
             <ShieldAlert />
           </span>
           <h2 id={`${id}-title`} className="uc-dialog-title">
-            {t.permissionModes.bypassPermissions}
+            {t.permissions.grant}
           </h2>
         </div>
         <p id={`${id}-desc`} className="uc-dialog-body">
-          {t.bypassConfirm}
+          {t.grantConfirm}
         </p>
         <div className="uc-dialog-actions">
           <button ref={cancel} type="button" className="uc-btn uc-btn-secondary" onClick={onCancel}>
@@ -77,19 +78,27 @@ function BypassConfirm({ onCancel, onConfirm }: { onCancel(): void; onConfirm():
 }
 
 /**
- * Permission mode picker (shield icon). Lists only the modes the runtime (and the server policy)
- * offers, so bypass appears only when the server allows it; choosing it asks for confirmation.
+ * Permission tier picker (shield icon): `read`, `write`, `grant`, up to the site's `maxPermission`.
+ * A tier the runtime maps to no exact native mode is labelled "not exact". Choosing `grant` asks for
+ * confirmation. The tier applies to the next run.
  */
-export function PermissionMenu({ disabled = false }: { disabled?: boolean }): JSX.Element | null {
+export function PermissionMenu({
+  model: m,
+  disabled = false,
+  permissions,
+}: {
+  model: ComposerModel;
+  disabled?: boolean;
+  /** The runtime's tier mappings (absent: not reported). */
+  permissions?: Partial<Record<RunPermission, PermissionMapping>>;
+}): JSX.Element | null {
   const { t } = useUi();
-  const { settings, capabilities, update, pendingForNextRun } = useSessionSettings();
   const [confirming, setConfirming] = useState(false);
   const trigger = useRef<HTMLButtonElement | null>(null);
-  const modes = capabilities?.permissionModes ?? [];
-  if (modes.length === 0) return null;
-  const current = settings.permissionMode;
-  const bypass = current === BYPASS;
-  const label = t.permissionModes[current];
+  if (m.permissions.length === 0) return null;
+  const current = m.permission;
+  const full = current === GRANT;
+  const label = t.permissions[current];
   const done = () => {
     setConfirming(false);
     trigger.current?.focus();
@@ -100,35 +109,48 @@ export function PermissionMenu({ disabled = false }: { disabled?: boolean }): JS
         label={t.permissionTitle}
         triggerLabel={t.labelled(t.permissionTitle, label)}
         triggerRef={trigger}
-        {...(bypass ? { triggerTone: 'err' as const } : {})}
+        {...(full ? { triggerTone: 'err' as const } : {})}
         trigger={
           <>
-            {bypass ? <ShieldAlert aria-hidden /> : <Shield aria-hidden />}
+            {full ? <ShieldAlert aria-hidden /> : <Shield aria-hidden />}
             <span className="uc-tool-label">{label}</span>
             <ChevronDown className="uc-tool-chevron" aria-hidden />
           </>
         }
         disabled={disabled}
-        items={modes.map((m) => ({
-          id: m,
-          label: t.permissionModes[m],
-          description: t.permissionHints[m],
-          checked: m === current,
-          ...(m === BYPASS ? { tone: 'err' as const } : {}),
-        }))}
+        items={m.permissions.map((p) => {
+          const inexact = permissions?.[p]?.exact === false;
+          return {
+            id: p,
+            label: t.permissions[p],
+            description: t.permissionHints[p],
+            checked: p === current,
+            ...(p === GRANT ? { tone: 'err' as const } : {}),
+            ...(inexact
+              ? {
+                  srDescription: t.notExactHint,
+                  extra: (
+                    <span className="uc-menu-tag" title={t.notExactHint}>
+                      {t.notExact}
+                    </span>
+                  ),
+                }
+              : {}),
+          };
+        })}
         onSelect={(id) => {
           if (id === current) return;
-          if (id === BYPASS) setConfirming(true);
-          else void update({ permissionMode: id as PermissionMode });
+          if (id === GRANT) setConfirming(true);
+          else m.setPermission(id as RunPermission);
         }}
-        {...(pendingForNextRun ? { footnote: t.appliesNextRun } : {})}
+        {...(m.active ? { footnote: t.appliesNextRun } : {})}
       />
       {confirming && (
-        <BypassConfirm
+        <GrantConfirm
           onCancel={done}
           onConfirm={() => {
             done();
-            void update({ permissionMode: BYPASS });
+            m.setPermission(GRANT);
           }}
         />
       )}

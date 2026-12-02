@@ -1,10 +1,36 @@
-import { realpath, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { posix, win32 } from 'node:path';
-import type { ExecFn } from '@uncage/agent';
+import { testFileStoreRequested } from '../context.js';
 import type { ServiceSpec } from './types.js';
 
 /** Path helpers for the target platform (service definitions use its separators, whatever the host). */
 export const pathFor = (platform: NodeJS.Platform): typeof posix => (platform === 'win32' ? win32 : posix);
+
+/**
+ * The id of a custom `UNCAGE_HOME` install (8 hex digits of its path), null for the user's own home.
+ * Every OS name the service and the link handler register carries it (`dev.uncage.agent.<id>`,
+ * `uncage-agent-<id>.service`, the `uncage-<id>://` scheme), so an install for another home (tests,
+ * a second profile) never replaces or removes the user's own.
+ */
+export function instanceId(env: NodeJS.ProcessEnv, osHome: string = homedir()): string | null {
+  const h = env.UNCAGE_HOME;
+  if (!h || h === osHome) return null;
+  return createHash('sha256').update(h).digest('hex').slice(0, 8);
+}
+
+/** The names a service install registers, for the user's own home or a custom `UNCAGE_HOME` (`id`). */
+export function serviceNames(id: string | null) {
+  return {
+    launchdLabel: id ? `dev.uncage.agent.${id}` : 'dev.uncage.agent',
+    systemdUnit: id ? `uncage-agent-${id}.service` : 'uncage-agent.service',
+    taskName: id ? `Uncage Agent ${id}` : 'Uncage Agent',
+    urlScheme: id ? `uncage-${id}` : 'uncage',
+    macBundleId: id ? `dev.uncage.connect.${id}` : 'dev.uncage.connect',
+    desktopFile: id ? `uncage-connect-${id}.desktop` : 'uncage-connect.desktop',
+  };
+}
 
 /**
  * PATH entries that vanish or change meaning after this shell exits: fnm's per-shell
@@ -40,74 +66,76 @@ export function servicePath(nodePath: string, env: NodeJS.ProcessEnv, platform: 
   return out.join(sep);
 }
 
+/** The variables a unit may carry, in this order. Nothing else from the installing shell is written. */
+export const UNIT_ENV_KEYS = ['PATH', 'HOME', 'UNCAGE_HOME', 'UNCAGE_TEST', 'UNCAGE_SECRET_STORE'] as const;
+
 /**
- * What the service runs: `realpath(execPath)` and `realpath(argv1)`, so the definition never points
- * at a version-manager shim (`fnm_multishells/…`, volta's `node` proxy) or the npm `uncage` link.
+ * What the service runs: `realpath(execPath) realpath(bin.js) agent --foreground`, with PATH, HOME,
+ * `UNCAGE_HOME` when set, and (only with the test hook `UNCAGE_TEST=1 UNCAGE_SECRET_STORE=file`)
+ * those two so a test install never touches the OS keychain.
  */
 export async function serviceSpec(o: {
+  /** The Uncage home (`UNCAGE_HOME`, else the user's). */
   home: string;
   execPath: string;
+  /** The CLI entry (`process.argv[1]`: `dist/bin.js` or the npm `uncage` link to it). */
   argv1: string;
   env: NodeJS.ProcessEnv;
   platform: NodeJS.Platform;
+  /** The OS user's home (`HOME` of the unit). Default `os.homedir()`. */
+  osHome?: string;
 }): Promise<ServiceSpec> {
   const p = pathFor(o.platform);
   const nodePath = await realpath(o.execPath);
   const cliEntry = await realpath(o.argv1);
   const logsDir = p.join(o.home, '.uncage', 'logs');
-  return {
-    nodePath,
-    cliEntry,
-    // Windows: a supervisor process restarts the agent (Task Scheduler does not restart a non-zero exit).
-    args: o.platform === 'win32' ? ['agent', '--supervise', '--log-file', p.join(logsDir, 'agent.log')] : ['agent'],
-    env: { PATH: servicePath(nodePath, o.env, o.platform), HOME: o.home },
-    workingDir: o.home,
-    logsDir,
-  };
+  const env: Record<string, string> = { PATH: servicePath(nodePath, o.env, o.platform), HOME: o.osHome ?? homedir() };
+  if (o.env.UNCAGE_HOME) env.UNCAGE_HOME = o.home;
+  if (testFileStoreRequested(o.env)) Object.assign(env, { UNCAGE_TEST: '1', UNCAGE_SECRET_STORE: 'file' });
+  return { nodePath, cliEntry, args: ['agent', '--foreground'], env, workingDir: o.home, logsDir };
 }
 
-/** Whether the pinned Node exists and what `<node> --version` prints. */
-export async function probeNode(exec: ExecFn, nodePath: string): Promise<{ nodeExists: boolean; nodeVersion: string | null }> {
-  const exists = await stat(nodePath).then(
-    (s) => s.isFile(),
-    () => false,
+/** The unit's environment in `UNIT_ENV_KEYS` order (unknown keys dropped). */
+export function unitEnv(spec: ServiceSpec): Array<[string, string]> {
+  return UNIT_ENV_KEYS.flatMap((k) => (spec.env[k] !== undefined ? [[k, spec.env[k]] as [string, string]] : []));
+}
+
+/** Whether two specs run the same thing the same way (an install with an equal spec changes nothing). */
+export function sameSpec(a: ServiceSpec | null, b: ServiceSpec): boolean {
+  if (!a) return false;
+  const env = (s: ServiceSpec) => JSON.stringify(unitEnv(s));
+  return (
+    a.nodePath === b.nodePath &&
+    a.cliEntry === b.cliEntry &&
+    a.args.join('\0') === b.args.join('\0') &&
+    a.workingDir === b.workingDir &&
+    a.logsDir === b.logsDir &&
+    env(a) === env(b)
   );
-  if (!exists) return { nodeExists: false, nodeVersion: null };
-  try {
-    const { stdout } = await exec(nodePath, ['--version']);
-    return { nodeExists: true, nodeVersion: /v?\d+\.\d+\.\d+/.exec(stdout)?.[0] ?? null };
-  } catch {
-    return { nodeExists: true, nodeVersion: null };
-  }
 }
-
-/** Major version of `v22.23.4` (NaN when unknown). */
-export const nodeMajor = (v: string | null): number => Number(/^v?(\d+)\./.exec(v ?? '')?.[1] ?? NaN);
 
 /**
- * Values a service definition cannot hold safely. Every manager: no line breaks (a unit file or a
- * task document would read them as new settings). Windows: no `%` in the program, its arguments or
- * the working folder, because Task Scheduler expands `%NAME%` there and has no escape for it.
+ * Values a service definition cannot hold safely. Every manager: no line breaks or NULs (a unit
+ * file or a task document would read them as new settings). Windows: no `%` in the program, its
+ * arguments or the working folder (Task Scheduler expands `%NAME%` there and has no escape for it).
  */
-export function assertDefinitionValues(spec: ServiceSpec, manager: 'systemd' | 'schtasks'): void {
-  const fields: Array<[string, string]> = [
+export function assertDefinitionValues(spec: ServiceSpec, manager: 'launchd' | 'systemd' | 'schtasks'): void {
+  const head: Array<[string, string]> = [
     ['Node path', spec.nodePath],
     ['CLI path', spec.cliEntry],
     ...spec.args.map((a, i): [string, string] => [`argument ${i + 1}`, a]),
     ['working folder', spec.workingDir],
-    ['logs folder', spec.logsDir],
-    ['PATH', spec.env.PATH],
-    ['HOME', spec.env.HOME],
   ];
+  const fields: Array<[string, string]> = [...head, ['logs folder', spec.logsDir], ...unitEnv(spec)];
   for (const [what, v] of fields) {
-    if (/[\r\n]/.test(v)) throw new Error(`Cannot install the background agent: the ${what} contains a line break (${JSON.stringify(v)}).`);
+    if (/[\r\n\0]/.test(v)) throw new Error(`Cannot install the background agent: the ${what} contains a line break (${JSON.stringify(v)}).`);
   }
   if (manager === 'schtasks') {
-    for (const [what, v] of fields.slice(0, spec.args.length + 3)) {
+    for (const [what, v] of head) {
       if (v.includes('%')) {
         throw new Error(
           `Cannot install the background agent: the ${what} contains "%" (${v}), which Task Scheduler would expand as a variable. ` +
-            'Install Node / the CLI in a folder without "%", then run "uncage agent install" again.',
+            'Install Node and the CLI in a folder without "%", then run "uncage service install" again.',
         );
       }
     }

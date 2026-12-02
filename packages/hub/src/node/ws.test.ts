@@ -1,215 +1,235 @@
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo, Socket } from 'node:net';
-import type { DeviceCodeResponse, DeviceTokenResponse } from '@uncage/protocol';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ClusterAdapter } from '../cluster/cluster.js';
-import { memoryCluster } from '../cluster/memory.js';
-import type { HubInternals } from '../hub.js';
-import type { HubStore } from '../store/store.js';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { connect as tcpConnect, type AddressInfo, type Socket } from 'node:net';
+import { AGENT_WS_CLOSE, MAX_AGENT_FRAME_BYTES, PROTOCOL } from '@uncage/protocol';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
-import { createHub } from '../hub.js';
-import { connectFakeAgent, fakeMachine, sleep, until } from '../test-utils.js';
-import type { Hub, HubOptions } from '../types.js';
-import { attachWebSocket, pgliteHubStore, toNodeHandler } from './index.js';
+import { memoryBus } from '../bus/index.js';
+import { createHub, type Hub } from '../hub.js';
+import type { HubStore } from '../store/types.js';
+import { insertMachineWithToken } from '../test-helpers.js';
+import { attachWebSocket, pgliteHubStore } from './index.js';
 
-const closers: Array<() => Promise<unknown>> = [];
-afterEach(async () => {
-  for (const c of closers.splice(0).reverse()) await c().catch(() => undefined);
+const AT = '2026-11-16T00:00:00.000Z';
+const machine = (id: string) => ({
+  id, userId: 'u1', name: 'old', os: 'old', agentVersion: '0.0.0',
+  protocol: [1, 0] as const, createdAt: AT, lastSeenAt: AT,
 });
 
-async function setup(o: { cluster?: ClusterAdapter; maintenance?: HubOptions['maintenance']; rateLimits?: HubOptions['rateLimits'] } & HubInternals = {}): Promise<{ hub: Hub; server: Server; origin: string; store: HubStore }> {
-  const store = await pgliteHubStore({ dataDir: 'memory://' });
-  closers.push(() => store.close());
-  const server = createServer();
-  // Upgrade sockets nobody handled are not tracked by closeAllConnections: destroy them too.
-  const sockets = new Set<Socket>();
-  server.on('connection', (s) => {
-    sockets.add(s);
-    s.once('close', () => sockets.delete(s));
+let store: HubStore;
+let hub: Hub;
+let server: Server;
+let base: string;
+const detachers: Array<() => Promise<void>> = [];
+const clients: WebSocket[] = [];
+
+beforeEach(async () => {
+  store = await pgliteHubStore({});
+  await insertMachineWithToken(store, 'tok_m1', machine('m1'));
+  hub = createHub({ publicUrl: 'https://site.test', getUser: async () => null, store, bus: memoryBus() });
+  server = createServer((_req, res) => res.writeHead(404).end());
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  base = `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterEach(async () => {
+  for (const c of clients.splice(0)) c.terminate();
+  for (const d of detachers.splice(0)) await d();
+  server.closeAllConnections();
+  await new Promise<void>((r) => server.close(() => r()));
+  await hub.close();
+  await store.close();
+});
+
+const attach = async (opts?: Parameters<typeof attachWebSocket>[2]) => {
+  const detach = await attachWebSocket(hub, server, opts);
+  detachers.push(detach);
+  return detach;
+};
+const connect = (token: string | null = 'tok_m1', path = '/uncage/agent/ws', extra: { autoPong?: boolean } = {}) => {
+  const ws = new WebSocket(`${base}${path}`, { headers: token ? { authorization: `Bearer ${token}` } : {}, ...extra });
+  clients.push(ws);
+  return ws;
+};
+const opened = (ws: WebSocket) =>
+  new Promise<void>((resolve, reject) => {
+    ws.once('open', () => resolve());
+    ws.once('error', reject);
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  closers.push(
-    () =>
-      new Promise<void>((resolve) => {
-        server.close(() => resolve());
-        for (const s of sockets) s.destroy();
-      }),
-  );
-  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const hub = await createHub({ publicUrl: origin, store, getUser: async (req) => (req.headers.get('x-user') ? { id: req.headers.get('x-user')! } : null), ...o });
-  closers.push(() => hub.close());
-  const node = toNodeHandler(hub);
-  server.on('request', (req, res) => node(req, res));
-  return { hub, server, origin, store };
-}
-
-async function pair(hub: Hub, origin: string): Promise<Extract<DeviceTokenResponse, { status: 'ok' }>> {
-  const api = `${origin}/api/uncage`;
-  const code = (await (await fetch(`${api}/device/code`, { method: 'POST', body: '{}' })).json()) as DeviceCodeResponse;
-  expect(await hub.approveDevice(code.userCode, { id: 'alice' })).toBe('ok');
-  const tok = (await (await fetch(`${api}/device/token`, { method: 'POST', body: JSON.stringify({ deviceCode: code.deviceCode }) })).json()) as DeviceTokenResponse;
-  if (tok.status !== 'ok') throw new Error(tok.status);
-  return tok;
-}
-
-/**
- * Dials and resolves how it ended: `open`, the HTTP status / socket error of a refused upgrade, or
- * `timeout` (nobody handled the upgrade).
- */
-function dial(url: string, token: string): Promise<string> {
-  return new Promise((resolve) => {
-    const ws = new WebSocket(url, { headers: { authorization: `Bearer ${token}` } });
-    const t = setTimeout(() => {
-      ws.terminate();
-      resolve('timeout');
-    }, 1000);
-    ws.once('close', () => clearTimeout(t));
-    ws.once('open', () => {
-      ws.terminate();
-      resolve('open');
+const closedWith = (ws: WebSocket) =>
+  new Promise<{ code: number; reason: string }>((r) => ws.once('close', (code, reason) => r({ code, reason: reason.toString() })));
+const nextMessage = (ws: WebSocket) =>
+  new Promise<Record<string, unknown>>((r) => ws.once('message', (d) => r(JSON.parse(String(d)) as Record<string, unknown>)));
+const helloFrame = {
+  v: PROTOCOL.max, t: 'hello', id: 'h1',
+  protocol: PROTOCOL, agentVersion: '1.2.3', name: 'laptop', os: 'linux', runtimes: [{ id: 'claude' }],
+};
+const unexpected = (ws: WebSocket) =>
+  new Promise<{ status: number; headers: IncomingMessage['headers']; body: string }>((resolve, reject) => {
+    ws.once('upgrade', () => reject(new Error('upgraded')));
+    ws.once('unexpected-response', (_req, res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c: string) => (body += c));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
     });
-    ws.once('unexpected-response', (_req, res) => resolve(String(res.statusCode)));
-    ws.once('error', (err: NodeJS.ErrnoException) => resolve(err.code ?? err.message));
+    ws.on('error', () => {});
   });
-}
 
 describe('attachWebSocket', () => {
-  it('attachWebSocket accepts a machine; the detach function stops new upgrades', async () => {
-    const { hub, server, origin } = await setup();
-    const detach = attachWebSocket(hub, server);
-    const tok = await pair(hub, origin);
-    const wsUrl = `${origin.replace('http', 'ws')}/api/uncage/agent`;
-    expect(tok.transports).toEqual([
-      { kind: 'ws', url: wsUrl },
-      { kind: 'http', url: `${origin}/api/uncage/agent` },
-    ]);
-    const agent = await connectFakeAgent({ url: wsUrl, token: tok.machineToken });
-    closers.push(() => agent.close());
-    expect(agent.frames[0]).toMatchObject({ t: 'welcome', machineId: tok.machineId });
-
-    detach();
-    expect(await dial(wsUrl, tok.machineToken)).not.toBe('open');
-    // No longer offered once detached.
-    expect((await pair(hub, origin)).transports).toEqual([{ kind: 'http', url: `${origin}/api/uncage/agent` }]);
-    // The connected machine stays until the hub closes.
-    expect(agent.ws.readyState).toBe(WebSocket.OPEN);
+  it('upgrades with a valid token and exchanges hello/welcome', async () => {
+    await attach();
+    const ws = connect();
+    await opened(ws);
+    const reply = nextMessage(ws);
+    ws.send(JSON.stringify(helloFrame));
+    const welcome = await reply;
+    expect(welcome).toMatchObject({ t: 'welcome', id: 'h1', reportCursor: 0 });
   });
 
-  it('a custom path: sockets are accepted there and the offered URL follows it', async () => {
-    const { hub, server, origin } = await setup();
-    attachWebSocket(hub, server, { path: '/machines/ws' });
-    const tok = await pair(hub, origin);
-    const wsUrl = `${origin.replace('http', 'ws')}/machines/ws`;
-    expect(tok.transports).toEqual([
-      { kind: 'ws', url: wsUrl },
-      { kind: 'http', url: `${origin}/api/uncage/agent` },
-    ]);
-    const agent = await connectFakeAgent({ url: wsUrl, token: tok.machineToken });
-    closers.push(() => agent.close());
-    expect(agent.frames[0]?.t).toBe('welcome');
-    expect(await dial(`${origin.replace('http', 'ws')}/api/uncage/agent`, tok.machineToken)).not.toBe('open');
+  it('treats a binary frame as utf8 text', async () => {
+    await attach();
+    const ws = connect();
+    await opened(ws);
+    const reply = nextMessage(ws);
+    ws.send(Buffer.from(JSON.stringify(helloFrame)), { binary: true });
+    expect(await reply).toMatchObject({ t: 'welcome', id: 'h1' });
   });
 
-  it('wrong tokens on the upgrade count against agentAuthFailuresPerMinute: 429 once over it', async () => {
-    const { hub, server, origin } = await setup({ rateLimits: { agentAuthFailuresPerMinute: 2 } });
-    attachWebSocket(hub, server);
-    const wsUrl = `${origin.replace('http', 'ws')}/api/uncage/agent`;
-    const results: string[] = [];
-    for (let i = 0; i < 4; i++) results.push(await dial(wsUrl, 'x'.repeat(43)));
-    expect(results).toEqual(['401', '401', '429', '429']);
-    // A valid token is never limited.
-    const tok = await pair(hub, origin);
-    expect(await dial(wsUrl, tok.machineToken)).toBe('open');
+  it('refuses a bad token with the hub 401 body and never upgrades', async () => {
+    await attach();
+    const res = await unexpected(connect('tok_bad'));
+    expect(res.status).toBe(401);
+    expect(res.headers['content-type']).toMatch(/application\/json/);
+    expect(res.headers.connection).toBe('close');
+    expect(JSON.parse(res.body)).toEqual({ code: 'unauthorized', message: 'Missing or invalid machine token' });
   });
 
-  it('accepts a lower-case bearer scheme', async () => {
-    const { hub, server, origin } = await setup();
-    attachWebSocket(hub, server);
-    const tok = await pair(hub, origin);
-    const ws = new WebSocket(`${origin.replace('http', 'ws')}/api/uncage/agent`, { headers: { authorization: `bearer ${tok.machineToken}` } });
-    closers.push(async () => ws.terminate());
-    await new Promise<void>((resolve, reject) => {
-      ws.once('open', () => resolve());
-      ws.once('unexpected-response', (_req, res) => reject(new Error(String(res.statusCode))));
-    });
-  });
-
-  it('refuses a bad token with 401 and closes connected machines when the hub closes', async () => {
-    const { hub, server, origin } = await setup();
-    attachWebSocket(hub, server);
-    const wsUrl = `${origin.replace('http', 'ws')}/api/uncage/agent`;
-    expect(await dial(wsUrl, 'x'.repeat(43))).toBe('401');
-    const tok = await pair(hub, origin);
-    const agent = await connectFakeAgent({ url: wsUrl, token: tok.machineToken });
+  it('refuses with 503 and retry-after while the hub closes', async () => {
+    await attach();
     await hub.close();
-    expect((await agent.closed).code).toBe(1001);
-    // A closed hub is not a revocation (401) nor an upgrade (426): a retryable 5xx.
-    const after = await dial(wsUrl, tok.machineToken);
-    expect(after).not.toBe('open');
-    expect(Number(after)).toBeGreaterThanOrEqual(500);
+    const res = await unexpected(connect());
+    expect(res.status).toBe(503);
+    expect(res.headers['retry-after']).toBe('1');
   });
 
-  it('a second attach throws until the first is detached', async () => {
-    const { hub, server } = await setup();
-    const detach = attachWebSocket(hub, server);
-    expect(() => attachWebSocket(hub, server)).toThrow(/already has a WebSocket server attached/);
-    detach();
-    attachWebSocket(hub, server, { path: '/again' });
+  it('ignores upgrades on other paths', async () => {
+    await attach();
+    server.on('upgrade', (req: IncomingMessage, socket: Socket) => {
+      if (req.url === '/other') socket.end('HTTP/1.1 418 I\'m a Teapot\r\ncontent-length: 0\r\nconnection: close\r\n\r\n');
+    });
+    const res = await unexpected(connect('tok_m1', '/other'));
+    expect(res.status).toBe(418);
   });
 
-  it('runs the retention sweep on a timer while attached, and stops after detach', async () => {
-    const { hub, server, store } = await setup({ maintenance: { intervalMs: 30 } });
-    const prune = vi.spyOn(store, 'pruneRunManifests');
-    await sleep(100);
-    expect(prune).not.toHaveBeenCalled(); // createHub alone runs nothing
-    const detach = attachWebSocket(hub, server);
-    await until(() => prune.mock.calls.length >= 2);
-    detach();
-    await sleep(50);
-    const n = prune.mock.calls.length;
-    await sleep(120);
-    expect(prune.mock.calls.length).toBe(n);
+  it('answers 404 and closes a stray upgrade when no other listener exists', async () => {
+    await attach();
+    expect(server.listenerCount('upgrade')).toBe(1);
+    const res = await unexpected(connect('tok_m1', '/elsewhere'));
+    expect(res.status).toBe(404);
+    expect(res.headers.connection).toBe('close');
   });
-});
 
-describe('node-channel subscription', () => {
-  /** A memory cluster whose first `failures` node-channel subscribes reject. */
-  function flakyCluster(failures: number): ClusterAdapter & { attempts: number } {
-    const inner = memoryCluster();
-    const c = {
-      ...inner,
-      attempts: 0,
-      async subscribe(channel: string, fn: (msg: string) => void) {
-        if (channel.startsWith('uncage:node:') && c.attempts++ < failures) throw new Error('subscribe failed');
-        return inner.subscribe(channel, fn);
+  it('a valid-token upgrade with a bad handshake leaves no open channel', async () => {
+    const opened: Array<Awaited<ReturnType<Hub['agentChannel']>>> = [];
+    const detach = await attachWebSocket(
+      {
+        basePath: hub.basePath,
+        agentChannel: async (req) => {
+          const c = await hub.agentChannel(req);
+          opened.push(c);
+          return c;
+        },
       },
-    };
-    return c;
-  }
-
-  it('a failed subscribe at attach is retried by the next hello; commands then reach the machine', async () => {
-    const cluster = flakyCluster(1);
-    closers.push(() => cluster.close());
-    const { hub, server, origin } = await setup({ cluster });
-    attachWebSocket(hub, server);
-    const tok = await pair(hub, origin);
-    const fm = fakeMachine();
-    const agent = await connectFakeAgent({ url: `${origin.replace('http', 'ws')}/api/uncage/agent`, token: tok.machineToken, onCommand: fm.handler });
-    closers.push(() => agent.close());
-    expect(cluster.attempts).toBe(2);
-    const res = await fetch(`${origin}/api/uncage/sessions`, { method: 'POST', headers: { 'x-user': 'alice' }, body: JSON.stringify({ runtime: 'fake' }) });
-    expect(res.status).toBe(201);
+      server,
+    );
+    detachers.push(detach);
+    const port = (server.address() as AddressInfo).port;
+    const sock = tcpConnect(port, '127.0.0.1');
+    const reply = new Promise<string>((resolve) => {
+      let text = '';
+      sock.setEncoding('utf8');
+      sock.on('data', (c: string) => (text += c));
+      sock.on('close', () => resolve(text));
+      sock.on('error', () => resolve(text));
+    });
+    // An upgrade with a valid token but no Sec-WebSocket-Key / version: `ws` aborts the handshake.
+    sock.write(
+      'GET /uncage/agent/ws HTTP/1.1\r\nhost: x\r\nconnection: Upgrade\r\nupgrade: websocket\r\nauthorization: Bearer tok_m1\r\n\r\n',
+    );
+    expect(await reply).toMatch(/^HTTP\/1\.1 400/);
+    expect(opened).toHaveLength(1);
+    const channel = opened[0]!;
+    if (channel instanceof Response) throw new Error('expected a channel');
+    const ended = await Promise.race([channel.closed, new Promise((r) => setTimeout(() => r('open'), 1_000))]);
+    expect(ended).toEqual({ code: 1000, reason: 'closed' });
   });
 
-  it('a hello fails with 1011 (and takes no presence) while the subscribe keeps failing', async () => {
-    const cluster = flakyCluster(Infinity);
-    closers.push(() => cluster.close());
-    const { hub, server, origin } = await setup({ cluster });
-    attachWebSocket(hub, server);
-    const tok = await pair(hub, origin);
-    const agent = await connectFakeAgent({ url: `${origin.replace('http', 'ws')}/api/uncage/agent`, token: tok.machineToken, waitWelcome: false });
-    expect((await agent.closed).code).toBe(1011);
-    expect(agent.frames.some((f) => f.t === 'welcome')).toBe(false);
-    expect(await cluster.getPresence(tok.machineId)).toBeNull();
+  it('accepts a custom path', async () => {
+    await attach({ path: '/custom/ws' });
+    const ws = connect('tok_m1', '/custom/ws');
+    await opened(ws);
+  });
+
+  it('oversize frame closes 1009', async () => {
+    await attach();
+    const ws = connect();
+    await opened(ws);
+    const closed = closedWith(ws);
+    ws.send('x'.repeat(MAX_AGENT_FRAME_BYTES + 1));
+    expect((await closed).code).toBe(AGENT_WS_CLOSE.tooBig);
+  });
+
+  it('closes with the channel code (1008 when the first frame is not hello)', async () => {
+    await attach();
+    const ws = connect();
+    await opened(ws);
+    const closed = closedWith(ws);
+    const order: string[] = [];
+    const reply = nextMessage(ws).then((m) => (order.push('reply'), m));
+    void closed.then(() => order.push('close'));
+    ws.send(JSON.stringify({ v: PROTOCOL.max, t: 'pull', id: 'p1', after: 0 }));
+    expect((await closed).code).toBe(AGENT_WS_CLOSE.policy);
+    // the error reply goes out before the socket closes
+    expect(await reply).toMatchObject({ t: 'error', id: 'p1', status: 400 });
+    expect(order).toEqual(['reply', 'close']);
+  });
+
+  it('hub.close() closes sockets 1001', async () => {
+    await attach();
+    const ws = connect();
+    await opened(ws);
+    const closed = closedWith(ws);
+    await hub.close();
+    expect((await closed).code).toBe(AGENT_WS_CLOSE.goingAway);
+  });
+
+  it('detach stops new upgrades and closes its sockets', async () => {
+    const detach = await attach();
+    const ws = connect();
+    await opened(ws);
+    const closed = closedWith(ws);
+    await detach();
+    expect((await closed).code).toBe(AGENT_WS_CLOSE.goingAway);
+    expect(server.listenerCount('upgrade')).toBe(0);
+    const late = connect();
+    await expect(opened(late)).rejects.toThrow();
+  });
+
+  it('a missed pong terminates the socket', async () => {
+    await attach({ heartbeatMs: 50 });
+    const ws = connect('tok_m1', '/uncage/agent/ws', { autoPong: false });
+    await opened(ws);
+    const closed = closedWith(ws);
+    expect((await closed).code).toBe(1006);
+  });
+
+  it('keeps a socket that answers pings', async () => {
+    await attach({ heartbeatMs: 30 });
+    const ws = connect();
+    await opened(ws);
+    let closed = false;
+    ws.on('close', () => (closed = true));
+    await new Promise((r) => setTimeout(r, 250));
+    expect(closed).toBe(false);
+    expect(ws.readyState).toBe(WebSocket.OPEN);
   });
 });

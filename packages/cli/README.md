@@ -1,65 +1,46 @@
 # @uncage/cli
 
-The `uncage` command.
+Connect your computer to an Uncage 1.0 site or run a local Hub and chat on your machine. Use Node.js 22.15 or later and install and sign in to a supported coding runtime.
+
+<!-- claim:cli-v1-fake --> The 1.0 Local Mode browser flow was verified against a fake runtime. <!-- /claim -->
+
+## Local Mode
 
 ```sh
-npx uncage serve [--port 4783] [--workspace <dir>] [--data-dir <dir>] [--token-file <file>]
-npx uncage doctor            # checks Node, data dir, token, server, Claude Code / Codex; prints a fix for each ✗
-npx uncage doctor --export-events <sessionId> [--out file] [--include-content]
+uncage serve --workspace /path/to/project
 ```
 
-`serve` starts the local daemon on `127.0.0.1` (loopback only), creates `~/.uncage/token` (mode 600) and `~/.uncage/data`, and runs Claude Code (and Codex, if installed) in `--workspace`. Optional `uncage.config.yaml` in the working directory overrides defaults (port, allowed roots, approval TTL, `security.allowBypass`). Env: `UNCAGE_PORT`, `UNCAGE_LOG_LEVEL`, `UNCAGE_ALLOW_BYPASS=1`.
+The CLI starts an embedded Hub and its agent on `127.0.0.1:7357` and opens a browser with a one-time sign-in link. To print the link without opening a browser, add `--no-open`. Press Enter in the terminal to get another link.
 
-Prerequisite: Claude Code installed and logged in (`npm i -g @anthropic-ai/claude-code`, then `claude` → `/login`).
+For a local application proxy, use `--print-token`. The proxy adds `Authorization: Bearer <token>` when forwarding requests to `http://127.0.0.1:7357/uncage`. Keep the token in the proxy's server environment and bind the proxy to loopback. The repository includes [Next.js examples](../../examples/nextjs-default-chat).
 
-## Connected Mode (0.2+)
+The workspace and granted permissions follow the `serve` flags. Use `--max-permission read|write|grant`, `--shell none|workspace` and repeatable `--allow-host` to scope runs. Stop the foreground agent or run `uncage service stop` before starting Local Mode.
 
-End users install the CLI globally, either with the website's installer (`curl -fsSL https://your.site/api/uncage/install.sh | bash` on macOS and Linux, `irm https://your.site/api/uncage/install.ps1 | iex` on Windows) or with `npm i -g @uncage/cli`, then:
+## Connected Mode
 
 ```sh
-uncage setup https://your.site   # connect this computer to a website (approve in the browser)
-uncage agent                     # run the agent in the foreground (setup installs it as a background service)
-uncage sites [remove <host>]     # list or disconnect sites
-uncage activity                  # what sites did on this computer (redacted)
-uncage --version
+uncage connect https://your.site
+uncage agent
 ```
 
-Don't run `setup` through `npx`: the background service it installs points at the CLI it was started from, and the npx cache is not a stable place.
+Sign in and approve the pairing in your browser, then review the site's requested permissions on your computer. Headless machines can use a short-lived ticket with `uncage connect https://your.site --ticket -`. For unattended setup, use `--accept-grant <manifestHash>` to accept the exact manifest verified out of band.
 
-State lives in `~/.uncage/agent.yaml` (mode 600) and `~/Uncage/<site>/<session>/`; set `UNCAGE_HOME` to relocate it.
+| Command | Purpose |
+| --- | --- |
+| `uncage agent` | Run the agent in the foreground. |
+| `uncage sites [list] [--json]` | Show the sites bound to this computer. |
+| `uncage sites accept <site>` | Review and accept changed permissions. |
+| `uncage sites revoke <site> [--yes]` | Disconnect a site and revoke its agent binding. |
+| `uncage activity [<site>] [--limit <n>] [--json]` | Read this computer's audit log. |
+| `uncage runtimes [list] [--all] [--refresh]` | Inspect local agents and available ACP adapters. |
+| `uncage runtimes add <id>`, `uncage runtimes remove <id>` | Manage runtimes and restart the agent to apply changes. |
+| `uncage doctor [--sandbox]` | Diagnose runtimes, secret storage and sandbox capabilities. |
+| `uncage dashboard` | Open the local management page. |
+| `uncage service install\|uninstall\|status\|start\|stop\|restart` | Manage the per-user background service. |
+| `uncage version` | Print CLI and protocol versions. |
 
-## Quick start (Next.js)
+Run `uncage <command> --help` for flags and exit codes. Settings live in `~/.uncage/config.json`. Use `UNCAGE_HOME` to relocate the agent's home.
 
-```sh
-npm i @uncage/server @uncage/react-ui @uncage/cli
-npx uncage serve --workspace /path/to/project   # keep running; needs Claude Code installed and logged in
-```
+## Upgrade from 0.x
 
-```ts
-// app/api/uncage/[...path]/route.ts
-import { createUncageHandler } from '@uncage/server/proxy';
-export const runtime = 'nodejs';
-export const dynamic = 'force-dynamic';
-export const { GET, POST, PATCH } = createUncageHandler();
-```
-
-```tsx
-// app/page.tsx
-'use client';
-import { AgentChat, UncageProvider } from '@uncage/react-ui';
-import '@uncage/react-ui/styles.css';
-
-export default function Page() {
-  return (
-    <div style={{ height: '100vh' }}>
-      <UncageProvider><AgentChat locale="zh-CN" /></UncageProvider>
-    </div>
-  );
-}
-```
-
-Then `npm run dev` and open http://localhost:3000. `npx uncage doctor` checks your setup and prints a fix for every problem.
-
----
-
-Part of **Uncage** — bring Claude Code (and Codex) into your own app with approvals, streaming and a ready-made UI. Start with [`@uncage/react-ui`](https://www.npmjs.com/package/@uncage/react-ui) for the 5-minute setup. MIT licensed.
+On a machine with the old CLI, stop and uninstall its service with `uncage service uninstall`, then remove its global installation with `npm uninstall -g @uncage/cli`. Install 1.0 and pair every site again. Keep any needed 0.x history with your existing deployment.

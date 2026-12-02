@@ -1,38 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createUncageClient, parseSSE, UncageClientError, type RNFile } from './index.js';
+import { createUncageClient, parseSSE, type HubEvent, type RNFile } from './index.js';
+import { ev, fakeFetch, frame, isSse, json, sseResponse } from './test-helpers.js';
 
 /**
  * A simulated React Native (Hermes + expo/fetch) environment: no `location`, `localStorage`,
- * `EventSource` or `crypto.randomUUID`; the app passes a fetch whose `Response.body` is a
- * `ReadableStream` read with `getReader()`.
+ * `EventSource`, `TextDecoder` or `crypto.randomUUID`; the app passes its own fetch and a bearer
+ * token through async `headers()`.
  */
-type F = (u: string | URL | Request, i?: RequestInit) => Promise<Response>;
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-
-const evt = (sequence: number) => ({
-  eventId: `evt_${String(sequence).padStart(10, '0')}`,
-  sequence,
-  sessionId: 'ses_1',
-  type: 'run.cancelled',
-  occurredAt: '2026-01-01T00:00:00.000Z',
-  schemaVersion: '1.0',
-  payload: { runId: 'run_1' },
-});
-const frame = (sequence: number) => `id: ${evt(sequence).eventId}\ndata: ${JSON.stringify(evt(sequence))}\n\n`;
-
-/** An event stream the test pushes frames into; `hang` keeps it open (an app in the background). */
-function liveStream(frames: string[], opts: { hang?: boolean } = {}) {
-  const enc = new TextEncoder();
-  return new ReadableStream<Uint8Array>({
-    start(c) {
-      for (const f of frames) c.enqueue(enc.encode(f));
-      if (!opts.hang) c.close();
-    },
-  });
-}
-const sse = (body: ReadableStream<Uint8Array>) =>
-  new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+const BASE = 'https://site.test/uncage';
+const file = { id: 'file_1', sessionId: 'ses_1', name: 'p.jpg', mediaType: 'image/jpeg', bytes: 3, sha256: 'a'.repeat(64), state: 'ready', origin: 'upload', createdAt: 'x' };
 
 beforeEach(() => {
   vi.stubGlobal('location', undefined);
@@ -47,456 +23,130 @@ afterEach(() => {
 });
 
 describe('@uncage/client in React Native', () => {
-  it('streams events with a body-reader fetch and no EventSource', async () => {
-    expect(globalThis.EventSource).toBeUndefined();
-    const fetch = vi.fn<F>(async () => sse(liveStream([frame(1), frame(2)], { hang: true })));
-    const events: number[] = [];
-    const unsub = createUncageClient({ baseUrl: 'https://app.example/api/uncage', fetch }).subscribe('ses_1', {
-      after: 0,
-      onEvent: (e) => events.push(e.sequence),
-    });
-    await vi.waitFor(() => expect(events).toEqual([1, 2]));
-    unsub();
-    expect(fetch.mock.calls[0]![0]).toBe('https://app.example/api/uncage/sessions/ses_1/events?after=0');
-  });
-
-  it('startRun and decide work without crypto.randomUUID (Hermes)', async () => {
-    const fetch = vi.fn<F>(async () => json({ id: 'run_1' }, 202));
-    const client = createUncageClient({ fetch });
-    await client.startRun('ses_1', { prompt: 'hi' });
-    await client.decide('apr_1', { decision: 'allow', scope: 'once' });
-    const keys = fetch.mock.calls.map(([, i]) => (i!.headers as Record<string, string>)['idempotency-key']);
-    for (const k of keys) expect(k).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-    expect(keys[0]).not.toBe(keys[1]);
-  });
-
-  it('async headers are awaited on every request and stream', async () => {
-    let n = 0;
-    const headers = async () => {
-      await new Promise((r) => setTimeout(r, 1));
-      return { authorization: `Bearer t${++n}` };
-    };
-    const fetch = vi.fn<F>(async (u) => {
-      if (String(u).includes('/events')) return sse(liveStream([frame(1)], { hang: true }));
-      if (String(u).includes('/attachments')) return json({ id: 'att_1' }, 201);
-      return json([]);
-    });
-    const client = createUncageClient({ fetch, headers });
-    await client.listSessions();
-    await client.uploadAttachment('ses_1', new File(['x'], 'a.md'));
-    const seen: number[] = [];
-    const unsub = client.subscribe('ses_1', { after: 0, onEvent: (e) => seen.push(e.sequence) });
-    await vi.waitFor(() => expect(seen).toEqual([1]));
-    unsub();
-    const auth = fetch.mock.calls.map(([, i]) => (i!.headers as Record<string, string>).authorization);
-    expect(auth).toEqual(['Bearer t1', 'Bearer t2', 'Bearer t3']);
-  });
-
-  it('uploads an RN file reference {uri,name,type}', async () => {
-    const photo = new Blob([new Uint8Array([0xff, 0xd8, 0xff])], { type: 'image/jpeg' });
-    // React Native's built-in fetch reads file:// and content:// URIs into a Blob.
-    const localFetch = vi.fn<F>(async () => new Response(photo));
-    vi.stubGlobal('fetch', localFetch);
-    const fetch = vi.fn<F>(async () => json({ id: 'att_1', name: 'IMG 1.jpg' }, 201));
-    const file: RNFile = { uri: 'file:///data/user/0/cache/IMG_1.jpg', name: 'IMG 1.jpg', type: 'image/jpg' };
-    const out = await createUncageClient({ fetch, headers: async () => ({ authorization: 'Bearer x' }) }).uploadAttachment(
-      'ses_1',
-      file,
-    );
-    expect(out).toEqual({ id: 'att_1', name: 'IMG 1.jpg' });
-    expect(localFetch).toHaveBeenCalledTimes(1);
-    expect(localFetch.mock.calls[0]![0]).toBe(file.uri);
-    const [url, init] = fetch.mock.calls[0]!;
-    expect(url).toBe('/api/uncage/sessions/ses_1/attachments');
-    expect(init!.method).toBe('POST');
-    expect(init!.body).toBeInstanceOf(Blob);
-    expect(new Uint8Array(await (init!.body as Blob).arrayBuffer())).toEqual(new Uint8Array([0xff, 0xd8, 0xff]));
-    const h = init!.headers as Record<string, string>;
-    expect(h['content-type']).toBe('image/jpeg');
-    expect(h['x-filename']).toBe('IMG%201.jpg');
-    expect(h.authorization).toBe('Bearer x');
-  });
-
-  it('an unreadable RN file reference rejects with a network-tagged error before uploading', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn<F>(async () => {
-        throw new TypeError('Network request failed');
-      }),
-    );
-    const fetch = vi.fn<F>(async () => json({}, 201));
-    const err = await createUncageClient({ fetch })
-      .uploadAttachment('ses_1', { uri: 'file:///gone.jpg', name: 'gone.jpg', type: 'image/jpeg' })
-      .catch((e: unknown) => e);
-    expect(err).toMatchObject({ code: 'internal_error', details: { reason: 'network' } });
-    expect(fetch).not.toHaveBeenCalled();
-  });
-
-  it('reconnect() resumes after the last sequence without duplicates', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const signals: AbortSignal[] = [];
-    // Worst case: the stream of a backgrounded app is torn down silently and the fetch ignores
-    // the abort signal; the body just never yields again.
-    const fetch = vi
-      .fn<F>()
-      .mockImplementationOnce(async (_u, i) => {
-        signals.push(i!.signal!);
-        return sse(liveStream([frame(1), frame(2)], { hang: true }));
-      })
-      .mockImplementation(async (_u, i) => {
-        signals.push(i!.signal!);
-        // The server replays from Last-Event-ID; an overlapping event must not be delivered twice.
-        return sse(liveStream([frame(2), frame(3), frame(4)], { hang: true }));
+  it('streams events with a body-reader fetch, no EventSource and no TextDecoder', async () => {
+    // Built before TextDecoder goes away (Node's own Response needs it; Hermes' does not).
+    const bytes = new TextEncoder().encode(frame(ev(1, 'message.delta', { messageId: 'm', chunkIndex: 0, text: '你好🙂' })));
+    const responses = [0, 1].map(() => {
+      const res = new Response(null, { status: 200 });
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          // Split inside the emoji.
+          c.enqueue(bytes.slice(0, bytes.length - 8));
+          c.enqueue(bytes.slice(bytes.length - 8));
+        },
       });
-    const client = createUncageClient({ fetch });
-    client.reconnect(); // no-op without subscriptions
-    expect(fetch).not.toHaveBeenCalled();
-    const events: number[] = [];
-    const states: string[] = [];
-    const unsub = client.subscribe('ses_1', {
-      after: 0,
-      onEvent: (e) => events.push(e.sequence),
-      onState: (s) => states.push(s),
+      Object.defineProperty(res, 'body', { value: body });
+      return res;
     });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(events).toEqual([1, 2]);
-    // Minutes in the background: nothing arrives, no reconnect happens on its own.
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    // Foreground: resume at once (no backoff wait).
-    client.reconnect();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(signals[0]!.aborted).toBe(true);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    const [url, init] = fetch.mock.calls[1]!;
-    expect(url).toBe('/api/uncage/sessions/ses_1/events?after=2');
-    expect((init!.headers as Record<string, string>)['last-event-id']).toBe(evt(2).eventId);
-    expect(events).toEqual([1, 2, 3, 4]);
-    expect(states.at(-1)).toBe('live');
-    unsub();
-    expect(signals[1]!.aborted).toBe(true);
-    client.reconnect(); // unsubscribed: nothing restarts
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(fetch).toHaveBeenCalledTimes(2);
+    vi.stubGlobal('TextDecoder', undefined);
+    const f = fakeFetch((_c, i) => responses[i] ?? new Promise<Response>(() => undefined));
+    const events: HubEvent[] = [];
+    const sub = createUncageClient({ baseUrl: BASE, fetch: f.fetch }).subscribe('ses_1', { onEvent: (e) => void events.push(e) });
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    expect((events[0]!.payload as { text: string }).text).toBe('你好🙂');
+    sub.close();
   });
 
-  it('reconnect() during the backoff wait retries at once', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const fetch = vi
-      .fn<F>()
-      .mockRejectedValueOnce(new TypeError('Network request failed'))
-      .mockImplementation(async () => sse(liveStream([frame(1)], { hang: true })));
-    const client = createUncageClient({ fetch });
-    const events: number[] = [];
-    const unsub = client.subscribe('ses_1', { after: 0, onEvent: (e) => events.push(e.sequence) });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    client.reconnect();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(events).toEqual([1]);
-    unsub();
+  it('async headers are awaited on every request and stream; no cookies are assumed', async () => {
+    let n = 0;
+    const f = fakeFetch((c) => (isSse(c) ? sseResponse(frame(ev(1))) : json({ machines: [] })));
+    const client = createUncageClient({ baseUrl: BASE, fetch: f.fetch, headers: async () => ({ authorization: `Bearer t${++n}` }) });
+    await client.machines();
+    const events: HubEvent[] = [];
+    const sub = client.subscribe('ses_1', { onEvent: (e) => void events.push(e) });
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    sub.close();
+    expect(f.calls[0]!.headers.get('authorization')).toBe('Bearer t1');
+    expect(f.calls[1]!.headers.get('authorization')).toBe('Bearer t2');
+    expect(f.calls[0]!.raw?.credentials).toBeUndefined();
   });
 
-  it('reconnect() is not held up by a hung stream fetch that ignores its abort signal', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const fetch = vi
-      .fn<F>()
-      .mockImplementationOnce(() => new Promise<Response>(() => undefined))
-      .mockImplementation(async () => sse(liveStream([frame(1)], { hang: true })));
-    const client = createUncageClient({ fetch });
-    const events: number[] = [];
-    const unsub = client.subscribe('ses_1', { after: 0, onEvent: (e) => events.push(e.sequence) });
-    await vi.advanceTimersByTimeAsync(0);
-    client.reconnect();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(events).toEqual([1]);
-    unsub();
+  it('startRun and uploads work without crypto.randomUUID (Hermes)', async () => {
+    const f = fakeFetch(() => json({ run: { id: 'run_1', sessionId: 'ses_1', state: 'queued', createdAt: 'x' } }, 202));
+    await createUncageClient({ baseUrl: BASE, fetch: f.fetch }).startRun('ses_1', { prompt: 'x' });
+    expect(JSON.parse(f.calls[0]!.body!).idempotencyKey).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
-  it('lookupDevice / decideDevice call GET /device/lookup?code= and POST /device/decision', async () => {
-    const lookup = { name: 'MacBook', os: 'darwin', expiresAt: '2026-11-09T00:10:00.000Z', repairsMachine: null };
-    const fetch = vi.fn<F>(async (u, i) => {
-      const url = String(u);
-      if (url.startsWith('https://h.example/api/uncage/device/lookup?code=ABCD-EFGH')) return json(lookup);
-      if (url.includes('/device/lookup')) return json(null);
-      const body = JSON.parse(String(i!.body)) as { code: string; approve: boolean };
-      return json({ result: body.code === 'OLD' ? 'expired' : body.approve ? 'ok' : 'not_found' });
+  it('uploadFile sends x-uncage-upload, filename and idempotency-key; RN file objects work', async () => {
+    const reads: string[] = [];
+    vi.stubGlobal('fetch', async (u: string) => {
+      reads.push(u);
+      return new Response(new Uint8Array([1, 2, 3]));
     });
-    const client = createUncageClient({ baseUrl: 'https://h.example/api/uncage/', fetch, headers: async () => ({ authorization: 'Bearer x' }) });
-    await expect(client.lookupDevice('ABCD-EFGH')).resolves.toEqual(lookup);
-    await expect(client.lookupDevice('a b&c')).resolves.toBeNull();
-    expect(fetch.mock.calls[1]![0]).toBe('https://h.example/api/uncage/device/lookup?code=a%20b%26c');
-    expect(fetch.mock.calls[0]![1]!.method).toBe('GET');
-    await expect(client.decideDevice('ABCD-EFGH', true)).resolves.toBe('ok');
-    await expect(client.decideDevice('ABCD-EFGH', false)).resolves.toBe('not_found');
-    await expect(client.decideDevice('OLD', true)).resolves.toBe('expired');
-    const [url, init] = fetch.mock.calls[2]!;
-    expect(url).toBe('https://h.example/api/uncage/device/decision');
-    expect(init!.method).toBe('POST');
-    expect(JSON.parse(String(init!.body))).toEqual({ code: 'ABCD-EFGH', approve: true });
-    const h = init!.headers as Record<string, string>;
-    expect(h['content-type']).toBe('application/json');
-    expect(h.authorization).toBe('Bearer x');
+    const sent: Array<{ headers: Headers; body: unknown }> = [];
+    const client = createUncageClient({
+      baseUrl: BASE,
+      fetch: async (_u, i) => {
+        sent.push({ headers: new Headers(i?.headers), body: i?.body });
+        return json({ file }, 201);
+      },
+    });
+    const picked: RNFile = { uri: 'file:///cache/p.jpg', name: 'p.jpg', type: 'image/jpg' };
+    expect(await client.uploadFile('ses_1', picked)).toEqual(file);
+    expect(reads).toEqual(['file:///cache/p.jpg']);
+    const s = sent[0]!;
+    expect(s.headers.get('x-uncage-upload')).toBe('1');
+    expect(s.headers.get('x-uncage-filename')).toBe('p.jpg');
+    expect(s.headers.get('content-type')).toBe('image/jpeg');
+    expect(s.headers.get('idempotency-key')).toBeTruthy();
+    expect(s.body).toBeInstanceOf(Blob);
+    expect((s.body as Blob).size).toBe(3);
   });
 
-  it('device errors (rate_limited) reject with UncageClientError', async () => {
-    const fetch = vi.fn<F>(async () =>
-      json({ error: { code: 'rate_limited', message: 'slow down', retryable: true, details: { retryAfterSec: 60 } } }, 429),
-    );
-    await expect(createUncageClient({ fetch }).decideDevice('X', true)).rejects.toMatchObject({ code: 'rate_limited', status: 429 });
+  it('an unreadable RN file reference rejects before uploading', async () => {
+    vi.stubGlobal('fetch', async () => {
+      throw new TypeError('Network request failed');
+    });
+    const f = fakeFetch(() => json({ file }, 201));
+    const client = createUncageClient({ baseUrl: BASE, fetch: f.fetch });
+    await expect(client.uploadFile('ses_1', { uri: 'content://x', name: 'x', type: '' })).rejects.toMatchObject({ code: 'network_error' });
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it('an RN upload aborted while the file is being read never starts the upload', async () => {
+    const ac = new AbortController();
+    vi.stubGlobal('fetch', async () => {
+      ac.abort();
+      return new Response(new Uint8Array([1]));
+    });
+    const f = fakeFetch(() => json({ file }, 201));
+    await expect(createUncageClient({ baseUrl: BASE, fetch: f.fetch }).uploadFile('ses_1', { uri: 'file:///x', name: 'x', type: 'a/b' }, { signal: ac.signal })).rejects.toThrow();
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it('an older RN fetch with no streaming body polls instead', async () => {
+    const f = fakeFetch((c) => (isSse(c) ? new Response(null, { status: 200 }) : Number(c.url.searchParams.get('after')) < 2 ? json({ events: [ev(Number(c.url.searchParams.get('after')) + 1)] }) : new Promise<Response>(() => undefined)));
+    const events: HubEvent[] = [];
+    const sub = createUncageClient({ baseUrl: BASE, fetch: f.fetch }).subscribe('ses_1', { onEvent: (e) => void events.push(e) });
+    await vi.waitFor(() => expect(events.map((e) => e.seq)).toEqual([1, 2]));
+    sub.close();
   });
 });
 
 describe('parseSSE without TextDecoder', () => {
-  it('decodes split multi-byte UTF-8 without TextDecoder', async () => {
-    const bytes = new TextEncoder().encode('data: héllo 你好🙂 ok\n\n');
-    vi.stubGlobal('TextDecoder', undefined);
-    expect(typeof TextDecoder).toBe('undefined');
+  beforeEach(() => vi.stubGlobal('TextDecoder', undefined));
+
+  const collect = async (chunks: Uint8Array[]) => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        for (const ch of chunks) c.enqueue(ch);
+        c.close();
+      },
+    });
+    const out: string[] = [];
+    for await (const f of parseSSE(stream)) out.push(f.data);
+    return out;
+  };
+
+  it('decodes split multi-byte UTF-8', async () => {
+    const bytes = new Uint8Array([...'data: '].map((c) => c.charCodeAt(0)).concat([0xe4, 0xbd, 0xa0, 0xf0, 0x9f, 0x99, 0x82, 0x0a, 0x0a]));
     for (let i = 1; i < bytes.length; i++) {
-      for (let j = i; j < bytes.length; j++) {
-        const parts = [bytes.slice(0, i), bytes.slice(i, j), bytes.slice(j)].filter((p) => p.length > 0);
-        const s = new ReadableStream<Uint8Array>({
-          start(c) {
-            for (const p of parts) c.enqueue(p);
-            c.close();
-          },
-        });
-        const frames = [];
-        for await (const f of parseSSE(s)) frames.push(f);
-        expect(frames).toEqual([{ data: 'héllo 你好🙂 ok' }]);
-      }
+      expect(await collect([bytes.slice(0, i), bytes.slice(i)])).toEqual(['你🙂']);
     }
   });
 
   it('replaces invalid and truncated sequences with U+FFFD', async () => {
-    vi.stubGlobal('TextDecoder', undefined);
-    const bytes = new Uint8Array([...new TextEncoder().encode('data: a'), 0xff, 0x62, 0xe4, 0xbd, 0x0a, 0x0a]);
-    const s = new ReadableStream<Uint8Array>({
-      start(c) {
-        c.enqueue(bytes);
-        c.close();
-      },
-    });
-    const frames = [];
-    for await (const f of parseSSE(s)) frames.push(f);
-    expect(frames).toEqual([{ data: 'a�b�' }]);
-  });
-});
-
-describe('reconnect() and a healthy stream', () => {
-  /** A hanging stream the test writes to (`push`), e.g. a server heartbeat. */
-  function controlled() {
-    const enc = new TextEncoder();
-    let ctl!: ReadableStreamDefaultController<Uint8Array>;
-    const body = new ReadableStream<Uint8Array>({ start: (c) => void (ctl = c) });
-    return { body, push: (s: string) => ctl.enqueue(enc.encode(s)) };
-  }
-
-  it('skips a live stream that received bytes recently; force restarts it anyway', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const fetch = vi.fn<F>(async () => sse(liveStream([frame(1)], { hang: true })));
-    const client = createUncageClient({ fetch });
-    const events: number[] = [];
-    const unsub = client.subscribe('ses_1', { after: 0, onEvent: (e) => events.push(e.sequence) });
-    await vi.advanceTimersByTimeAsync(1_000);
-    client.reconnect();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    client.reconnect({ force: true });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(fetch.mock.calls[1]![0]).toBe('/api/uncage/sessions/ses_1/events?after=1');
-    expect(events).toEqual([1]);
-    unsub();
-  });
-
-  it('a skipped stream that then stays silent past the heartbeat window is restarted', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const first = controlled();
-    const fetch = vi
-      .fn<F>()
-      .mockImplementationOnce(async () => sse(first.body))
-      .mockImplementation(async () => sse(liveStream([], { hang: true })));
-    const client = createUncageClient({ fetch });
-    const unsub = client.subscribe('ses_1', { after: 0, onEvent: () => undefined });
-    await vi.advanceTimersByTimeAsync(0);
-    first.push(frame(1));
-    await vi.advanceTimersByTimeAsync(5_000);
-    client.reconnect(); // looks healthy: kept, but checked
-    await vi.advanceTimersByTimeAsync(10_000);
-    first.push(': ping\n\n'); // heartbeat arrives: still healthy
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    client.reconnect();
-    // Socket died silently: no more bytes, so the check restarts it after the window.
-    await vi.advanceTimersByTimeAsync(25_000);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    unsub();
-  });
-});
-
-describe('review fixes', () => {
-  it('a stream response that arrives after reconnect() aborted it has its body cancelled', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    let resolveLate!: (r: Response) => void;
-    let lateCancelled = false;
-    const late = new ReadableStream<Uint8Array>({
-      cancel() {
-        lateCancelled = true;
-      },
-    });
-    const fetch = vi
-      .fn<F>()
-      .mockImplementationOnce(() => new Promise<Response>((r) => (resolveLate = r)))
-      .mockImplementation(async () => sse(liveStream([frame(1)], { hang: true })));
-    const client = createUncageClient({ fetch });
-    const unsub = client.subscribe('ses_1', { after: 0, onEvent: () => undefined });
-    await vi.advanceTimersByTimeAsync(0);
-    client.reconnect();
-    await vi.advanceTimersByTimeAsync(0);
-    resolveLate(sse(late));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(lateCancelled).toBe(true);
-    unsub();
-  });
-
-  it('reconnect() is not held up by a stream whose pending read ignores cancel()', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    let sentFirst = false;
-    // A polyfilled body: read() delivers one frame, then never settles, even after cancel().
-    const stubborn = {
-      getReader: () => ({
-        read: () => {
-          if (sentFirst) return new Promise<never>(() => undefined);
-          sentFirst = true;
-          return Promise.resolve({ done: false, value: new TextEncoder().encode(frame(1)) });
-        },
-        cancel: () => Promise.resolve(),
-        releaseLock: () => {
-          throw new TypeError('pending read');
-        },
-      }),
-    } as unknown as ReadableStream<Uint8Array>;
-    const fetch = vi
-      .fn<F>()
-      .mockImplementationOnce(async () => ({ ok: true, status: 200, body: stubborn }) as unknown as Response)
-      .mockImplementation(async () => sse(liveStream([frame(1), frame(2)], { hang: true })));
-    const client = createUncageClient({ fetch });
-    const events: number[] = [];
-    const unsub = client.subscribe('ses_1', { after: 0, onEvent: (e) => events.push(e.sequence) });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(events).toEqual([1]);
-    client.reconnect({ force: true });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(fetch.mock.calls[1]![0]).toBe('/api/uncage/sessions/ses_1/events?after=1');
-    expect(events).toEqual([1, 2]);
-    unsub();
-  });
-
-  it('a terminal stream error leaves no abort listeners behind', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const listeners = new Map<EventTarget, Set<unknown>>();
-    const add = EventTarget.prototype.addEventListener;
-    const remove = EventTarget.prototype.removeEventListener;
-    vi.spyOn(AbortSignal.prototype, 'addEventListener').mockImplementation(function (this: AbortSignal, type, fn, o) {
-      if (type === 'abort') {
-        if (!listeners.has(this)) listeners.set(this, new Set());
-        listeners.get(this)!.add(fn);
-      }
-      add.call(this, type, fn, o);
-    });
-    vi.spyOn(AbortSignal.prototype, 'removeEventListener').mockImplementation(function (this: AbortSignal, type, fn, o) {
-      if (type === 'abort') listeners.get(this)?.delete(fn);
-      remove.call(this, type, fn, o);
-    });
-    const body = { code: 'event_replay_unavailable', message: 'gone', retryable: false };
-    const fetch = vi.fn<F>(async () => sse(liveStream([`event: error\ndata: ${JSON.stringify(body)}\n\n`])));
-    const errors: string[] = [];
-    createUncageClient({ fetch }).subscribe('ses_1', { after: 5, onEvent: () => undefined, onError: (e) => errors.push(e.code) });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(errors).toEqual(['event_replay_unavailable']);
-    const left = [...listeners.values()].reduce((n, s) => n + s.size, 0);
-    expect(left).toBe(0);
-  });
-
-  it('a throwing async headers() rejects requests with a typed UncageClientError', async () => {
-    const fetch = vi.fn<F>(async () => json([]));
-    const client = createUncageClient({
-      fetch,
-      headers: async () => {
-        throw new Error('refresh token expired');
-      },
-    });
-    for (const call of [() => client.listSessions(), () => client.uploadAttachment('ses_1', new File(['x'], 'a.md'))]) {
-      const err = await call().catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(UncageClientError);
-      expect(err).toMatchObject({
-        code: 'unauthorized',
-        status: 0,
-        retryable: true,
-        message: 'refresh token expired',
-        details: { reason: 'headers' },
-      });
-    }
-    expect(fetch).not.toHaveBeenCalled();
-    // An UncageClientError thrown by headers() passes through unchanged.
-    const own = new UncageClientError({ code: 'rate_limited', message: 'slow', retryable: true }, 429);
-    const err = await createUncageClient({ fetch, headers: () => Promise.reject(own) })
-      .listSessions()
-      .catch((e: unknown) => e);
-    expect(err).toBe(own);
-  });
-
-  it('a throwing headers() on a stream is reported through onError (once per failure streak) and retried', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    let calls = 0;
-    const headers = async () => {
-      if (++calls <= 3) throw new Error('refresh failed');
-      return { authorization: 'Bearer ok' };
-    };
-    const fetch = vi.fn<F>(async () => sse(liveStream([frame(1)], { hang: true })));
-    const errors: UncageClientError[] = [];
-    const states: string[] = [];
-    const events: number[] = [];
-    const unsub = createUncageClient({ fetch, headers }).subscribe('ses_1', {
-      after: 0,
-      onEvent: (e) => events.push(e.sequence),
-      onState: (s) => states.push(s),
-      onError: (e) => errors.push(e),
-    });
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toMatchObject({ code: 'unauthorized', details: { reason: 'headers' } });
-    expect(states).toEqual(['connecting', 'reconnecting', 'live']);
-    expect(events).toEqual([1]);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    unsub();
-  });
-
-  it('an RN upload aborted while the file is being read never starts the upload', async () => {
-    const ctl = new AbortController();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn<F>(async () => {
-        const r = new Response(new Blob([new Uint8Array([1])]));
-        // Abort lands after the response arrived, while the body is read.
-        const blob = r.blob.bind(r);
-        (r as { blob: () => Promise<Blob> }).blob = async () => {
-          const b = await blob();
-          ctl.abort();
-          return b;
-        };
-        return r;
-      }),
-    );
-    const fetch = vi.fn<F>(async () => json({}, 201));
-    const err = await createUncageClient({ fetch })
-      .uploadAttachment('ses_1', { uri: 'file:///a.jpg', name: 'a.jpg', type: 'image/jpeg' }, { signal: ctl.signal })
-      .catch((e: unknown) => e);
-    expect(err).toMatchObject({ name: 'AbortError' });
-    expect(fetch).not.toHaveBeenCalled();
+    const prefix = [...'data: '].map((c) => c.charCodeAt(0));
+    expect(await collect([new Uint8Array([...prefix, 0xc0, 0x41, 0xe4, 0xbd, 0x0a, 0x0a])])).toEqual(['�A�']);
   });
 });

@@ -1,11 +1,16 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { probeNode } from './spec.js';
+import { assertDefinitionValues, instanceId, sameSpec, serviceNames, unitEnv } from './spec.js';
 import type { AgentService, ServiceDeps, ServiceSpec, ServiceStatus } from './types.js';
 
 export const LAUNCHD_LABEL = 'dev.uncage.agent';
 
-export const plistPath = (home: string): string => posix.join(home, 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
+/**
+ * `<home>/Library/LaunchAgents/<label>.plist`, where home is the Uncage home: the user's own
+ * (`~/Library/LaunchAgents/dev.uncage.agent.plist`), or a custom `UNCAGE_HOME`, whose unit stays
+ * inside it (a suffixed label; it runs until logout, launchd only reloads `~/Library/LaunchAgents`).
+ */
+export const plistPath = (home: string, label: string = LAUNCHD_LABEL): string => posix.join(home, 'Library', 'LaunchAgents', `${label}.plist`);
 
 const xml = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
@@ -19,18 +24,22 @@ const unxml = (s: string): string =>
     .replace(/&amp;/g, '&');
 
 /**
- * The launchd user agent running `<node> <bin.js> agent`: starts at login (RunAtLoad), restarted by
- * launchd when it exits with a failure (KeepAlive.SuccessfulExit = false — e.g. after a self-upgrade),
- * but not after a clean exit (no websites configured). Logs go to `<logsDir>/agent(.err).log`.
+ * The launchd user agent running `<node> <bin.js> agent --foreground`: starts at login (RunAtLoad),
+ * restarted by launchd when it exits with a failure (KeepAlive.SuccessfulExit = false), not after a
+ * clean exit (`uncage service stop`, SIGTERM). Logs go to `<logsDir>/agent(.err).log`.
  */
-export function launchdPlist(spec: ServiceSpec): string {
+export function launchdPlist(spec: ServiceSpec, label: string = LAUNCHD_LABEL): string {
+  assertDefinitionValues(spec, 'launchd');
   const args = [spec.nodePath, spec.cliEntry, ...spec.args].map((a) => `    <string>${xml(a)}</string>`).join('\n');
+  const env = unitEnv(spec)
+    .map(([k, v]) => `    <key>${k}</key>\n    <string>${xml(v)}</string>`)
+    .join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${LAUNCHD_LABEL}</string>
+  <string>${xml(label)}</string>
   <key>ProgramArguments</key>
   <array>
 ${args}
@@ -50,10 +59,7 @@ ${args}
   <string>${xml(spec.workingDir)}</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key>
-    <string>${xml(spec.env.PATH)}</string>
-    <key>HOME</key>
-    <string>${xml(spec.env.HOME)}</string>
+${env}
   </dict>
   <key>StandardOutPath</key>
   <string>${xml(posix.join(spec.logsDir, 'agent.log'))}</string>
@@ -75,54 +81,73 @@ export function parsePlist(text: string): ServiceSpec | null {
   const arr = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)?.[1];
   if (!arr) return null;
   const argv = [...arr.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => unxml(m[1]!));
-  const env = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(text)?.[1] ?? '';
+  const envText = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(text)?.[1] ?? '';
   const out = keyString(text, 'StandardOutPath');
   const workingDir = keyString(text, 'WorkingDirectory');
   if (argv.length < 2 || !out || workingDir === undefined) return null;
-  return {
-    nodePath: argv[0]!,
-    cliEntry: argv[1]!,
-    args: argv.slice(2),
-    env: { PATH: keyString(env, 'PATH') ?? '', HOME: keyString(env, 'HOME') ?? '' },
-    workingDir,
-    logsDir: posix.dirname(out),
-  };
+  const env: Record<string, string> = {};
+  for (const m of envText.matchAll(/<key>([^<]*)<\/key>\s*<string>([^<]*)<\/string>/g)) env[unxml(m[1]!)] = unxml(m[2]!);
+  return { nodePath: argv[0]!, cliEntry: argv[1]!, args: argv.slice(2), env, workingDir, logsDir: posix.dirname(out) };
 }
 
-const domain = (uid: number): string => `gui/${uid}`;
-
-/** The launchctl calls `install` makes, in order (bootout may fail if not loaded). */
-export function launchctlInstallCommands(uid: number, plist: string): Array<[string, string[]]> {
-  return [
-    ['launchctl', ['bootout', `${domain(uid)}/${LAUNCHD_LABEL}`]],
-    ['launchctl', ['bootstrap', domain(uid), plist]],
-  ];
+/** `launchctl print` output → whether it runs and its pid. */
+export function parseLaunchctlPrint(stdout: string): { running: boolean; pid: number | null } {
+  const running = /^\s*state = running\s*$/m.test(stdout);
+  const pid = /^\s*pid = (\d+)\s*$/m.exec(stdout)?.[1];
+  return { running, pid: pid ? Number(pid) : null };
 }
 
-/** macOS: a launchd user agent in `~/Library/LaunchAgents/dev.uncage.agent.plist`, domain `gui/<uid>`. */
+const why = (e: unknown): string => (e as { stderr?: string }).stderr?.trim() || (e as Error).message;
+
+/** macOS: a launchd user agent, domain `gui/<uid>`. */
 export function launchdService(d: ServiceDeps): AgentService {
   const uid = d.uid ?? process.getuid?.() ?? 501;
-  const path = plistPath(d.home);
-  const target = `${domain(uid)}/${LAUNCHD_LABEL}`;
+  const label = serviceNames(instanceId(d.env, d.osHome)).launchdLabel;
+  const path = plistPath(d.home, label);
+  const domain = `gui/${uid}`;
+  const target = `${domain}/${label}`;
+  const launchctl = (...args: string[]) => d.exec('launchctl', args);
+  const loaded = (): Promise<{ running: boolean; pid: number | null } | null> =>
+    launchctl('print', target).then(
+      ({ stdout }) => parseLaunchctlPrint(stdout),
+      () => null,
+    );
+  const installed = async () => (await readFile(path, 'utf8').catch(() => null)) !== null;
+  /** `bootout` returns before launchd has let go of the label: wait (up to 5 s) until it has. */
+  const bootout = async () => {
+    await launchctl('bootout', target).catch(() => undefined);
+    for (let i = 0; i < 50 && (await loaded()) !== null; i++) await new Promise((r) => setTimeout(r, 100));
+  };
+  const bootstrap = async () => {
+    try {
+      await launchctl('bootstrap', domain, path);
+    } catch (e) {
+      throw new Error(`launchctl bootstrap failed: ${why(e)}`, { cause: e });
+    }
+  };
+
   return {
     kind: 'launchd',
-    /** Writes the plist and (re)starts the agent: `launchctl bootout` (ignored if absent) then `bootstrap gui/<uid>`. */
+    name: label,
     async install(spec) {
+      const text = await readFile(path, 'utf8').catch(() => null);
+      const previous = text === null ? null : parsePlist(text);
+      if (sameSpec(previous, spec)) {
+        const state = await loaded();
+        if (state === null) await bootstrap();
+        else if (!state.running) await launchctl('kickstart', target).catch(() => undefined);
+        return { unitPath: path, change: 'unchanged', notes: [] };
+      }
       await mkdir(posix.dirname(path), { recursive: true });
       await mkdir(spec.logsDir, { recursive: true, mode: 0o700 });
-      await writeFile(path, launchdPlist(spec), { mode: 0o644 });
-      const [bootout, bootstrap] = launchctlInstallCommands(uid, path);
-      await d.exec(...bootout!).catch(() => undefined);
-      try {
-        await d.exec(...bootstrap!);
-      } catch (e) {
-        throw new Error(`launchctl bootstrap failed: ${(e as { stderr?: string }).stderr?.trim() || (e as Error).message}`, { cause: e });
-      }
-      return { definitionPath: path, notes: [] };
+      await writeFile(path, launchdPlist(spec, label), { mode: 0o644 });
+      // An agent from the old definition stops before the new one loads (bootout fails when none is loaded).
+      await bootout();
+      await bootstrap();
+      return { unitPath: path, change: text === null ? 'installed' : 'replaced', notes: [] };
     },
-    /** `launchctl bootout` (ignored if not loaded) and removes the plist. Config and data stay. */
     async uninstall() {
-      await d.exec('launchctl', ['bootout', target]).catch(() => undefined);
+      await bootout();
       try {
         await rm(path);
         return { removed: true };
@@ -131,39 +156,37 @@ export function launchdService(d: ServiceDeps): AgentService {
         throw e;
       }
     },
-    /** `launchctl kickstart -k` (e.g. after `uncage sites remove`); false when it is not loaded. */
+    async start() {
+      if (!(await installed())) return false;
+      const state = await loaded();
+      if (state === null) await bootstrap();
+      else if (!state.running) await launchctl('kickstart', target);
+      return true;
+    },
+    /** `bootout`: unloaded until `uncage service start` or the next login. */
+    async stop() {
+      if (!(await installed())) return false;
+      await bootout();
+      return true;
+    },
     async restart() {
-      try {
-        await d.exec('launchctl', ['kickstart', '-k', target]);
-        return true;
-      } catch {
-        return false;
-      }
+      if (!(await installed())) return false;
+      if ((await loaded()) === null) await bootstrap();
+      else await launchctl('kickstart', '-k', target);
+      return true;
     },
     async status(): Promise<ServiceStatus> {
       const text = await readFile(path, 'utf8').catch(() => null);
-      const spec = text === null ? null : parsePlist(text);
-      let running = false;
-      let detail: string | undefined;
-      if (text !== null) {
-        try {
-          const { stdout } = await d.exec('launchctl', ['print', target]);
-          running = /^\s*state = running\s*$/m.test(stdout);
-          const pid = /^\s*pid = (\d+)\s*$/m.exec(stdout)?.[1];
-          if (pid) detail = `pid ${pid}`;
-        } catch {
-          // not loaded
-        }
-      }
-      const node = spec ? await probeNode(d.exec, spec.nodePath) : { nodeExists: null, nodeVersion: null };
+      if (text === null) return { kind: 'launchd', installed: false, running: false, pid: null, unitPath: null, spec: null };
+      const state = await loaded();
       return {
         kind: 'launchd',
-        installed: text !== null,
-        running,
-        spec,
-        ...node,
-        definitionPath: text === null ? null : path,
-        ...(detail ? { detail } : {}),
+        installed: true,
+        running: state?.running ?? false,
+        pid: state?.running ? state.pid : null,
+        unitPath: path,
+        spec: parsePlist(text),
+        ...(state === null && { detail: 'not loaded (run: uncage service start)' }),
       };
     },
   };

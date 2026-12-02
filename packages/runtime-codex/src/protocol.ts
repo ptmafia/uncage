@@ -1,169 +1,170 @@
 /**
- * Codex App Server wire protocol (the subset Uncage uses).
+ * The Codex app-server wire protocol: the subset Uncage uses, generated from codex-cli 0.170.0
+ * (`npx -y @openai/codex@0.170.0 app-server generate-ts --out <dir>`, see ./schema/README.md).
  *
- * Transport: JSONL over the child's stdio. JSON-RPC 2.0 shapes, but the `"jsonrpc": "2.0"` field is
- * neither sent nor expected. Requests `{id, method, params}`, responses `{id, result}` / `{id, error}`,
- * notifications `{method, params}`. Request ids are strings or integers.
+ * Transport: JSONL over the child's stdio. JSON-RPC 2.0 shapes without the `"jsonrpc": "2.0"`
+ * field. Requests `{id, method, params}`, responses `{id, result}` / `{id, error}`, notifications
+ * `{method, params}`.
  *
- * Sources (read 2026-11-06; source only, nothing executed):
- *  [S] Official generated schema, openai/codex main:
- *      https://github.com/openai/codex/tree/main/codex-rs/app-server-protocol/schema/typescript (+ /v2)
- *      https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/rpc.rs
- *        ("We do not do true JSON-RPC 2.0, as we neither send nor expect the "jsonrpc": "2.0" field.")
- *  [L] lezi-fun/codex-webui: https://github.com/lezi-fun/codex-webui
- *        public/codex-surfaces.js (approval decisions), public/app.js (notification handling),
- *        server.ts (`account/read {refreshToken}`)
- *  [R] seo-rii/codex-webui: https://github.com/seo-rii/codex-webui
- *        backend/src/runtime_request_support.rs (approval result `{"decision": "accept"}`),
- *        src/lib/chat-state.ts (`params.item`, `params.itemId`, `params.delta`)
- *
- * Everything below is confirmed by [S], and the approval envelope, the delta fields and the item
- * wrapper are additionally confirmed by both [L] and [R]. None of it has been checked against a
- * running `codex` binary: Uncage v0 is verified only against the fake in @uncage/testkit, which must
- * speak exactly these shapes.
+ * Each type names its source file under `<dir>`. Declarations are copied as generated (doc
+ * comments dropped); fields Uncage never reads or writes are typed `Unused` (an opaque JSON value)
+ * instead of pulling in their whole type graph.
  */
 
-/** Uncage's defaults for new and resumed threads. 'never' / 'danger-full-access' only when allowBypass. */
-export const APPROVAL_POLICY = 'on-request';
-export const SANDBOX = 'workspace-write';
-/** The bypass pair, only ever sent when the server runs with `allowBypass`. */
-export const BYPASS_APPROVAL_POLICY = 'never';
+/** serde_json/JsonValue.ts */
+export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]?: JsonValue } | null;
+/** A field Uncage does not interpret. */
+type Unused = JsonValue;
 
-// ---- Client → server requests ------------------------------------------------------------------
-/** [S] ClientRequest method names. */
-export const CLIENT_REQUEST = {
+// ---- Method names -------------------------------------------------------------------------------
+
+/** ClientRequest.ts / ClientNotification.ts: the client → server methods Uncage sends. */
+export const CLIENT = {
   initialize: 'initialize',
+  initialized: 'initialized',
   threadStart: 'thread/start',
   threadResume: 'thread/resume',
-  modelList: 'model/list',
   turnStart: 'turn/start',
   turnInterrupt: 'turn/interrupt',
-  accountRead: 'account/read',
+  modelList: 'model/list',
+} as const;
+
+/** ServerNotification.ts: the notifications Uncage maps. */
+export const NOTIFY = {
+  itemStarted: 'item/started',
+  itemCompleted: 'item/completed',
+  agentMessageDelta: 'item/agentMessage/delta',
+  commandOutputDelta: 'item/commandExecution/outputDelta',
+  tokenUsageUpdated: 'thread/tokenUsage/updated',
+  turnCompleted: 'turn/completed',
+  error: 'error',
+} as const;
+
+/** ServerRequest.ts: every server → client request of 0.170.0. */
+export const SERVER_REQUEST = {
+  commandApproval: 'item/commandExecution/requestApproval',
+  fileChangeApproval: 'item/fileChange/requestApproval',
+  permissionsApproval: 'item/permissions/requestApproval',
+  requestUserInput: 'item/tool/requestUserInput',
+  mcpElicitation: 'mcpServer/elicitation/request',
+  dynamicToolCall: 'item/tool/call',
+  chatgptAuthTokensRefresh: 'account/chatgptAuthTokens/refresh',
+  attestationGenerate: 'attestation/generate',
+  legacyApplyPatchApproval: 'applyPatchApproval',
+  legacyExecCommandApproval: 'execCommandApproval',
 } as const;
 
 // ---- Handshake ----------------------------------------------------------------------------------
-/** [S] InitializeParams. `capabilities` is `Option<…>` and may be omitted. */
-export interface InitializeParams {
-  clientInfo: { name: string; title: string | null; version: string };
-}
-/** Sent as a notification right after the `initialize` response. */
-export const INITIALIZED = 'initialized';
 
-// ---- Account ------------------------------------------------------------------------------------
-/** [S] GetAccountParams, [L] server.ts. */
-export interface AccountReadParams {
-  refreshToken: boolean;
-}
-/** [S] GetAccountResponse. `type` is 'apiKey' | 'chatgpt' | 'amazonBedrock' | 'gcp'. */
-export interface AccountReadResult {
-  account: null | { type: string };
-  requiresOpenaiAuth: boolean;
-}
+/** ClientInfo.ts */
+export type ClientInfo = { name: string; title: string | null; version: string };
+/** InitializeParams.ts (`capabilities`: InitializeCapabilities, not used) */
+export type InitializeParams = { clientInfo: ClientInfo; capabilities: Unused | null };
 
-// ---- Threads and turns --------------------------------------------------------------------------
-/** [S] ThreadStartParams (subset). */
-export interface ThreadStartParams {
-  cwd: string;
-  approvalPolicy: typeof APPROVAL_POLICY;
-  sandbox: typeof SANDBOX;
-}
-/** [S] ThreadResumeParams (subset). The overrides re-apply Uncage's policy to a thread created elsewhere. */
-export interface ThreadResumeParams extends Partial<ThreadStartParams> {
-  threadId: string;
-}
-/** [S] ThreadStartResponse / ThreadResumeResponse (subset). */
-export interface ThreadResult {
-  thread: { id: string };
-}
+// ---- Permissions --------------------------------------------------------------------------------
 
-/** [S] UserInput text variant; `text_elements` is `#[serde(default)]` so it is omitted. */
-export interface TextInput {
-  type: 'text';
-  text: string;
-}
-/**
- * [S] UserInput `{ "type": "localImage", path: string, detail?: ImageDetail }`
- * (https://raw.githubusercontent.com/openai/codex/main/codex-rs/app-server-protocol/schema/typescript/v2/UserInput.ts).
- */
-export interface LocalImageInput {
-  type: 'localImage';
-  path: string;
-}
-/**
- * [S] SandboxPolicy (v2/SandboxPolicy.ts): `{type:'dangerFullAccess'}` | `{type:'readOnly', networkAccess}` |
- * `{type:'externalSandbox', networkAccess}` | `{type:'workspaceWrite', writableRoots, networkAccess,
- * excludeTmpdirEnvVar, excludeSlashTmp}`. Only the two Uncage uses are modelled.
- */
+/** v2/AskForApproval.ts */
+export type AskForApproval =
+  | 'untrusted'
+  | 'on-request'
+  | { granular: { sandbox_approval: boolean; rules: boolean; skill_approval: boolean; request_permissions: boolean; mcp_elicitations: boolean } }
+  | 'never';
+/** v2/SandboxMode.ts */
+export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+/** v2/NetworkAccess.ts */
+export type NetworkAccess = 'restricted' | 'enabled';
+/** v2/SandboxPolicy.ts */
 export type SandboxPolicy =
   | { type: 'dangerFullAccess' }
-  | { type: 'workspaceWrite'; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean };
-/**
- * [S] TurnStartParams (subset), v2/TurnStartParams.ts. Each override below is documented there as
- * "Override the ... for this turn and subsequent turns" and is optional / nullable:
- *  - `model?: string | null`
- *  - `effort?: ReasoningEffort | null`; ReasoningEffort is a plain string (ReasoningEffort.ts). The Rust enum
- *    in codex-rs/protocol/src/openai_models.rs serialises none|minimal|low|medium|high|xhigh|max|...;
- *    which ones a model accepts is per model (`Model.supportedReasoningEfforts`). Uncage offers low/medium/high.
- *  - `approvalPolicy?: AskForApproval | null` (v2/AskForApproval.ts: "untrusted" | "on-request" | {granular} | "never")
- *  - `sandboxPolicy?: SandboxPolicy | null`
- */
-export interface TurnStartParams {
+  | { type: 'readOnly'; networkAccess: boolean }
+  | { type: 'externalSandbox'; networkAccess: NetworkAccess }
+  | { type: 'workspaceWrite'; writableRoots: Array<string>; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean };
+
+/** v2/ApprovalsReviewer.ts */
+export type ApprovalsReviewer = 'user' | 'auto_review' | 'guardian_subagent';
+
+// ---- Threads and turns --------------------------------------------------------------------------
+
+/** v2/ThreadStartParams.ts (the fields Uncage sets; all are optional) */
+export type ThreadStartParams = {
+  cwd?: string | null;
+  approvalPolicy?: AskForApproval | null;
+  approvalsReviewer?: ApprovalsReviewer | null;
+  sandbox?: SandboxMode | null;
+  config?: { [key in string]?: JsonValue } | null;
+};
+/** v2/ThreadResumeParams.ts (the fields Uncage sets) */
+export type ThreadResumeParams = {
   threadId: string;
-  input: Array<LocalImageInput | TextInput>;
-  model?: string;
-  effort?: string;
-  approvalPolicy: typeof APPROVAL_POLICY | typeof BYPASS_APPROVAL_POLICY;
-  sandboxPolicy: SandboxPolicy;
-}
-/**
- * [S] model/list: ModelListParams `{modelProvider?, cursor?, limit?, includeHidden?}` and
- * ModelListResponse `{data: Model[], nextCursor: string | null}` (v2/ModelListParams.ts, ModelListResponse.ts);
- * Model (v2/Model.ts, subset) `{id, model, displayName, description, hidden, isDefault, ...}`.
- */
-export interface ModelListParams {
-  cursor?: string | null;
-  /** Explicit page size (`limit?: number | null` in the schema); results are followed via `nextCursor`. */
-  limit?: number;
-}
-/** `model/list` is followed for at most this many pages of {@link MODEL_LIST_LIMIT} models. */
-export const MODEL_LIST_MAX_PAGES = 10;
-export const MODEL_LIST_LIMIT = 100;
-export interface ModelListResult {
-  data: Array<{ id: string; model: string; displayName: string; description: string; hidden: boolean }>;
-  nextCursor: string | null;
-}
-/** Efforts Uncage offers; each is a valid ReasoningEffort string on the wire. */
-export const EFFORTS = ['low', 'medium', 'high'] as const;
-/** [S] TurnStatus. */
+  cwd?: string | null;
+  approvalPolicy?: AskForApproval | null;
+  approvalsReviewer?: ApprovalsReviewer | null;
+  sandbox?: SandboxMode | null;
+  config?: { [key in string]?: JsonValue } | null;
+};
+/** v2/ThreadStartResponse.ts / v2/ThreadResumeResponse.ts (`thread`: v2/Thread.ts, only its id is read) */
+export type ThreadStartResponse = { thread: { id: string } };
+
+/** v2/TextElement.ts */
+export type TextElement = { byteRange: Unused; placeholder: string | null };
+/** v2/UserInput.ts (the two variants Uncage sends; `detail`: ImageDetail.ts) */
+export type UserInput =
+  | { type: 'text'; text: string; text_elements: Array<TextElement> }
+  | { type: 'localImage'; detail?: 'auto' | 'low' | 'high' | 'original'; path: string };
+
+/** ReasoningEffort.ts */
+export type ReasoningEffort = string;
+
+/** v2/TurnStartParams.ts (the fields Uncage sets) */
+export type TurnStartParams = {
+  threadId: string;
+  input: Array<UserInput>;
+  approvalPolicy?: AskForApproval | null;
+  approvalsReviewer?: ApprovalsReviewer | null;
+  sandboxPolicy?: SandboxPolicy | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+};
+/** v2/TurnInterruptParams.ts */
+export type TurnInterruptParams = { threadId: string; turnId: string };
+
+/** v2/TurnStatus.ts */
 export type TurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress';
-/** [S] TurnError (subset). `codexErrorInfo` is a string or an object variant. */
-export interface TurnError {
-  message: string;
-  codexErrorInfo?: unknown;
-}
-/** [S] CodexErrorInfo variant for an authentication failure. */
-export const UNAUTHORIZED_ERROR_INFO = 'unauthorized';
-/** [S] Turn (subset). */
-export interface Turn {
-  id: string;
-  status: TurnStatus;
-  error?: TurnError | null;
-}
-/** [S] TurnStartResponse. */
-export interface TurnStartResult {
-  turn: Turn;
-}
-/** [S] TurnInterruptParams. The response is `{}`. */
-export interface TurnInterruptParams {
-  threadId: string;
-  turnId: string;
-}
+/** v2/CodexErrorInfo.ts (the variants Uncage tells apart; the rest stay opaque) */
+export type CodexErrorInfo =
+  | 'unauthorized'
+  | { httpConnectionFailed: { httpStatusCode: number | null } }
+  | { responseStreamConnectionFailed: { httpStatusCode: number | null } }
+  | { responseStreamDisconnected: { httpStatusCode: number | null } }
+  | { responseTooManyFailedAttempts: { httpStatusCode: number | null } }
+  | string
+  | { [key: string]: unknown };
+/** v2/TurnError.ts */
+export type TurnError = { message: string; codexErrorInfo: CodexErrorInfo | null; additionalDetails: string | null; misalignment: Unused | null };
+/** v2/Turn.ts (the fields Uncage reads) */
+export type Turn = { id: string; status: TurnStatus; error: TurnError | null };
+/** v2/TurnStartResponse.ts */
+export type TurnStartResponse = { turn: Turn };
 
 // ---- Items --------------------------------------------------------------------------------------
-/** [S] CommandExecutionStatus / PatchApplyStatus / McpToolCallStatus (mcp has no 'declined'). */
-export type ItemStatus = 'inProgress' | 'completed' | 'failed' | 'declined';
 
-/** [S] ThreadItem (subset; tagged by `type`, flat on the wire). Other item types are ignored. */
+/** v2/CommandExecutionStatus.ts */
+export type CommandExecutionStatus = 'inProgress' | 'completed' | 'failed' | 'declined';
+/** v2/PatchApplyStatus.ts */
+export type PatchApplyStatus = 'inProgress' | 'completed' | 'failed' | 'declined';
+/** v2/McpToolCallStatus.ts */
+export type McpToolCallStatus = 'inProgress' | 'completed' | 'failed';
+/** v2/FileUpdateChange.ts (`kind`: v2/PatchChangeKind.ts) */
+export type FileUpdateChange = { path: string; kind: { type: 'add' } | { type: 'delete' } | { type: 'update'; move_path: string | null }; diff: string };
+/** v2/McpToolCallResult.ts */
+export type McpToolCallResult = { content: Array<JsonValue>; structuredContent: JsonValue | null; _meta: JsonValue | null };
+/** v2/McpToolCallError.ts */
+export type McpToolCallError = { message: string };
+
+/**
+ * v2/ThreadItem.ts: the item types Uncage maps (fields it reads). Every other item type (reasoning,
+ * plan, userMessage, webSearch, dynamicToolCall, …) arrives as `OtherItem` and is not mapped.
+ */
 export type ThreadItem =
   | { type: 'agentMessage'; id: string; text: string }
   | {
@@ -171,85 +172,118 @@ export type ThreadItem =
       id: string;
       command: string;
       cwd: string;
-      status: ItemStatus;
+      status: CommandExecutionStatus;
       aggregatedOutput: string | null;
       exitCode: number | null;
       durationMs: number | null;
     }
-  | { type: 'fileChange'; id: string; changes: Array<{ path: string; kind: unknown; diff: string }>; status: ItemStatus }
+  | { type: 'fileChange'; id: string; changes: Array<FileUpdateChange>; status: PatchApplyStatus }
   | {
       type: 'mcpToolCall';
       id: string;
       server: string;
       tool: string;
-      status: ItemStatus;
-      arguments: unknown;
-      result: { content: unknown[] } | null;
-      error: { message: string } | null;
+      status: McpToolCallStatus;
+      arguments: JsonValue;
+      result: McpToolCallResult | null;
+      error: McpToolCallError | null;
       durationMs: number | null;
-    }
-  | { type: string; id: string };
+    };
+/** Any item of a type `ThreadItem` does not list. */
+export type OtherItem = { type: string; id: string };
 
-// ---- Server → client notifications ------------------------------------------------------------
-// Every notification Uncage routes carries `threadId`; it is the routing key.
-export const NOTIFY = {
-  /** [S] ItemStartedNotification `{item, threadId, turnId, startedAtMs}` ([L], [R] read `params.item`). */
-  itemStarted: 'item/started',
-  /** [S] ItemCompletedNotification `{item, threadId, turnId, completedAtMs}`. */
-  itemCompleted: 'item/completed',
-  /** [S] AgentMessageDeltaNotification `{threadId, turnId, itemId, delta}` ([L], [R] agree). */
-  agentMessageDelta: 'item/agentMessage/delta',
-  /** [S] CommandExecutionOutputDeltaNotification `{threadId, turnId, itemId, delta}`. */
-  commandOutputDelta: 'item/commandExecution/outputDelta',
-  /** [S] TurnCompletedNotification `{threadId, turn}`. */
-  turnCompleted: 'turn/completed',
-} as const;
+/** v2/ItemStartedNotification.ts */
+export type ItemStartedNotification = { item: ThreadItem | OtherItem; threadId: string; turnId: string; startedAtMs: number };
+/** v2/ItemCompletedNotification.ts */
+export type ItemCompletedNotification = { item: ThreadItem | OtherItem; threadId: string; turnId: string; contentTokenCount?: number | null; completedAtMs: number };
+/** v2/AgentMessageDeltaNotification.ts */
+export type AgentMessageDeltaNotification = { threadId: string; turnId: string; itemId: string; delta: string };
+/** v2/CommandExecutionOutputDeltaNotification.ts */
+export type CommandExecutionOutputDeltaNotification = { threadId: string; turnId: string; itemId: string; delta: string };
+/** v2/ErrorNotification.ts: a turn error; `willRetry` true while Codex retries the request itself. */
+export type ErrorNotification = { error: TurnError; willRetry: boolean; threadId: string; turnId: string };
+/** v2/TurnCompletedNotification.ts */
+export type TurnCompletedNotification = { threadId: string; turn: Turn };
+/** v2/TokenUsageBreakdown.ts */
+export type TokenUsageBreakdown = {
+  totalTokens: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+};
+/** v2/ThreadTokenUsage.ts */
+export type ThreadTokenUsage = { total: TokenUsageBreakdown; last: TokenUsageBreakdown; modelContextWindow: number | null };
+/** v2/ThreadTokenUsageUpdatedNotification.ts */
+export type ThreadTokenUsageUpdatedNotification = { threadId: string; turnId: string; tokenUsage: ThreadTokenUsage };
 
-export interface ItemNotification {
-  threadId: string;
-  turnId: string;
-  item: ThreadItem;
-}
-export interface DeltaNotification {
-  threadId: string;
-  turnId: string;
-  itemId: string;
-  delta: string;
-}
-export interface TurnCompletedNotification {
-  threadId: string;
-  turn: Turn;
-}
+// ---- Server → client requests -------------------------------------------------------------------
 
-// ---- Server → client requests (approvals) -------------------------------------------------------
-export const REQUEST = {
-  /** [S] CommandExecutionRequestApprovalParams (subset). */
-  commandApproval: 'item/commandExecution/requestApproval',
-  /** [S] FileChangeRequestApprovalParams (subset). */
-  fileChangeApproval: 'item/fileChange/requestApproval',
-} as const;
-
-export interface CommandApprovalParams {
+/** v2/NetworkApprovalContext.ts (`protocol`: v2/NetworkApprovalProtocol.ts) */
+export type NetworkApprovalContext = { host: string; protocol: Unused };
+/** v2/CommandExecutionRequestApprovalParams.ts (the fields Uncage reads) */
+export type CommandExecutionRequestApprovalParams = {
+  /** v2/CommandExecutionApprovalKind.ts */
+  kind?: 'command' | 'humanCommand' | 'writeStdin';
+  approvalId?: string | null;
   threadId: string;
   turnId: string;
   itemId: string;
+  reason?: string | null;
+  networkApprovalContext?: NetworkApprovalContext | null;
   command?: string | null;
   cwd?: string | null;
-  reason?: string | null;
-}
-export interface FileChangeApprovalParams {
+};
+/** v2/CommandExecutionApprovalDecision.ts (the variants Uncage sends) */
+export type CommandExecutionApprovalDecision = 'accept' | 'decline' | 'cancel';
+/** v2/CommandExecutionRequestApprovalResponse.ts */
+export type CommandExecutionRequestApprovalResponse = { decision: CommandExecutionApprovalDecision };
+
+/** v2/FileChangeRequestApprovalParams.ts */
+export type FileChangeRequestApprovalParams = { threadId: string; turnId: string; itemId: string; startedAtMs: number; reason?: string | null; grantRoot?: string | null };
+/** v2/FileChangeApprovalDecision.ts (the variants Uncage sends) */
+export type FileChangeApprovalDecision = 'accept' | 'decline' | 'cancel';
+/** v2/FileChangeRequestApprovalResponse.ts */
+export type FileChangeRequestApprovalResponse = { decision: FileChangeApprovalDecision };
+
+/** v2/AdditionalFileSystemPermissions.ts (`entries`: FileSystemSandboxEntry, opaque) */
+export type AdditionalFileSystemPermissions = { read: Array<string> | null; write: Array<string> | null; globScanMaxDepth?: number; entries?: Array<Unused> };
+/** v2/AdditionalNetworkPermissions.ts */
+export type AdditionalNetworkPermissions = { enabled: boolean | null };
+/** v2/RequestPermissionProfile.ts */
+export type RequestPermissionProfile = { network: AdditionalNetworkPermissions | null; fileSystem: AdditionalFileSystemPermissions | null };
+/** v2/GrantedPermissionProfile.ts */
+export type GrantedPermissionProfile = { network?: AdditionalNetworkPermissions; fileSystem?: AdditionalFileSystemPermissions };
+/** v2/PermissionsRequestApprovalParams.ts */
+export type PermissionsRequestApprovalParams = {
   threadId: string;
   turnId: string;
   itemId: string;
-  reason?: string | null;
-}
+  environmentId: string | null;
+  startedAtMs: number;
+  cwd: string;
+  reason: string | null;
+  permissions: RequestPermissionProfile;
+};
+/** v2/PermissionsRequestApprovalResponse.ts (`scope`: v2/PermissionGrantScope.ts) */
+export type PermissionsRequestApprovalResponse = { permissions: GrantedPermissionProfile; scope: 'turn' | 'session'; strictAutoReview?: boolean };
 
-/**
- * [S] CommandExecutionApprovalDecision / FileChangeApprovalDecision (subset; Uncage never sends
- * 'acceptForSession' or the policy-amendment variants). The JSON-RPC result is `{decision}`:
- * [S] *RequestApprovalResponse, [R] returns `{"decision": "accept"}`, [L] sends `decision: "accept" | "decline"`.
- */
-export type ApprovalDecision = 'accept' | 'decline' | 'cancel';
-export interface ApprovalResult {
-  decision: ApprovalDecision;
-}
+/** v2/McpServerElicitationRequestParams.ts (the fields Uncage reads; the mode variants stay opaque) */
+export type McpServerElicitationRequestParams = { threadId: string; turnId: string | null; serverName: string; mode: string; _meta: JsonValue | null; message: string };
+/** v2/McpServerElicitationRequestResponse.ts (`action`: v2/McpServerElicitationAction.ts) */
+export type McpServerElicitationRequestResponse = { action: 'accept' | 'decline' | 'cancel'; content: JsonValue | null; _meta: JsonValue | null };
+
+/** ReviewDecision.ts (the variant Uncage sends to the legacy approvals) */
+export type ReviewDecision = { denied: { rejection: string } };
+/** ExecCommandApprovalResponse.ts / ApplyPatchApprovalResponse.ts */
+export type LegacyApprovalResponse = { decision: ReviewDecision };
+
+// ---- Models -------------------------------------------------------------------------------------
+
+/** v2/ModelListParams.ts */
+export type ModelListParams = { modelProvider?: string | null; cursor?: string | null; limit?: number | null; includeHidden?: boolean | null };
+/** v2/Model.ts (the fields Uncage reads) */
+export type Model = { id: string; model: string; displayName: string; description: string; hidden: boolean; isDefault: boolean };
+/** v2/ModelListResponse.ts */
+export type ModelListResponse = { data: Array<Model>; nextCursor: string | null };

@@ -1,9 +1,9 @@
-import { BRIDGE_TOKEN_ENV } from './site-mcp.js';
+import { SITE_TOKEN_ENV } from './bridge.js';
 
 const BEARER = /Bearer\s+\S+/gi;
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 /** Header / env entries (`{ name, value }`) whose value is a secret. */
-const SECRET_NAMES = new Set(['authorization', 'proxy-authorization', BRIDGE_TOKEN_ENV.toLowerCase()]);
+const SECRET_NAMES = new Set(['authorization', 'proxy-authorization', SITE_TOKEN_ENV.toLowerCase()]);
 
 const redactString = (s: string): string => s.replace(BEARER, 'Bearer [redacted]').replace(EMAIL, '[email]');
 

@@ -23,36 +23,34 @@ async function assertFeatureRows(page: Page) {
   const [a, b] = wide as [DOMRect, DOMRect];
   if (a.width > grid.width - 6) expect(b.width).toBeGreaterThan(grid.width - 6);
   else expect(Math.abs(a.top - b.top)).toBeLessThan(2);
-  const later = (await page.locator('#features ul.later').boundingBox())!;
-  const soon = await page.locator('#features li.feat.soon').evaluateAll((els) => els.map((e) => e.getBoundingClientRect().width));
-  if (a.width > grid.width - 6) for (const w of soon) expect(w).toBeGreaterThan(later.width - 6);
-  else expect(soon.reduce((x, y) => x + y, 0)).toBeGreaterThan(later.width - 6);
+
 }
 
 const WINDOWS_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36';
 
-test('English homepage: language, headline, navigation, CTAs, Coming soon, hreflang, no errors', async ({ page }) => {
+test('English homepage: language, headline, navigation, CTAs, compatibility, hreflang, no errors', async ({ page }) => {
   const errors = trackErrors(page);
   await page.goto('/');
 
   await expect(page.locator('html')).toHaveAttribute('lang', 'en');
   await expect(page.locator('h1')).toHaveText('Run your coding agent everywhere.');
   await expect(page.locator('a[data-nav="nav-docs"]')).toHaveAttribute('href', '/docs/');
-  await expect(page.locator('[data-cta="secondary"]')).toHaveText('Integrate in minutes');
+  await expect(page.locator('[data-cta="secondary"]')).toHaveText('Follow the quickstart');
 
   // Every "Try the demo" CTA goes to the help site's Try-the-demo page.
   for (const sel of ['header a.cta', '[data-cta="primary"]', '[data-cta="final"]']) {
     await expect(page.locator(sel)).toHaveAttribute('href', '/docs/start/try-the-demo/');
   }
 
-  // Two Coming soon features, each badged (the group heading "Coming soon" is separate).
-  await expect(page.locator('[data-soon-badge]')).toHaveCount(2);
-  await expect(page.locator('[data-soon-badge]', { hasText: /^Coming soon$/ })).toHaveCount(2);
-  await expect(page.locator('#features li.feat:not(.soon)')).toHaveCount(11);
+  await expect(page.locator('[data-compatibility]')).toHaveCount(6);
+  await expect(page.locator('[data-compatibility="expo-v1"]')).toHaveText('Preview');
+  await expect(page.locator('[data-compatibility="extension-v1-fake"]')).toHaveText('Verified against a fake runtime');
+  await expect(page.locator('[data-compatibility="claude-v1"]')).toHaveText('Claude Code in Local Mode · Not verified');
+  await expect(page.locator('#features li.feat')).toHaveCount(11);
   // The 7th and 8th cards (any ACP agent; macOS, Windows and Linux) share one row under the 3×2 grid.
   await assertFeatureRows(page);
-  await expect(page.locator('#features li.feat.wide h4')).toHaveText(['Any ACP agent', 'macOS, Windows and Linux']);
-  await expect(page.locator('#hero-title ~ .install [data-install-cmd]:visible')).toContainText('curl -fsSL https://your.site/api/uncage/install.sh | bash');
+  await expect(page.locator('#features li.feat.wide h4')).toHaveText(['Native and ACP runtimes', 'macOS, Windows and Linux']);
+  await expect(page.locator('#hero-title ~ .install [data-install-cmd]:visible')).toContainText('curl -fsSL https://your.site/uncage/install.sh | bash');
 
   await expect(page.locator('link[rel="alternate"][hreflang="zh-CN"]')).toHaveAttribute('href', /\/zh\/$/);
   await expect(page.locator('link[rel="alternate"][hreflang="ja"]')).toHaveAttribute('href', /\/ja\/$/);
@@ -83,8 +81,8 @@ test('no horizontal scroll on phones (375, 360, 320) in every locale', async ({ 
 test('zh and ja homepages: language, translated copy, docs links, switcher, OG image', async ({ page }) => {
   const errors = trackErrors(page);
   for (const c of [
-    { path: '/zh/', lang: 'zh-CN', docs: '/docs/zh-cn/', og: 'zh', h1: '你的 coding agent，无处不在。', secondary: '几分钟完成接入', soon: '即将推出', installLabel: '一条命令，一次批准' },
-    { path: '/ja/', lang: 'ja', docs: '/docs/ja/', og: 'ja', h1: 'あなたのコーディングエージェントを、どこでも。', secondary: '数分で導入', soon: '近日公開', installLabel: 'コマンド1つ、承認1回' },
+    { path: '/zh/', lang: 'zh-CN', docs: '/docs/zh-cn/', og: 'zh', h1: '你的 coding agent，无处不在。', secondary: '查看快速入门', preview: '预览', installLabel: '示例网站安装命令' },
+    { path: '/ja/', lang: 'ja', docs: '/docs/ja/', og: 'ja', h1: 'あなたのコーディングエージェントを、どこでも。', secondary: 'クイックスタートへ', preview: 'プレビュー', installLabel: 'サンプルサイトのインストールコマンド' },
   ] as const) {
     await page.goto(c.path);
     await expect(page.locator('html')).toHaveAttribute('lang', c.lang);
@@ -94,8 +92,8 @@ test('zh and ja homepages: language, translated copy, docs links, switcher, OG i
     for (const sel of ['header a.cta', '[data-cta="primary"]', '[data-cta="final"]']) {
       await expect(page.locator(sel)).toHaveAttribute('href', `${c.docs}start/try-the-demo/`);
     }
-    await expect(page.locator('[data-soon-badge]', { hasText: new RegExp(`^${c.soon}$`) })).toHaveCount(2);
-    await expect(page.locator('#features li.feat:not(.soon)')).toHaveCount(11);
+    await expect(page.locator('[data-compatibility="expo-v1"]')).toHaveText(c.preview);
+    await expect(page.locator('#features li.feat')).toHaveCount(11);
     await expect(page.locator('.install-label')).toHaveText(c.installLabel);
     await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', new RegExp(`${c.path}$`));
     await expect(page.locator('meta[property="og:image"]')).toHaveAttribute('content', new RegExp(`/og/og-${c.og}\\.png$`));
@@ -122,12 +120,12 @@ test('copy buttons copy the install command of the chosen OS', async ({ page, co
   let btn = page.locator('.install [data-install-cmd]:visible button.copy');
   await btn.click();
   await expect(btn).toHaveAttribute('data-copied', '');
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('curl -fsSL https://your.site/api/uncage/install.sh | bash');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('curl -fsSL https://your.site/uncage/install.sh | bash');
   await page.getByRole('tab', { name: 'Windows' }).click();
   btn = page.locator('.install [data-install-cmd]:visible button.copy');
   await btn.click();
   await expect(btn).toHaveAttribute('data-copied', '');
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('irm https://your.site/api/uncage/install.ps1 | iex');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('irm https://your.site/uncage/install.ps1 | iex');
 });
 
 test('install command follows the visitor OS and can be switched (mouse and keyboard)', async ({ browser }) => {
@@ -140,9 +138,9 @@ test('install command follows the visitor OS and can be switched (mouse and keyb
   const wp = await win.newPage();
   await wp.goto('/');
   await expect(wp.locator('.install [data-install-cmd]:visible')).toHaveCount(1);
-  await expect(wp.locator('.install [data-install-cmd]:visible')).toContainText('irm https://your.site/api/uncage/install.ps1 | iex');
+  await expect(wp.locator('.install [data-install-cmd]:visible')).toContainText('irm https://your.site/uncage/install.ps1 | iex');
   await expect(wp.getByRole('tab', { name: 'Windows' })).toHaveAttribute('aria-selected', 'true');
-  await expect(wp.locator('#how .step').first().locator('code .line:visible')).toHaveText('irm https://your.site/api/uncage/install.ps1 | iex');
+  await expect(wp.locator('#how .step').first().locator('code .line:visible')).toHaveText('irm https://your.site/uncage/install.ps1 | iex');
   await win.close();
 
   // macOS (the default context): curl; the Windows tab switches; arrow keys switch back.
@@ -164,14 +162,13 @@ test('install command follows the visitor OS and can be switched (mouse and keyb
   await expect(visible).toContainText('irm ');
   await expect(windows).toHaveAttribute('aria-selected', 'true');
   await expect(unix).toHaveAttribute('tabindex', '-1');
-  await expect(page.locator('#how .step').first().locator('code .line:visible')).toHaveText('irm https://your.site/api/uncage/install.ps1 | iex');
+  await expect(page.locator('#how .step').first().locator('code .line:visible')).toHaveText('irm https://your.site/uncage/install.ps1 | iex');
   await windows.focus();
   await page.keyboard.press('ArrowLeft');
   await expect(unix).toBeFocused();
   await expect(unix).toHaveAttribute('aria-selected', 'true');
   await expect(visible).toContainText('curl -fsSL');
-  await expect(page.locator('[data-soon-badge]')).toHaveCount(2);
-  await expect(page.locator('#features li.feat:not(.soon)')).toHaveCount(11);
+  await expect(page.locator('#features li.feat')).toHaveCount(11);
   await mac.close();
 });
 

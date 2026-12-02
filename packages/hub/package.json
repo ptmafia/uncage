@@ -1,7 +1,7 @@
 {
   "name": "@uncage/hub",
-  "version": "0.4.1",
-  "description": "Uncage hub: device login, machine connections and the browser API for Connected Mode, mounted in your website's Node backend",
+  "version": "1.0.0-next.0",
+  "description": "Uncage 1.0 hub: the delivery kernel (session, command and report logs, approvals, site tools) mounted in your website backend as a Web-standard fetch handler",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -18,6 +18,18 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./s3": {
+      "types": "./dist/s3.d.ts",
+      "import": "./dist/s3.js"
+    },
+    "./push-expo": {
+      "types": "./dist/push-expo.d.ts",
+      "import": "./dist/push-expo.js"
+    },
+    "./app-tokens": {
+      "types": "./dist/app-tokens.d.ts",
+      "import": "./dist/app-tokens.js"
+    },
     "./node": {
       "types": "./dist/node/index.d.ts",
       "import": "./dist/node/index.js"
@@ -25,42 +37,42 @@
   },
   "scripts": {
     "build": "tsup && node scripts/check-web-entry.mjs",
-    "embed:installers": "node scripts/embed-installers.mjs",
-    "test": "vitest run",
+    "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
     "lint": "eslint ."
   },
   "dependencies": {
-    "@electric-sql/pglite": "^0.5.15",
-    "@uncage/core": "workspace:^",
     "@uncage/protocol": "workspace:^",
-    "@uncage/server": "workspace:^",
-    "ws": "^8.18.3",
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "ioredis": ">=5",
-    "pg": ">=8"
+    "@electric-sql/pglite": ">=0.5",
+    "pg": ">=8",
+    "ws": ">=8",
+    "ioredis": ">=5"
   },
   "peerDependenciesMeta": {
-    "ioredis": {
+    "@electric-sql/pglite": {
       "optional": true
     },
     "pg": {
       "optional": true
+    },
+    "ws": {
+      "optional": true
+    },
+    "ioredis": {
+      "optional": true
     }
   },
   "devDependencies": {
-    "@types/express": "^5.0.6",
-    "@types/ioredis-mock": "^8.2.8",
+    "@electric-sql/pglite": "^0.5.15",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.1",
-    "@uncage/client": "workspace:*",
     "esbuild": "^0.28.2",
-    "express": "^5.3.0",
-    "ioredis": "^5.11.1",
-    "ioredis-mock": "^8.13.1",
-    "pg": "^8.23.1"
+    "ioredis": "^6.1.0",
+    "pg": "^8.23.1",
+    "ws": "^8.18.3"
   },
   "license": "MIT",
   "repository": {
@@ -73,8 +85,7 @@
     "agent",
     "ai-agent",
     "hub",
-    "websocket",
-    "claude-code"
+    "fetch"
   ],
   "publishConfig": {
     "access": "public"

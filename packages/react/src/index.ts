@@ -1,50 +1,49 @@
-export { applyEvent, initialSessionState, mergeSnapshot } from './apply-event.js';
+export { activeRun, applyEvent, emptySessionState, markApproval } from './apply-event.js';
+export { alwaysVisible, memoryStorage, passthroughFiles } from './adapters.js';
+export type { FileAdapter, StorageAdapter, StoreAdapters, Uploadable, VisibilityAdapter } from './adapters.js';
+export { UncageStoreContext } from './context.js';
 export {
-  useApprovalActions,
   useApprovals,
-  useAttachments,
-  useAttachmentUrl,
-  useMachines,
+  useComposer,
   useConnection,
-  useMessages,
-  useRun,
-  useRuntimeCapabilities,
-  useRunningSessions,
-  useRuntimes,
+  useMachines,
   useSession,
   useSessions,
-  useSessionSettings,
   useStoreSelector,
   useUncageError,
   useUncageStore,
-  usePersistSession,
-  useDeviceApproval,
-  deviceCodeTail,
-  isWellFormedDeviceCode,
-  maskDeviceCode,
-  matchesDeviceCodeTail,
-  useReconnect,
-  PERSIST_SESSION_PARAM,
-  PERSIST_SESSION_STORAGE_KEY,
 } from './hooks.js';
-export type { DeviceApprovalState, DeviceCodeSource, PersistSessionMode, PersistSessionStorage } from './hooks.js';
+export type { UseComposer } from './hooks.js';
 export { UncageProvider } from './provider.js';
 export type { UncageProviderProps } from './provider.js';
-export { useSpeechInput } from './speech.js';
-export { DEFAULT_SETTINGS, isDraft } from './state.js';
+export { ACTIVE_RUN_STATES } from './state.js';
 export type {
-  AttachmentRejection,
-  AttachmentsState,
-  ChunkCursor,
-  DraftAttachment,
-  DraftState,
-  MachinesState,
-  MessageView,
+  ApprovalItem,
+  AssistantMessageItem,
+  ComposerAttachment,
+  ComposerState,
+  RunItem,
+  SessionItem,
   SessionState,
   StoreState,
-  TimelineItem,
-  ToolView,
+  ToolItem,
+  UserMessageItem,
 } from './state.js';
-export { checkAttachment, createUncageStore, newestFirst, UPLOAD_FAILED_REASON } from './store.js';
-export type { AttachmentFile, UncageStore } from './store.js';
-export type { ConnectionState, DeviceDecision, DeviceLookup, InstallInfo } from '@uncage/client';
+export { createUncageStore, DRAFT_KEY_PREFIX, LAST_SESSION_KEY } from './store.js';
+export type { UncageStore, UncageStoreOptions } from './store.js';
+// Client types the hooks speak, so apps need only `@uncage/react`.
+export { UncageClientError } from '@uncage/client';
+export type {
+  AttachmentRef,
+  ConnectionState,
+  FileRef,
+  FileView,
+  HubEvent,
+  MachineView,
+  RNFile,
+  RunPermission,
+  RuntimeView,
+  SessionView,
+  SpilledField,
+  UncageClient,
+} from '@uncage/client';

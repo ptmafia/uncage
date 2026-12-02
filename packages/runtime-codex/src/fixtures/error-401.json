@@ -1,0 +1,15 @@
+{
+  "_source": "codex-cli 0.170.0 app-server, live turn without a login (phase 3 Task 9): the first `error` notification of ten before turn/completed failed (~18 s later); ids and cf-ray shortened",
+  "method": "error",
+  "params": {
+    "error": {
+      "message": "Reconnecting... 2/5",
+      "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": 401 } },
+      "additionalDetails": "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: wss://api.openai.com/v1/responses, cf-ray: a5c674e5685e08bd-NRT",
+      "misalignment": null
+    },
+    "willRetry": true,
+    "threadId": "thr_1",
+    "turnId": "turn_1"
+  }
+}

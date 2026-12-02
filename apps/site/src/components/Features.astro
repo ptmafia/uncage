@@ -1,5 +1,7 @@
 ---
 import Icon, { type IconName } from './Icon.astro';
+import compatibility from '../../../../docs/compatibility.md?raw';
+import { compatibilityRows } from '../../../../scripts/check-claims.mjs';
 import { getDict, type Locale } from '../i18n/index.ts';
 
 interface Props {
@@ -8,7 +10,18 @@ interface Props {
 
 const t = getDict(Astro.props.locale).features;
 const availableIcons: IconName[] = ['zap', 'wrench', 'book', 'database', 'layout', 'cloud', 'plug', 'monitor', 'phone', 'globe', 'nodes'];
-const soonIcons: IconName[] = ['terminal', 'chat'];
+const featureRows = new Map([
+  [0, ['connected-v1-fake']],
+  [6, ['codex-v1-smoke', 'claude-v1']],
+  [7, ['launchd-v1']],
+  [8, ['expo-v1']],
+  [9, ['extension-v1-fake']],
+]);
+const statuses = compatibilityRows(compatibility);
+for (const id of [...featureRows.values()].flat()) {
+  if (!statuses.has(id)) throw new Error(`Missing compatibility row: ${id}`);
+}
+const compatibilityUrl = 'https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#uncage-10-candidate';
 ---
 
 <section class="section" id="features" aria-labelledby="features-title">
@@ -17,7 +30,6 @@ const soonIcons: IconName[] = ['terminal', 'chat'];
     <h2 class="h2" id="features-title">{t.title}</h2>
     <p class="sub">{t.sub}</p>
 
-    <h3 class="group"><span class="g-dot" aria-hidden="true"></span>{t.availableLabel}</h3>
     <ul class="grid now" role="list">
       {
         t.available.map((f, i) => (
@@ -27,26 +39,11 @@ const soonIcons: IconName[] = ['terminal', 'chat'];
             </span>
             <h4>{f.title}</h4>
             <p>{f.body}</p>
-          </li>
-        ))
-      }
-    </ul>
-
-    <h3 class="group soon-group"><span class="g-dot hollow" aria-hidden="true"></span>{t.soonLabel}</h3>
-    <ul class="grid later" role="list">
-      {
-        t.soon.map((f, i) => (
-          <li class="feat soon">
-            <div class="soon-top">
-              <span class="ic">
-                <Icon name={soonIcons[i]!} size={20} />
-              </span>
-              <span class="soon-tag" data-soon-badge>
-                {t.soonBadge}
-              </span>
-            </div>
-            <h4>{f.title}</h4>
-            <p>{f.body}</p>
+            {featureRows.get(i)?.map((id) => (
+              <a class="status-tag" href={compatibilityUrl} data-compatibility={id}>
+                {t.statusScope[id] && `${t.statusScope[id]} · `}{t.statuses[statuses.get(id)!]}
+              </a>
+            ))}
           </li>
         ))
       }
@@ -55,38 +52,6 @@ const soonIcons: IconName[] = ['terminal', 'chat'];
 </section>
 
 <style>
-  .group {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 0 0 16px;
-    font-size: 14px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    color: var(--uc-ink);
-  }
-  .group::after {
-    content: '';
-    flex: 1;
-    height: 1px;
-    background: var(--uc-line);
-  }
-  .soon-group {
-    margin-top: 48px;
-    color: var(--uc-ink-2);
-  }
-  .g-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--uc-accent);
-  }
-  .g-dot.hollow {
-    background: transparent;
-    border: 1.5px dashed var(--uc-ink-3);
-    width: 10px;
-    height: 10px;
-  }
   .grid {
     display: grid;
     gap: 1px;
@@ -105,15 +70,12 @@ const soonIcons: IconName[] = ['terminal', 'chat'];
   .now .feat {
     grid-column: span 2;
   }
-  .later {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .feat {
     background: var(--surface);
     padding: 28px;
     transition: background-color 0.2s ease;
   }
-  /* The 7th and 8th cards (any ACP agent; macOS, Windows and Linux) share a row under the 3×2 grid; the last three (mobile, extensions, one agent) fill one row of three. */
+  /* The 7th and 8th cards (runtime adapters; macOS, Windows and Linux) share a row under the 3×2 grid; the last three (mobile, extensions, one agent) fill one row of three. */
   .now .wide {
     grid-column: span 3;
   }
@@ -141,33 +103,14 @@ const soonIcons: IconName[] = ['terminal', 'chat'];
     font-size: 15px;
     color: var(--uc-ink-2);
   }
-  .feat.soon {
-    background: var(--surface-soon);
-    padding: 24px;
-  }
-  .soon-top {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .soon .ic {
-    background: var(--soon-ic);
-    color: var(--uc-ink-2);
-  }
-  .soon h4 {
-    font-size: 16px;
-  }
-  .soon p {
-    font-size: 14px;
-  }
-  .soon-tag {
-    flex: none;
+  .status-tag {
+    display: inline-block;
+    margin-top: 12px;
+    margin-inline-end: 5px;
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.06em;
     text-transform: uppercase;
-    white-space: nowrap;
     border: 1px solid color-mix(in srgb, var(--uc-ink-2) 50%, transparent);
     color: var(--uc-ink-2);
     border-radius: 999px;
@@ -188,8 +131,7 @@ const soonIcons: IconName[] = ['terminal', 'chat'];
     }
   }
   @media (max-width: 560px) {
-    .now,
-    .later {
+    .now {
       grid-template-columns: minmax(0, 1fr);
     }
     .now .feat:last-child {

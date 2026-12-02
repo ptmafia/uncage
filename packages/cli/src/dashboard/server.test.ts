@@ -1,382 +1,295 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer, request, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ActivityLog, loadAgentConfig, updateAgentSites, type ExecFn } from '@uncage/agent';
-import { createHub, type Hub } from '@uncage/hub';
-import { attachWebSocket, pgliteHubStore, toNodeHandler } from '@uncage/hub/node';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentService, ServiceStatus } from '../service/index.js';
-import { runSetup } from '../setup.js';
-import { startDashboard } from './server.js';
+import { request } from 'node:http';
+import { grantFile, listSites, siteDir, siteKey, tokenAccount } from '@uncage/agent';
+import { manifestHash, type CapabilityManifest } from '@uncage/protocol';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { connectCommand } from '../commands/connect.js';
+import { dashboardCommand, DASHBOARD_HELP } from '../commands/dashboard.js';
+import { startDaemon, type Daemon } from '../daemon/agent-daemon.js';
+import { main } from '../main.js';
+import { configFile } from '../config.js';
+import { captureIo, cliWorld, TEST_CONFIG, TEST_MANIFEST } from '../test-site.js';
+import { startDashboard, type Dashboard } from './server.js';
 
-const cleanups: Array<() => Promise<void>> = [];
-afterEach(async () => {
-  for (const c of cleanups.splice(0).reverse()) await c().catch(() => undefined);
-});
+let w: Awaited<ReturnType<typeof cliWorld>>;
+let key: string;
+let dash: Dashboard;
+let daemon: Daemon | undefined;
+const WAIT = { timeout: 15_000, interval: 25 };
+const V2: CapabilityManifest = { ...TEST_MANIFEST, version: 2, shell: 'workspace' };
 
-async function tmpHome(): Promise<string> {
-  const h = await mkdtemp(join(tmpdir(), 'uncage-dash-'));
-  cleanups.push(() => rm(h, { recursive: true, force: true }));
-  return h;
-}
+type Res = { status: number; headers: Record<string, string | string[] | undefined>; body: string };
 
-async function startHub(): Promise<{ hub: Hub; origin: string; machines(user: string): Promise<Array<{ id: string }>> }> {
-  const store = await pgliteHubStore({ dataDir: 'memory://' });
-  const server: Server = createServer();
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const hub = await createHub({ publicUrl: origin, store, getUser: async (req) => (req.headers.get('x-user') ? { id: req.headers.get('x-user')! } : null) });
-  const node = toNodeHandler(hub);
-  server.on('request', (req, res) => node(req, res));
-  attachWebSocket(hub, server);
-  cleanups.push(async () => {
-    await hub.close();
-    server.closeAllConnections();
-    await new Promise<void>((r) => server.close(() => r()));
-    await store.close();
-  });
-  return {
-    hub,
-    origin,
-    machines: async (user) => (await (await fetch(`${origin}/api/uncage/machines`, { headers: { 'x-user': user } })).json()) as Array<{ id: string }>,
-  };
-}
-
-const okExec = () => vi.fn<ExecFn>(async () => ({ stdout: '', stderr: '' }));
-const fastSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, Math.min(ms, 50)));
-
-/** Pairs `home` with the test hub through the real device flow (approved as alice). */
-async function pair(hub: Hub, origin: string, home: string) {
-  return runSetup({
-    url: origin,
-    home,
-    fetch,
-    exec: okExec(),
-    noDaemon: true,
-    noBrowser: true,
-    sleep: fastSleep,
-    machine: { name: 'Test Mac', os: 'darwin' },
-    out: (l) => {
-      const m = /confirm the code:\s+([A-Z0-9]{4}-[A-Z0-9]{4})/.exec(l);
-      if (m) setTimeout(() => void hub.approveDevice(m[1]!, { id: 'alice' }), 50);
-    },
-  });
-}
-
-function fakeService(running: boolean | null = true): AgentService & { restarts: number } {
-  const svc = {
-    kind: 'launchd' as const,
-    restarts: 0,
-    install: async () => ({ definitionPath: '/x', notes: [] }),
-    uninstall: async () => ({ removed: true }),
-    restart: async () => {
-      svc.restarts++;
-      return true;
-    },
-    status: async (): Promise<ServiceStatus> => ({ kind: 'launchd', installed: true, running, spec: null, nodeExists: true, nodeVersion: 'v22', definitionPath: '/x' }),
-  };
-  return svc;
-}
-
-interface Raw {
-  status: number;
-  headers: Record<string, string | string[] | undefined>;
-  body: string;
-}
-
-/** A raw HTTP request (fetch cannot forge Host). */
-function raw(url: string, o: { method?: string; headers?: Record<string, string>; path?: string } = {}): Promise<Raw> {
-  const u = new URL(url);
+/** A raw HTTP request (fetch cannot set Host or leave Origin out on purpose). */
+function raw(path: string, o: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<Res> {
   return new Promise((resolve, reject) => {
-    const req = request({ host: '127.0.0.1', port: u.port, path: o.path ?? `${u.pathname}${u.search}`, method: o.method ?? 'GET', headers: o.headers ?? {} }, (res) => {
+    const r = request({ host: '127.0.0.1', port: dash.port, path, method: o.method ?? 'GET', headers: { host: `127.0.0.1:${dash.port}`, ...o.headers } }, (res) => {
       let body = '';
-      res.on('data', (c: Buffer) => (body += c.toString()));
+      res.setEncoding('utf8');
+      res.on('data', (c: string) => (body += c));
       res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
     });
-    req.on('error', reject);
-    req.end();
+    r.on('error', reject);
+    r.end(o.body);
   });
 }
 
-async function dashboard(home: string, extra: Partial<Parameters<typeof startDashboard>[0]> = {}) {
-  const exec = okExec();
-  const d = await startDashboard({ home, exec, open: false, service: fakeService(), fetch, ...extra });
-  cleanups.push(() => d.close());
-  const u = new URL(d.url);
-  const token = /^#t=([A-Za-z0-9_-]+)$/.exec(u.hash)?.[1] ?? '';
-  const self = `${u.protocol}//${u.host}`;
-  /** What the page script does: trade the link's fragment token for the API token. */
-  const login = async (): Promise<{ api: string; h: Record<string, string> }> => {
-    const r = await raw(`${self}/api/session`, { method: 'POST', headers: { host: u.host, origin: self, 'x-uncage-link': token } });
-    expect(r.status).toBe(200);
-    const api = (JSON.parse(r.body) as { apiToken: string }).apiToken;
-    expect(api).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    return { api, h: { host: u.host, 'x-uncage-dashboard': api } };
-  };
-  return { d, u, token, self, host: u.host, login, exec };
+const k = () => new URL(dash.url).searchParams.get('k')!;
+const self = () => `http://127.0.0.1:${dash.port}`;
+const withKey = (path: string) => `${path}${path.includes('?') ? '&' : '?'}k=${k()}`;
+/** A state change as the page sends it. */
+const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+  raw(withKey(path), { method: 'POST', headers: { origin: self(), 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+
+async function connect(): Promise<string> {
+  expect(await connectCommand(w.deps()).run([w.site.origin, '--accept-grant', await w.hash()], captureIo())).toBe(0);
+  return (await listSites(w.home))[0]!.machineId;
 }
+const revokedOnHub = async (machineId: string) => (await w.site.store.tx((t) => t.getMachine(machineId)))?.revokedAt ?? null;
+
+async function startDaemonHere(): Promise<Daemon> {
+  daemon = await startDaemon({
+    ctx: await w.context(),
+    foreground: true,
+    logger: { debug() {}, info() {}, warn() {}, error() {} },
+    test: { sandbox: 'weak', link: { backoff: { minMs: 20, maxMs: 200 }, flushDelayMs: 5 }, notify: async () => undefined, watch: false },
+  });
+  return daemon;
+}
+
+beforeEach(async () => {
+  w = await cliWorld();
+  key = siteKey(w.site.origin);
+  dash = await startDashboard({ ctx: await w.context(), deps: w.deps() });
+});
+afterEach(async () => {
+  await dash.close();
+  await daemon?.stop();
+  daemon = undefined;
+  await w.close();
+});
+
+describe('dashboard access', () => {
+  it('serves http://127.0.0.1:<port>/?k=<32-byte token>', () => {
+    expect(dash.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/\?k=[A-Za-z0-9_-]{43}$/);
+    expect(Buffer.from(k(), 'base64url').length).toBe(32);
+  });
+
+  it('request without the token is 401', async () => {
+    for (const path of ['/', '/api/state', '/api/runtimes', '/favicon.ico', `/api/sites/${key}/pending`]) {
+      expect((await raw(path)).status).toBe(401);
+      expect((await raw(`${path}${path.includes('?') ? '&' : '?'}k=wrong`)).status).toBe(401);
+    }
+    expect((await raw('/', { method: 'POST', headers: { origin: self(), 'content-type': 'application/json' }, body: '{}' })).status).toBe(401);
+    expect((await post(`/api/sites/${key}/revoke`, { domain: '127.0.0.1' }, {})).status).not.toBe(401);
+    const page = await raw(withKey('/'));
+    expect(page.status).toBe(200);
+    expect(page.headers['content-type']).toBe('text/html; charset=utf-8');
+  });
+
+  it('foreign Host is 421/403', async () => {
+    for (const host of ['evil.example', `evil.example:${dash.port}`, `localhost:${dash.port}`, '127.0.0.1', `127.0.0.1:${dash.port + 1}`]) {
+      const res = await raw(withKey('/'), { headers: { host } });
+      expect([421, 403]).toContain(res.status);
+      expect(res.body).not.toContain('<script');
+    }
+    expect((await raw(withKey('/api/state'), { headers: { host: 'evil.example' } })).status).toBe(421);
+  });
+
+  it('POST without matching Origin is 403', async () => {
+    const machineId = await connect();
+    const path = withKey(`/api/sites/${key}/revoke`);
+    const body = JSON.stringify({ domain: '127.0.0.1' });
+    const json = { 'content-type': 'application/json' };
+    expect((await raw(path, { method: 'POST', headers: json, body })).status).toBe(403);
+    expect((await raw(path, { method: 'POST', headers: { ...json, origin: 'http://evil.example' }, body })).status).toBe(403);
+    expect((await raw(path, { method: 'POST', headers: { ...json, origin: `http://127.0.0.1:${dash.port + 1}` }, body })).status).toBe(403);
+    expect((await raw(path, { method: 'POST', headers: { ...json, origin: 'null' }, body })).status).toBe(403);
+    // A foreign Origin is refused on reads too.
+    expect((await raw(withKey('/api/state'), { headers: { origin: 'http://evil.example' } })).status).toBe(403);
+    // The right Origin but no JSON body (what a form post sends).
+    expect((await raw(path, { method: 'POST', headers: { origin: self(), 'content-type': 'application/x-www-form-urlencoded' }, body: 'domain=127.0.0.1' })).status).toBe(415);
+    expect((await raw(path, { method: 'POST', headers: { origin: self(), 'content-type': 'application/json' }, body: 'nope' })).status).toBe(400);
+    expect((await raw(path, { method: 'POST', headers: { origin: self(), 'content-type': 'application/json' }, body: '[1]' })).status).toBe(400);
+    expect((await listSites(w.home)).length).toBe(1);
+    expect(await revokedOnHub(machineId)).toBeNull();
+  });
+
+  it('the page has a strict CSP with a nonce, no inline handlers and no external assets', async () => {
+    const res = await raw(withKey('/'));
+    const csp = String(res.headers['content-security-policy']);
+    const nonce = /script-src 'nonce-([^']+)'/.exec(csp)?.[1];
+    expect(nonce).toBeTruthy();
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(res.headers['x-frame-options']).toBe('DENY');
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.headers['access-control-allow-origin']).toBeUndefined();
+    expect(res.body).not.toMatch(/\son[a-z]+\s*=/i);
+    expect(res.body).not.toMatch(/(src|href)="(https?:)?\/\//);
+    expect(res.body).not.toContain(k());
+    for (const tag of res.body.match(/<(script|style)[^>]*>/g) ?? []) expect(tag).toContain(`nonce="${nonce}"`);
+    // A second load gets another nonce.
+    expect(String((await raw(withKey('/'))).headers['content-security-policy'])).not.toContain(nonce!);
+  });
+});
+
+describe('dashboard data', () => {
+  it('state lists sites with status and grant summary, the sandbox and recent activity', async () => {
+    const machineId = await connect();
+    const audit = [
+      { at: '2026-11-25T10:00:00.000Z', site: key, runId: 'r1', action: 'run.start', grantRef: null, decision: 'allow' },
+      { at: '2026-11-25T10:00:02.000Z', site: key, runId: 'r1', action: 'tool.call', grantRef: null, decision: 'deny' },
+    ];
+    await mkdir(siteDir(w.home, key), { recursive: true });
+    await writeFile(join(siteDir(w.home, key), 'audit.jsonl'), `${audit.map((e) => JSON.stringify(e)).join('\n')}\n`);
+    const res = await raw(withKey('/api/state'));
+    expect(res.status).toBe(200);
+    const st = JSON.parse(res.body);
+    expect(st.agent).toMatchObject({ running: false, silent: false, pid: null });
+    expect(st.sandbox.kind).toBe('weak');
+    expect(st.sites).toHaveLength(1);
+    expect(st.sites[0]).toMatchObject({ site: key, origin: w.site.origin, domain: '127.0.0.1', status: 'offline', machineId, pending: null });
+    expect(st.sites[0].grant.manifestHash).toBe(await w.hash());
+    expect(st.sites[0].grant.lines.join('\n')).toContain('Cannot run commands');
+    // Newest first.
+    expect(st.activity).toEqual([audit[1], audit[0]]);
+
+    const rt = JSON.parse((await raw(withKey('/api/runtimes'))).body);
+    expect(rt.runtimes.map((r: { id: string }) => r.id)).toEqual(['fake']);
+  });
+});
+
+describe('dashboard actions', () => {
+  it('disconnect calls revoke through the daemon', async () => {
+    const machineId = await connect();
+    const d = await startDaemonHere();
+    await d.reload();
+    await vi.waitFor(() => expect(d.status().sites.find((s) => s.site === key)?.state).toBe('online'), WAIT);
+    const st = JSON.parse((await raw(withKey('/api/state'))).body);
+    expect(st.agent).toMatchObject({ running: true, pid: process.pid });
+    expect(st.sites[0]).toMatchObject({ status: 'connected', link: { state: 'online' } });
+
+    const removeSite = vi.spyOn(d.agent, 'removeSite');
+    // A wrong or missing domain changes nothing.
+    const wrong = await post(`/api/sites/${key}/revoke`, { domain: 'example.com' });
+    expect(wrong.status).toBe(400);
+    expect(JSON.parse(wrong.body).error.code).toBe('domain_mismatch');
+    expect((await post(`/api/sites/${key}/revoke`, {})).status).toBe(400);
+    expect(removeSite).not.toHaveBeenCalled();
+    expect(await revokedOnHub(machineId)).toBeNull();
+
+    const ok = await post(`/api/sites/${key}/revoke`, { domain: ' 127.0.0.1 ' });
+    expect(ok.status).toBe(200);
+    expect(JSON.parse(ok.body)).toEqual({ revoked: key, origin: w.site.origin });
+    // The daemon stopped the link itself, then forgot the site and told the hub.
+    expect(removeSite).toHaveBeenCalledWith(key);
+    expect(d.status().sites.find((s) => s.site === key)).toBeUndefined();
+    expect(await revokedOnHub(machineId)).not.toBeNull();
+    const ctx = await w.context();
+    expect(await ctx.secrets.get(tokenAccount(key))).toBeNull();
+    expect(existsSync(grantFile(w.home, key))).toBe(false);
+    expect((await post(`/api/sites/${key}/revoke`, { domain: '127.0.0.1' })).status).toBe(404);
+  });
+
+  it('disconnect without a daemon revokes here', async () => {
+    const machineId = await connect();
+    expect((await post(`/api/sites/${key}/revoke`, { domain: '127.0.0.1' })).status).toBe(200);
+    expect(await revokedOnHub(machineId)).not.toBeNull();
+    expect(await listSites(w.home)).toEqual([]);
+  });
+
+  it('accept requires the typed domain', async () => {
+    await connect();
+    const ctx = await w.context();
+    const v1 = await w.hash();
+    const v2 = await manifestHash(V2);
+    expect((await raw(withKey(`/api/sites/${key}/pending`))).status).toBe(409);
+    await ctx.grants.setPending(key, { manifest: V2, manifestHash: v2 });
+
+    const st = JSON.parse((await raw(withKey('/api/state'))).body);
+    expect(st.sites[0]).toMatchObject({ status: 'pending', pending: { manifestHash: v2 } });
+    const p = JSON.parse((await raw(withKey(`/api/sites/${key}/pending`))).body);
+    expect(p).toMatchObject({ site: key, manifestHash: v2, domain: '127.0.0.1', title: 'Allow 127.0.0.1 to use more of this computer?' });
+    expect(p.lines).toContain('New: Run commands in that folder');
+
+    for (const body of [{ manifestHash: v2 }, { manifestHash: v2, domain: 'y' }, { manifestHash: v2, domain: 'yes' }, { manifestHash: v2, domain: '127.0.0.2' }, { manifestHash: v2, domain: 1 }]) {
+      const res = await post(`/api/sites/${key}/accept`, body);
+      expect(res.status).toBe(400);
+      expect(JSON.parse(res.body).error.code).toBe('domain_mismatch');
+    }
+    // Another manifest than the one waiting (the page showed an older one): nothing is accepted.
+    expect((await post(`/api/sites/${key}/accept`, { manifestHash: v1, domain: '127.0.0.1' })).status).toBe(409);
+    expect((await post(`/api/sites/${key}/accept`, { domain: '127.0.0.1' })).status).toBe(409);
+    expect((await ctx.grants.get(key))?.manifestHash).toBe(v1);
+    expect((await ctx.grants.getPending(key))?.manifestHash).toBe(v2);
+
+    const ok = await post(`/api/sites/${key}/accept`, { manifestHash: v2, domain: '127.0.0.1' });
+    expect(ok.status).toBe(200);
+    expect(JSON.parse(ok.body)).toEqual({ outcome: 'accepted', origin: w.site.origin });
+    expect((await ctx.grants.get(key))?.manifestHash).toBe(v2);
+    expect(await ctx.grants.getPending(key)).toBeNull();
+    expect((await post(`/api/sites/${key}/accept`, { manifestHash: v2, domain: '127.0.0.1' })).status).toBe(409);
+  });
+
+  it('accept goes through the running daemon', async () => {
+    await connect();
+    const d = await startDaemonHere();
+    await d.reload();
+    const ctx = await w.context();
+    const v2 = await manifestHash(V2);
+    await ctx.grants.setPending(key, { manifest: V2, manifestHash: v2 });
+    expect((await post(`/api/sites/${key}/accept`, { manifestHash: v2, domain: '127.0.0.1' })).status).toBe(200);
+    expect((await ctx.grants.get(key))?.manifestHash).toBe(v2);
+  });
+
+  it('unknown sites and paths', async () => {
+    expect((await post('/api/sites/nope.example/revoke', { domain: 'nope.example' })).status).toBe(404);
+    expect((await post('/api/sites/%E0%A4%A/revoke', { domain: 'x' })).status).toBe(400);
+    expect((await post('/api/other', {})).status).toBe(404);
+    expect((await raw(withKey('/api/other'))).status).toBe(404);
+    expect((await raw(withKey('/'), { method: 'DELETE' })).status).toBe(405);
+  });
+});
 
 describe('uncage dashboard', () => {
-  it('403 without token, with wrong Host (rebinding), from another origin', async () => {
-    const home = await tmpHome();
-    const { d, u, token, self, host } = await dashboard(home);
-    expect(u.hostname).toBe('127.0.0.1');
-    expect(u.port).not.toBe('');
-    expect(u.pathname).toBe('/');
-    expect(u.search).toBe(''); // the token is only in the fragment: never in a request line, log or Referer
-    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/); // 32 bytes, base64url
-    const session = (headers: Record<string, string>) => raw(`${self}/api/session`, { method: 'POST', headers });
+  it('prints the link, opens it unless --no-open, and stops when asked', async () => {
+    let stop!: () => void;
+    const stopped = new Promise<void>((r) => (stop = r));
+    const opened: string[] = [];
+    let started: Dashboard | undefined;
+    const io = captureIo();
+    const run = dashboardCommand({ ...w.deps({ openBrowser: async (u) => void opened.push(u) }), untilStopped: () => stopped, onStart: (d) => (started = d) }).run([], io);
+    await vi.waitFor(() => expect(started).toBeDefined(), WAIT);
+    expect(io.stdout[0]).toBe(`The dashboard is at ${started!.url}`);
+    expect(opened).toEqual([started!.url]);
+    expect((await fetch(started!.url)).status).toBe(200);
+    stop();
+    expect(await run).toBe(0);
+    await expect(fetch(started!.url)).rejects.toThrow();
 
-    // The page holds no secret: served to anyone on this host, with a strict CSP and no CORS.
-    const page = await raw(`${self}/`, { headers: { host } });
-    expect(page.status).toBe(200);
-    expect(page.body).not.toContain(token);
-    expect(page.body).not.toMatch(/[A-Za-z0-9_-]{43}/); // no token of any kind
-    expect(page.headers['set-cookie']).toBeUndefined();
-    expect(page.headers['access-control-allow-origin']).toBeUndefined();
-    expect(page.headers['referrer-policy']).toBe('no-referrer');
-    const csp = String(page.headers['content-security-policy']);
-    expect(csp).toContain("default-src 'self'");
-    const nonce = /'nonce-([^']+)'/.exec(csp)?.[1];
-    expect(nonce).toBeTruthy();
-    expect(page.body).toContain(`<script nonce="${nonce}">`);
-    // DNS rebinding / other origins get not even the page.
-    expect((await raw(`${self}/`, { headers: { host: `evil.com:${u.port}` } })).status).toBe(403);
-    expect((await raw(`${self}/`, { headers: { host: 'evil.com' } })).status).toBe(403);
-    expect((await raw(`${self}/`, { headers: { host: `localhost:${u.port}` } })).status).toBe(403);
-    expect((await raw(`${self}/`, { headers: { host, origin: 'http://evil.com' } })).status).toBe(403);
-
-    // No API without a session.
-    expect((await raw(`${self}/api/sites`, { headers: { host } })).status).toBe(403);
-    expect((await raw(`${self}/api/sites`, { headers: { host, 'x-uncage-dashboard': token } })).status).toBe(403); // the link token is not an API token
-    // Trading the token: POST, this page's own Origin, the right token, the right Host.
-    expect((await session({ host, origin: self, 'x-uncage-link': 'A'.repeat(43) })).status).toBe(403);
-    expect((await session({ host, 'x-uncage-link': token })).status).toBe(403); // no Origin
-    expect((await session({ host, origin: 'http://evil.com', 'x-uncage-link': token })).status).toBe(403);
-    expect((await session({ host: `evil.com:${u.port}`, origin: self, 'x-uncage-link': token })).status).toBe(403);
-    expect((await raw(`${self}/api/session`, { headers: { host, origin: self, 'x-uncage-link': token } })).status).toBe(403); // GET
-    expect((await raw(`${self}/?t=${token}`, { headers: { host } })).headers['set-cookie']).toBeUndefined(); // the old query form opens nothing
-    const first = await session({ host, origin: self, 'x-uncage-link': token });
-    expect(first.status).toBe(200);
-    expect(first.headers['set-cookie']).toBeUndefined();
-    const api = (JSON.parse(first.body) as { apiToken: string }).apiToken;
-    expect(api).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(api).not.toBe(token);
-    // One-time: the link (in shell history, the browser's argv) no longer opens a session.
-    expect((await session({ host, origin: self, 'x-uncage-link': token })).status).toBe(403);
-    void d;
-
-    // Every /api/* needs the header; a cookie (or anything else) never stands in for it.
-    const h = { host, 'x-uncage-dashboard': api };
-    expect((await raw(`${self}/api/sites`, { headers: { host, cookie: `uncage_dashboard_${u.port}=${api}` } })).status).toBe(403);
-    expect((await raw(`${self}/api/sites`, { headers: { ...h, 'x-uncage-dashboard': 'C'.repeat(43) } })).status).toBe(403);
-    const ok = await raw(`${self}/api/sites`, { headers: h });
-    expect(ok.status).toBe(200);
-    expect(ok.headers['access-control-allow-origin']).toBeUndefined();
-    // Neither helps a rebinding page or another origin.
-    expect((await raw(`${self}/api/sites`, { headers: { ...h, host: `evil.com:${u.port}` } })).status).toBe(403);
-    expect((await raw(`${self}/api/sites`, { headers: { ...h, origin: 'http://evil.com' } })).status).toBe(403);
-    expect((await raw(`${self}/api/sites`, { headers: { ...h, origin: `http://localhost:${u.port}` } })).status).toBe(403);
-    // A preflight gets nothing.
-    const pre = await raw(`${self}/api/sites`, { method: 'OPTIONS', headers: { host, origin: 'http://evil.com', 'access-control-request-method': 'POST' } });
-    expect(pre.status).toBe(403);
-    expect(pre.headers['access-control-allow-origin']).toBeUndefined();
-
-    // POSTs need the header token AND the dashboard's own Origin.
-    const post = (headers: Record<string, string>) => raw(`${self}/api/runtimes/gemini/disable`, { method: 'POST', headers });
-    expect((await post({ host, origin: self })).status).toBe(403); // no header token
-    expect((await post(h)).status).toBe(403); // no Origin
-    expect((await post({ ...h, origin: 'http://evil.com' })).status).toBe(403);
-    expect((await post({ ...h, origin: 'null' })).status).toBe(403);
-    expect((await post({ host, origin: self, 'x-uncage-link': token })).status).toBe(403);
-    expect((await raw(`${self}/api/runtimes/gemini/disable?t=${token}`, { method: 'POST', headers: { host, origin: self } })).status).toBe(403);
-    expect((await loadAgentConfig(home)).runtimes?.acp.disable).toEqual([]);
-    expect((await post({ ...h, origin: self })).status).toBe(200);
-    // A malformed escape in the path is a bad request, not a server error.
-    expect((await raw(`${self}/api/sites/%E0%A4%A/disconnect`, { method: 'POST', headers: { ...h, origin: self } })).status).toBe(400);
-    expect((await raw(`${self}/api/runtimes/%ZZ/enable`, { method: 'POST', headers: { ...h, origin: self } })).status).toBe(400);
+    const noOpen: string[] = [];
+    let s2!: () => void;
+    const p2 = new Promise<void>((r) => (s2 = r));
+    const run2 = dashboardCommand({ ...w.deps({ openBrowser: async (u) => void noOpen.push(u) }), untilStopped: () => p2, onStart: () => s2() }).run(['--no-open', '--port', '0'], captureIo());
+    expect(await run2).toBe(0);
+    expect(noOpen).toEqual([]);
   });
 
-  it('one malformed site URL in agent.yaml does not break the list (shown as is, domain ?)', async () => {
-    const home = await tmpHome();
-    await updateAgentSites(home, () => [
-      { id: 'bad', name: 'Bad', url: 'mailto:someone', machineId: 'm', token: 't' },
-      { id: 'a.example', name: 'A', url: 'https://a.example/api/uncage', machineId: 'm', token: 't2' },
-    ]);
-    const { self, login } = await dashboard(home, { service: fakeService(false) });
-    const { h } = await login();
-    const r = await raw(`${self}/api/sites`, { headers: h });
-    expect(r.status).toBe(200);
-    const body = JSON.parse(r.body) as { sites: Array<{ id: string; domain: string; origin: string }> };
-    expect(body.sites).toEqual([expect.objectContaining({ id: 'bad', domain: '?', origin: 'mailto:someone' }), expect.objectContaining({ id: 'a.example', domain: 'a.example' })]);
-  });
-
-  it('lists sites with domain and status', async () => {
-    const { hub, origin } = await startHub();
-    const home = await tmpHome();
-    const site = await pair(hub, origin, home);
-    await updateAgentSites(home, (s) => [...s, { id: 'shop.example', name: 'Shop', url: 'https://app.shop.co.uk/api/uncage', machineId: 'm-2', token: 'tok-2' }]);
-    const log = new ActivityLog(home, site.id);
-    await log.append({ kind: 'connected', name: 'ws' });
-    for (let i = 0; i < 25; i++) await log.append({ kind: 'command', name: 'session.start', ok: true, detail: { prompt: 'secret prompt text' } });
-    await log.flush();
-
-    const { self, login } = await dashboard(home);
-    const { h } = await login();
-    const r = await raw(`${self}/api/sites`, { headers: h });
-    expect(r.status).toBe(200);
-    const body = JSON.parse(r.body) as {
-      agent: { kind: string; running: boolean | null };
-      policy: { allowBypass: boolean };
-      runtimes: Array<{ id: string; state: string }>;
-      sites: Array<{ id: string; name: string; domain: string; origin: string; machineId: string; connectedAt?: string; state: string; transport?: string; runtimes: string[]; activity: Array<{ kind: string; detail?: unknown }> }>;
-    };
-    expect(body.agent).toMatchObject({ kind: 'launchd', running: true });
-    expect(body.policy).toMatchObject({ allowBypass: false });
-    expect(body.runtimes.map((x) => x.id)).toEqual(expect.arrayContaining(['claude', 'codex']));
-    const [paired, shop] = body.sites;
-    expect(paired).toMatchObject({ id: site.id, name: site.name, domain: '127.0.0.1', origin, machineId: site.machineId, state: 'online', transport: 'ws' });
-    expect(paired!.connectedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
-    expect(paired!.runtimes).toEqual(expect.arrayContaining(['claude', 'codex']));
-    expect(paired!.activity).toHaveLength(20);
-    expect(paired!.activity[0]!.kind).toBe('command'); // newest first
-    expect(JSON.stringify(paired!.activity)).not.toContain('secret prompt text');
-    expect(shop).toMatchObject({ id: 'shop.example', domain: 'shop.co.uk', origin: 'https://app.shop.co.uk', state: 'offline', activity: [] });
-    // The machine token never leaves the computer.
-    expect(r.body).not.toContain(site.token);
-    expect(r.body).not.toContain('tok-2');
-  });
-
-  it('a stopped agent shows its sites offline; a revoked site shows revoked', async () => {
-    const home = await tmpHome();
-    await updateAgentSites(home, () => [
-      { id: 'a.example', name: 'A', url: 'https://a.example/api/uncage', machineId: 'm', token: 't' },
-      { id: 'b.example', name: 'B', url: 'https://b.example/api/uncage', machineId: 'm', token: 't2', revokedAt: '2026-11-08T00:00:00Z' },
-    ]);
-    const log = new ActivityLog(home, 'a.example');
-    await log.append({ kind: 'connected', name: 'http' });
-    const { self, login } = await dashboard(home, { service: fakeService(false) });
-    const { h } = await login();
-    const body = JSON.parse((await raw(`${self}/api/sites`, { headers: h })).body) as { sites: Array<{ state: string }> };
-    expect(body.sites.map((s) => s.state)).toEqual(['offline', 'revoked']);
-  });
-
-  it('disconnect revokes on the hub and removes the site', async () => {
-    const { hub, origin, machines } = await startHub();
-    const home = await tmpHome();
-    const site = await pair(hub, origin, home);
-    expect(await machines('alice')).toHaveLength(1);
-    const service = fakeService();
-    const { self, login } = await dashboard(home, { service });
-    const { h } = await login();
-
-    const missing = await raw(`${self}/api/sites/nope.example/disconnect`, { method: 'POST', headers: { ...h, origin: self } });
-    expect(missing.status).toBe(404);
-
-    const r = await raw(`${self}/api/sites/${encodeURIComponent(site.id)}/disconnect`, { method: 'POST', headers: { ...h, origin: self } });
-    expect(r.status).toBe(200);
-    expect(JSON.parse(r.body)).toMatchObject({ code: 'disconnected', name: site.name, domain: '127.0.0.1', revoke: 'revoked', restart: 'restarted' });
-    expect((JSON.parse(r.body) as { messages: string[] }).messages.join('\n')).toMatch(/Revoked this machine/);
-    expect(JSON.parse(missing.body)).toMatchObject({ error: { code: 'not_found' } });
-    expect(await machines('alice')).toEqual([]);
-    expect((await loadAgentConfig(home)).sites).toEqual([]);
-    expect(service.restarts).toBe(1);
-  });
-
-  it('a proxy 401 keeps the site and reports the error (same rule as uncage sites remove)', async () => {
-    const home = await tmpHome();
-    await updateAgentSites(home, () => [{ id: 'p.example', name: 'P', url: 'https://p.example/api/uncage', machineId: 'm', token: 't' }]);
-    const proxy = (async () => new Response('<html>gate</html>', { status: 401 })) as typeof fetch;
-    const service = fakeService();
-    const { self, login } = await dashboard(home, { service, fetch: proxy });
-    const { h } = await login();
-    const r = await raw(`${self}/api/sites/p.example/disconnect`, { method: 'POST', headers: { ...h, origin: self } });
-    expect(r.status).toBe(502);
-    expect(r.body).toMatch(/not from Uncage/);
-    expect(JSON.parse(r.body)).toMatchObject({ error: { code: 'not_revoked' } });
-    expect((await loadAgentConfig(home)).sites).toHaveLength(1);
-    expect(service.restarts).toBe(0);
-  });
-
-  it('runtime toggle respects consent rules', async () => {
-    const home = await tmpHome();
-    const service = fakeService();
-    const { self, login } = await dashboard(home, { service, which: async () => null });
-    const { h } = await login();
-    const post = (path: string) => raw(`${self}${path}`, { method: 'POST', headers: { ...h, origin: self } });
-
-    // Enabling an npx agent records a consent bound to that package (what will run is reported).
-    const en = await post('/api/runtimes/gemini/enable');
-    expect(en.status).toBe(200);
-    expect((JSON.parse(en.body) as { messages: string[] }).messages.join('\n')).toMatch(/download and run @google\/gemini-cli from npm/);
-    expect(JSON.parse(en.body)).toMatchObject({ code: 'runtime_enabled', name: 'Gemini CLI', download: 'npm', runs: expect.stringContaining('@google/gemini-cli'), restart: 'restarted' });
-    expect((await loadAgentConfig(home)).runtimes?.acp).toMatchObject({
-      enable: ['gemini'],
-      consented: { gemini: { runner: 'npx', package: '@google/gemini-cli', args: ['--acp'] } },
-      disable: [],
+  it('--port in use and bad --port values are clear errors; --help', async () => {
+    await expect(dashboardCommand({ ...w.deps(), untilStopped: async () => undefined }).run(['--port', String(dash.port), '--no-open'], captureIo())).rejects.toMatchObject({
+      code: 'port_in_use',
     });
-    let list = JSON.parse((await raw(`${self}/api/sites`, { headers: h })).body) as { runtimes: Array<{ id: string; state: string }> };
-    expect(list.runtimes.find((x) => x.id === 'gemini')?.state).toBe('enabled');
-
-    // Unknown agents are refused and nothing is written.
-    const bad = await post('/api/runtimes/no-such-agent/enable');
-    expect(bad.status).toBe(400);
-    expect(bad.body).toMatch(/Unknown ACP agent/);
-    expect(JSON.parse(bad.body)).toMatchObject({ error: { code: 'unknown_agent' } });
-    // Built-in runtimes are not ACP agents: not toggled here.
-    const builtin = await post('/api/runtimes/claude/disable');
-    expect(builtin.status).toBe(400);
-    expect(JSON.parse(builtin.body)).toMatchObject({ error: { code: 'builtin' } });
-    expect((await post('/api/runtimes/gemini/explode')).status).toBe(404);
-
-    // Disabling drops the consent and blocks it.
-    const dis = await post('/api/runtimes/acp-gemini/disable');
-    expect(dis.status).toBe(200);
-    expect(JSON.parse(dis.body)).toMatchObject({ code: 'runtime_disabled' });
-    expect((await loadAgentConfig(home)).runtimes?.acp).toMatchObject({ enable: [], consented: {}, disable: ['gemini'] });
-    list = JSON.parse((await raw(`${self}/api/sites`, { headers: h })).body) as { runtimes: Array<{ id: string; state: string }> };
-    expect(list.runtimes.find((x) => x.id === 'gemini')?.state).toBe('disabled');
-    expect(service.restarts).toBe(2);
-  });
-
-  it('opens the browser with the tokenized URL through the injected exec', async () => {
-    const home = await tmpHome();
-    const exec = okExec();
-    const d = await startDashboard({ home, exec, platform: 'darwin', service: null });
-    cleanups.push(() => d.close());
-    expect(exec).toHaveBeenCalledWith('open', [d.url]);
-    expect(d.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/#t=[A-Za-z0-9_-]{43}$/);
-  });
-
-  it('exits after the idle timeout and when the page says goodbye', async () => {
-    const home = await tmpHome();
-    const d = await startDashboard({ home, exec: okExec(), open: false, service: null, idleMs: 100 });
-    cleanups.push(() => d.close());
-    await expect(Promise.race([d.closed.then(() => 'closed'), new Promise((r) => setTimeout(() => r('timeout'), 2000))])).resolves.toBe('closed');
-
-    const { self, login, d: d2 } = await dashboard(home, { service: null, graceMs: 50 });
-    const { h } = await login();
-    expect((await raw(`${self}/api/bye`, { method: 'POST', headers: { ...h, origin: self } })).status).toBe(204);
-    await expect(Promise.race([d2.closed.then(() => 'closed'), new Promise((r) => setTimeout(() => r('timeout'), 2000))])).resolves.toBe('closed');
-  });
-
-  it('serves the page in the system language', async () => {
-    const home = await tmpHome();
-    for (const [locale, lang, text] of [
-      ['zh', 'zh-CN', '已连接的网站'],
-      ['zh', 'zh-CN', '已在网站上撤销这台电脑'],
-      ['zh', 'zh-CN', '"failed":"失败"'],
-      ['ja', 'ja', '接続済みのサイト'],
-      ['ja', 'ja', 'サイト上でこのコンピュータを取り消しました'],
-      ['ja', 'ja', '"failed":"失敗"'],
-      ['en', 'en', 'Connected websites'],
-    ] as const) {
-      const { self, host } = await dashboard(home, { service: null, locale });
-      const page = await raw(`${self}/`, { headers: { host } });
-      expect(page.body).toContain(`<html lang="${lang}">`);
-      expect(page.body).toContain(text);
+    for (const p of ['-1', '70000', 'abc', '1.5']) {
+      await expect(dashboardCommand(w.deps()).run(['--port', p], captureIo())).rejects.toMatchObject({ exitCode: 2 });
     }
+    // dashboard.port in the config is the default.
+    await writeFile(configFile(w.home), JSON.stringify({ ...TEST_CONFIG, dashboard: { port: dash.port } }));
+    await expect(dashboardCommand({ ...w.deps(), untilStopped: async () => undefined }).run(['--no-open'], captureIo())).rejects.toMatchObject({ code: 'port_in_use' });
+    const io = captureIo();
+    expect(await main(['dashboard', '--help'], io)).toBe(0);
+    expect(io.stdout[0]).toBe(DASHBOARD_HELP);
   });
 });

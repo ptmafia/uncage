@@ -26,7 +26,6 @@ export interface TrustPoint {
 type Eleven<T> = [T, T, T, T, T, T, T, T, T, T, T];
 type Four<T> = [T, T, T, T];
 type Three<T> = [T, T, T];
-type Two<T> = [T, T];
 
 export interface Dict {
   meta: {
@@ -96,8 +95,7 @@ export interface Dict {
     title: string;
     titleLine2: string;
     sub: string;
-    sandbox: { title: string; points: Four<string> };
-    uncage: { title: string; points: Four<string> };
+    points: Four<string>;
   };
   how: {
     kicker: string;
@@ -109,12 +107,10 @@ export interface Dict {
     kicker: string;
     title: string;
     sub: string;
-    availableLabel: string;
-    soonLabel: string;
-    soonBadge: string;
     /** Six cards in a 3×2 grid, a two-card row (“Any ACP agent”, “macOS, Windows and Linux”), then three more: mobile apps, browser extensions, one agent for every site. */
     available: Eleven<Feature>;
-    soon: Two<Feature>;
+    statuses: Record<'live' | 'mock' | 'preview' | 'unverified', string>;
+    statusScope: Record<string, string>;
   };
   code: {
     kicker: string;

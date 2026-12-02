@@ -256,3 +256,20 @@ export async function resolveCommand(cmd: string, args: string[] = [], o: Resolv
 export function isCmdLine(file: string, args: readonly string[]): boolean {
   return win32.basename(file).toLowerCase() === 'cmd.exe' && args[0] === '/d' && args[1] === '/s' && args[2] === '/c';
 }
+
+/**
+ * `spec` with `extra` arguments appended. For a `cmd.exe /d /s /c "<line>"` spec (`resolveCommand`
+ * on a `.cmd`/`.bat`), the arguments go inside the quoted command line, each quoted like the line's
+ * own; appended after it, cmd.exe would see them outside the line. Throws `UnsafeCommandError` when
+ * an argument cannot be passed safely to cmd.exe.
+ */
+export function withArgs<T extends { file: string; args: string[] }>(spec: T, extra: readonly string[]): T {
+  if (extra.length === 0) return spec;
+  if (!isCmdLine(spec.file, spec.args)) return { ...spec, args: [...spec.args, ...extra] };
+  const quoted = spec.args[3];
+  const more = cmdLine([...extra]);
+  if (quoted === undefined || spec.args.length !== 4 || !/^".*"$/s.test(quoted) || more === undefined) {
+    throw new UnsafeCommandError('Its arguments cannot be passed safely to cmd.exe.');
+  }
+  return { ...spec, args: [...spec.args.slice(0, 3), `${quoted.slice(0, -1)} ${more}"`] };
+}

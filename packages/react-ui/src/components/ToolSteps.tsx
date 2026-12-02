@@ -1,21 +1,14 @@
-import { useApprovals, type ToolView } from '@uncage/react';
+import { useApprovals, type ToolItem } from '@uncage/react';
 import { Check, ChevronRight, Minus, X } from 'lucide-react';
 import { useEffect, useId, useState, type JSX } from 'react';
-import { cx, useNow, useUi } from '../context.js';
-import type { Strings } from '../i18n.js';
+import { cx, useChatController, useNow, useUi } from '../context.js';
+import { type Strings } from '../i18n.js';
+import { FullFile } from './FullFile.js';
 
 type Mark = 'running' | 'waiting' | 'completed' | 'failed' | 'declined';
 
 const markLabel = (t: Strings, m: Mark) =>
-  m === 'running'
-    ? t.stepRunning
-    : m === 'waiting'
-      ? t.stepWaiting
-      : m === 'failed'
-        ? t.stepFailed
-        : m === 'declined'
-          ? t.stepDeclined
-          : t.stepDone;
+  m === 'running' ? t.stepRunning : m === 'waiting' ? t.stepWaiting : m === 'failed' ? t.stepFailed : m === 'declined' ? t.stepDeclined : t.stepDone;
 
 function StatusMark({ mark, label }: { mark: Mark; label: string }): JSX.Element {
   return (
@@ -36,19 +29,22 @@ function StatusMark({ mark, label }: { mark: Mark; label: string }): JSX.Element
 /**
  * The work between answers, unboxed: a quiet header "N steps · 12s ›" and a thin left thread of
  * single-line steps. Open while the run is going, collapsed once it is done (the user can toggle).
+ * A step whose output was too large to send inline links to the full output file.
  */
-export function ToolSteps({ tools, running }: { tools: ToolView[]; running: boolean }): JSX.Element | null {
+export function ToolSteps({ tools, running }: { tools: ToolItem[]; running: boolean }): JSX.Element | null {
   const { t } = useUi();
-  const { pending } = useApprovals();
+  const { sessionId } = useChatController();
+  const { pending } = useApprovals(sessionId);
   const listId = useId();
   const [override, setOverride] = useState<boolean | null>(null);
   useEffect(() => setOverride(null), [running]);
   const open = override ?? running;
   const now = useNow(running);
 
-  const waitingTools = new Set(pending.map((a) => a.toolId).filter((id) => id !== undefined));
-  const markOf = (tool: ToolView): Mark =>
-    tool.status === 'running' ? (waitingTools.has(tool.id) ? 'waiting' : 'running') : tool.status;
+  // A running step of a run that waits for an approval is waiting for the user.
+  const waitingRuns = new Set(pending.map((a) => a.runId).filter((id) => id !== undefined));
+  const markOf = (tool: ToolItem): Mark =>
+    tool.status === 'running' ? (tool.runId !== undefined && waitingRuns.has(tool.runId) ? 'waiting' : 'running') : tool.status;
   const marks = tools.map(markOf);
   const head: Mark = marks.includes('waiting')
     ? 'waiting'
@@ -61,20 +57,12 @@ export function ToolSteps({ tools, running }: { tools: ToolView[]; running: bool
           : 'completed';
 
   if (tools.length === 0) return null;
-  const start = Math.min(...tools.map((x) => Date.parse(x.startedAt)));
-  const end = running
-    ? now
-    : Math.max(...tools.map((x) => Date.parse(x.startedAt) + (x.durationMs ?? 0)));
+  const start = Math.min(...tools.map((x) => Date.parse(x.at)));
+  const end = running ? now : Math.max(...tools.map((x) => Date.parse(x.at) + (x.durationMs ?? 0)));
 
   return (
     <div className="uc-steps" data-state={head}>
-      <button
-        type="button"
-        className="uc-steps-toggle"
-        aria-expanded={open}
-        aria-controls={listId}
-        onClick={() => setOverride(!open)}
-      >
+      <button type="button" className="uc-steps-toggle" aria-expanded={open} aria-controls={listId} onClick={() => setOverride(!open)}>
         <StatusMark mark={head} label={markLabel(t, head)} />
         <span className="uc-steps-meta">{t.steps(tools.length, t.elapsed(end - start))}</span>
         <ChevronRight aria-hidden className={cx('uc-chevron', open && 'uc-chevron-open')} />
@@ -83,18 +71,16 @@ export function ToolSteps({ tools, running }: { tools: ToolView[]; running: bool
         <ul id={listId} className="uc-thread">
           {tools.map((tool, i) => {
             const mark = marks[i]!;
+            const title = tool.title ?? tool.name;
             return (
               <li key={tool.id} className="uc-step" data-status={mark}>
                 <StatusMark mark={mark} label={markLabel(t, mark)} />
-                <span className="uc-step-title" title={tool.error ?? tool.title}>
-                  {tool.title}
+                <span className="uc-step-title" title={tool.error ?? title}>
+                  {title}
                 </span>
+                <FullFile item={tool} fields={['output', 'error']} className="uc-step-file" />
                 <span className="uc-step-status">
-                  {mark === 'completed'
-                    ? tool.durationMs !== undefined && tool.durationMs >= 1000
-                      ? t.elapsed(tool.durationMs)
-                      : ''
-                    : markLabel(t, mark)}
+                  {mark === 'completed' ? (tool.durationMs !== undefined && tool.durationMs >= 1000 ? t.elapsed(tool.durationMs) : '') : markLabel(t, mark)}
                 </span>
               </li>
             );

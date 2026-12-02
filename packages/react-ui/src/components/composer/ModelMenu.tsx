@@ -1,18 +1,21 @@
-import { useSessionSettings } from '@uncage/react';
 import { ChevronDown, Sparkles } from 'lucide-react';
 import type { JSX } from 'react';
 import { useUi } from '../../context.js';
+import type { ComposerModel } from './model.js';
 import { Popover } from './Popover.js';
 
-/** Model picker (sparkle icon). Hidden when the runtime lists no models. */
-export function ModelMenu({ disabled = false }: { disabled?: boolean }): JSX.Element | null {
+const DEFAULT_ID = '__default__';
+
+/**
+ * Model picker (sparkle icon) over the models the runtime reports; "Default" clears the choice
+ * (the runtime's own default). Hidden when the runtime reports none. Changing it updates the
+ * session's settings on the hub (they apply from the next run).
+ */
+export function ModelMenu({ model: m, disabled = false }: { model: ComposerModel; disabled?: boolean }): JSX.Element | null {
   const { t } = useUi();
-  const { settings, capabilities, update, pendingForNextRun } = useSessionSettings();
-  const models = capabilities?.models ?? [];
-  if (models.length === 0) return null;
-  // No stored model: the runtime's default, shown as its `default` entry when it lists one.
-  const currentId = settings.model ?? (models.some((m) => m.id === 'default') ? 'default' : undefined);
-  const label = models.find((m) => m.id === currentId)?.label ?? settings.model ?? t.defaultOption;
+  if (m.models.length === 0) return null;
+  const current = m.model;
+  const label = current === undefined ? t.defaultOption : (m.models.find((x) => x.id === current)?.label ?? current);
   return (
     <Popover
       label={t.modelTitle}
@@ -25,16 +28,21 @@ export function ModelMenu({ disabled = false }: { disabled?: boolean }): JSX.Ele
         </>
       }
       disabled={disabled}
-      items={models.map((m) => ({
-        id: m.id,
-        label: m.label,
-        ...(m.description ? { description: m.description } : {}),
-        checked: m.id === currentId,
-      }))}
+      items={[
+        { id: DEFAULT_ID, label: t.defaultOption, description: t.defaultHint, checked: current === undefined },
+        ...m.models.map((x) => ({
+          id: x.id,
+          label: x.label,
+          ...(x.description ? { description: x.description } : {}),
+          checked: x.id === current,
+        })),
+      ]}
       onSelect={(id) => {
-        if (id !== currentId) void update({ model: id });
+        const next = id === DEFAULT_ID ? undefined : id;
+        if (next !== current) m.setModel(next ?? null);
       }}
-      {...(pendingForNextRun ? { footnote: t.appliesNextRun } : {})}
+      {...(m.active ? { footnote: t.appliesNextRun } : {})}
     />
   );
 }
+

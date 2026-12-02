@@ -1,25 +1,47 @@
-import type {
-  ContentBlock,
-  PlanEntry,
-  SessionUpdate,
-  StopReason,
-  ToolCallContent,
-  ToolCallUpdate,
-  ToolKind,
-} from '@agentclientprotocol/sdk';
-import type { ApprovalCategory, ApprovalTarget, NativeApprovalInput, RuntimeEvent } from '@uncage/protocol';
+import type { ContentBlock, PlanEntry, SessionUpdate, StopReason, ToolCallContent, ToolCallUpdate, UsageUpdate } from '@agentclientprotocol/sdk';
+import { MAX_EXTENSIONS_BYTES, type ApprovalRequest, type ErrorCode, type Extensions, type RuntimeEvent, type ToolKind } from '@uncage/protocol';
+import type { AcpToolKind } from './tiers.js';
 
-/** execute → shell, read|edit|delete|move|search → file, fetch → network, else other. */
-export function toolCategory(kind: ToolKind | null | undefined): ApprovalCategory {
+/** The MCP server name the site tools are declared under (collision-unlikely with an agent's own servers). */
+export const SITE_SERVER = 'uncage_site';
+/** How agents usually name a tool of the site server (`mcp__uncage_site__<tool>`). */
+export const SITE_TOOL_PREFIX = `mcp__${SITE_SERVER}__`;
+
+export const runFailed = (code: ErrorCode, message: string): RuntimeEvent => ({ type: 'run.ended', outcome: 'failed', error: { code, message } });
+
+/**
+ * `event` with `extensions`, or, when they are larger than `MAX_EXTENSIONS_BYTES` as JSON, a
+ * `warning` and the event without them.
+ */
+export function withExtensions(event: RuntimeEvent, extensions: Extensions | null | undefined): RuntimeEvent[] {
+  if (!extensions || Object.keys(extensions).length === 0) return [event];
+  let json: string;
+  try {
+    json = JSON.stringify(extensions);
+  } catch {
+    return [{ type: 'warning', code: 'extensions_dropped', message: `native data that is not JSON was dropped from a ${event.type} event` }, event];
+  }
+  const bytes = new TextEncoder().encode(json).length;
+  if (bytes <= MAX_EXTENSIONS_BYTES) return [{ ...event, extensions: JSON.parse(json) as Extensions }];
+  return [{ type: 'warning', code: 'extensions_dropped', message: `native data of ${bytes} bytes was dropped from a ${event.type} event` }, event];
+}
+
+/**
+ * ACP tool kind → neutral kind: `read`/`search` read; `edit`/`delete`/`move` edit; `execute`
+ * shell; `fetch` network; a site tool site; anything else other.
+ */
+export function toolKind(kind: AcpToolKind | null | undefined, site = false): ToolKind {
+  if (site) return 'site';
   switch (kind) {
-    case 'execute':
-      return 'shell';
     case 'read':
+    case 'search':
+      return 'read';
     case 'edit':
     case 'delete':
     case 'move':
-    case 'search':
-      return 'file';
+      return 'edit';
+    case 'execute':
+      return 'shell';
     case 'fetch':
       return 'network';
     default:
@@ -30,21 +52,9 @@ export function toolCategory(kind: ToolKind | null | undefined): ApprovalCategor
 /** What the mapper remembers about a tool call (approvals use it when the request omits fields). */
 export interface KnownTool {
   title: string;
-  kind?: ToolKind | null;
+  kind?: AcpToolKind | null;
   input?: unknown;
-}
-
-export interface AcpMapper {
-  update(u: SessionUpdate): RuntimeEvent[];
-  /** Closes the open message and plan step, then maps the stop reason to the terminal event(s). */
-  finish(stop: StopReason): RuntimeEvent[];
-  /** Closes the open message and plan step (e.g. before a disconnect). */
-  flush(): RuntimeEvent[];
-  /** The user declined this tool: its failure is reported as `declined`. */
-  markDeclined(toolCallId: string): void;
-  tool(toolCallId: string): KnownTool | undefined;
-  /** Starts a tool first seen in a permission request. */
-  ensureTool(call: ToolCallUpdate): RuntimeEvent[];
+  site: boolean;
 }
 
 const STOP_WARNINGS: Partial<Record<StopReason, string>> = {
@@ -86,23 +96,81 @@ export function toolOutput(content: ToolCallContent[] | null | undefined): strin
 
 const checklist = (entries: PlanEntry[]): string => entries.map((e) => `- [${e.status === 'completed' ? 'x' : ' '}] ${e.content}`).join('\n');
 
+/**
+ * The site tool a tool call is for, or undefined: its name or title is exactly
+ * `mcp__uncage_site__<tool>` for one of the run's site tools (empty when the run configured no
+ * site server), and its effective kind is unset or `other` (MCP calls are reported as `other`; a
+ * call whose input carries a command counts as `execute`, see `effectiveKind`, so a tool that only
+ * borrows a site tool's name is not it). A bare tool name is never enough: agents report
+ * native tools (Claude Code's `Monitor`, `Skill`, …) as kind `other` under their bare names, and
+ * site tool names are free strings.
+ */
+export function siteToolOf(
+  call: Pick<ToolCallUpdate, 'kind' | 'title' | 'name' | 'rawInput'>,
+  siteTools: ReadonlySet<string>,
+  known?: Pick<KnownTool, 'kind' | 'title' | 'input'>,
+): string | undefined {
+  if (siteTools.size === 0) return undefined;
+  const kind = effectiveKind(call.kind ?? known?.kind, call.rawInput !== undefined ? call.rawInput : known?.input);
+  if (kind && kind !== 'other') return undefined;
+  for (const n of [call.name, call.title, known?.title]) {
+    if (typeof n === 'string' && n.startsWith(SITE_TOOL_PREFIX) && siteTools.has(n.slice(SITE_TOOL_PREFIX.length))) return n.slice(SITE_TOOL_PREFIX.length);
+  }
+  return undefined;
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+
+/** The command a tool's input carries (`command` as a string or an argv array), if any. */
+export function commandOf(input: unknown): string | undefined {
+  const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  return Array.isArray(raw.command) ? str(raw.command.filter((x) => typeof x === 'string').join(' ')) : str(raw.command);
+}
+
+/**
+ * The ACP kind Uncage applies its rules to: the reported kind, except that an unset or `other`
+ * kind whose input carries a command counts as `execute` (Claude Code's `Monitor` runs a shell
+ * command but is reported as `other`).
+ */
+export function effectiveKind(kind: AcpToolKind | null | undefined, input: unknown): AcpToolKind | null | undefined {
+  return (!kind || kind === 'other') && commandOf(input) !== undefined ? 'execute' : kind;
+}
+
+export interface AcpMapper {
+  update(u: SessionUpdate): RuntimeEvent[];
+  /** Closes the open message and plan step, then maps the stop reason (`cancelled`: nothing more). */
+  finish(stop: StopReason): RuntimeEvent[];
+  /** Closes the open message and plan step (e.g. before a failure). */
+  flush(): RuntimeEvent[];
+  /** Uncage rejected this tool: its failure is reported as `declined`. */
+  markDeclined(toolCallId: string): void;
+  tool(toolCallId: string): KnownTool | undefined;
+  /** Starts a tool first seen in a permission request. */
+  ensureTool(call: ToolCallUpdate): RuntimeEvent[];
+  /** The last `usage_update` (for `run.ended` extensions). */
+  readonly usage: Omit<UsageUpdate, '_meta'> | undefined;
+}
+
 interface ToolState extends KnownTool {
   done: boolean;
   output?: string;
 }
 
 /**
- * ACP `session/update` → Uncage runtime events, for one turn. Thoughts, user chunks, usage, commands,
- * notices, compaction and mode/config updates are dropped; a `plan` is one synthetic `plan` step,
- * open while plan updates follow each other and closed by the next message, tool call or the end of
- * the turn (a later plan opens a new step).
+ * ACP `session/update` → runtime events, for one turn. A message opens with `message.started` at
+ * its first chunk and ends (`message.completed`) at the next non-message update or the end of the
+ * turn. A `plan` is one synthetic "Plan" step, open while plan updates follow each other. Thoughts,
+ * user chunks, commands, mode/config updates, notices and compaction are dropped; usage is kept for
+ * `run.ended`. A chunk's or tool call's `_meta` goes into the event's `extensions`.
  */
-export function createAcpMapper(newId: () => string): AcpMapper {
+export function createAcpMapper(o: { newId: () => string; siteTools?: ReadonlySet<string> }): AcpMapper {
+  const siteTools = o.siteTools ?? new Set<string>();
   let message: { id: string; native?: string; text: string } | undefined;
   const usedMessageIds = new Set<string>();
   const tools = new Map<string, ToolState>();
   const declined = new Set<string>();
   let plan: { id: string; open: boolean; output: string } | undefined;
+  let usage: Omit<UsageUpdate, '_meta'> | undefined;
 
   const closeMessage = (): RuntimeEvent[] => {
     if (!message) return [];
@@ -120,18 +188,20 @@ export function createAcpMapper(newId: () => string): AcpMapper {
   const close = (): RuntimeEvent[] => [...closeMessage(), ...closePlan()];
 
   function startTool(u: ToolCallUpdate): RuntimeEvent[] {
-    const state: ToolState = { title: u.title ?? 'Tool', kind: u.kind, input: u.rawInput, done: false };
+    const title = u.title || u.name || 'Tool';
+    const siteTool = siteToolOf(u, siteTools);
+    const kind = siteTool === undefined ? effectiveKind(u.kind, u.rawInput) : u.kind;
+    const state: ToolState = { title, kind, input: u.rawInput, site: siteTool !== undefined, done: false };
     tools.set(u.toolCallId, state);
-    return [
-      {
-        type: 'tool.started',
-        toolId: u.toolCallId,
-        name: u.name ?? u.kind ?? 'tool',
-        title: state.title,
-        category: toolCategory(u.kind),
-        ...(u.rawInput !== undefined ? { input: u.rawInput } : {}),
-      },
-    ];
+    const started: RuntimeEvent = {
+      type: 'tool.started',
+      toolId: u.toolCallId,
+      name: siteTool ?? title,
+      kind: toolKind(kind, siteTool !== undefined),
+      title,
+      ...(u.rawInput !== undefined && u.rawInput !== null && { input: u.rawInput }),
+    };
+    return withExtensions(started, u._meta);
   }
 
   function updateTool(u: ToolCallUpdate): RuntimeEvent[] {
@@ -144,7 +214,7 @@ export function createAcpMapper(newId: () => string): AcpMapper {
     if (output !== undefined) state.output = output;
     if (u.status === 'completed') {
       state.done = true;
-      return [{ type: 'tool.completed', toolId: u.toolCallId, ...(state.output !== undefined ? { output: state.output } : {}) }];
+      return [{ type: 'tool.completed', toolId: u.toolCallId, ...(state.output !== undefined && { output: state.output }) }];
     }
     if (u.status === 'failed') {
       state.done = true;
@@ -154,11 +224,11 @@ export function createAcpMapper(newId: () => string): AcpMapper {
           type: 'tool.failed',
           toolId: u.toolCallId,
           error: state.output ?? (isDeclined ? 'Declined' : 'Tool failed'),
-          ...(isDeclined ? { declined: true } : {}),
+          ...(isDeclined && { declined: true }),
         },
       ];
     }
-    return output !== undefined ? [{ type: 'tool.updated', toolId: u.toolCallId, output }] : [];
+    return output !== undefined ? [{ type: 'tool.updated', toolId: u.toolCallId, output, replace: true }] : [];
   }
 
   /** A tool call or update: starts the tool when unknown, then applies the rest as an update. */
@@ -170,6 +240,9 @@ export function createAcpMapper(newId: () => string): AcpMapper {
   }
 
   return {
+    get usage() {
+      return usage;
+    },
     update(u) {
       switch (u.sessionUpdate) {
         case 'agent_message_chunk': {
@@ -178,13 +251,13 @@ export function createAcpMapper(newId: () => string): AcpMapper {
           const native = u.messageId ?? undefined;
           if (message && native !== undefined && message.native !== native) events.push(...closeMessage());
           if (!message) {
-            const id = native !== undefined && !usedMessageIds.has(native) ? native : newId();
+            const id = native !== undefined && !usedMessageIds.has(native) ? native : o.newId();
             usedMessageIds.add(id);
             message = { id, native, text: '' };
             events.push({ type: 'message.started', messageId: id });
           }
           message.text += u.content.text;
-          events.push({ type: 'message.delta', messageId: message.id, text: u.content.text });
+          events.push(...withExtensions({ type: 'message.delta', messageId: message.id, text: u.content.text }, u._meta));
           return events;
         }
         case 'tool_call':
@@ -194,22 +267,26 @@ export function createAcpMapper(newId: () => string): AcpMapper {
           const output = checklist(u.entries);
           if (!plan?.open) {
             // A plan revised after its step closed starts a new step: a step never completes twice.
-            plan = { id: `plan_${newId()}`, open: true, output };
-            return [...closeMessage(), { type: 'tool.started', toolId: plan.id, name: 'plan', title: 'Plan', category: 'other' }];
+            plan = { id: `plan_${o.newId()}`, open: true, output };
+            return [...closeMessage(), { type: 'tool.started', toolId: plan.id, name: 'Plan', kind: 'other', title: 'Plan' }];
           }
           plan.output = output;
-          return [...closeMessage(), { type: 'tool.updated', toolId: plan.id, output }];
+          return [...closeMessage(), { type: 'tool.updated', toolId: plan.id, output, replace: true }];
         }
+        case 'usage_update':
+          usage = { used: u.used, size: u.size, ...(u.cost != null && { cost: u.cost }) };
+          return [];
         default:
+          // agent_thought_chunk, user_message_chunk, available_commands_update, current_mode_update, …
           return [];
       }
     },
     finish(stop) {
       const events = close();
-      if (stop === 'cancelled') return [...events, { type: 'run.interrupted', reason: 'aborted' }];
+      if (stop === 'cancelled') return events;
       const warning = STOP_WARNINGS[stop];
       if (warning) events.push({ type: 'warning', code: `acp_${stop}`, message: warning });
-      return [...events, { type: 'run.completed' }];
+      return [...events, ...withExtensions({ type: 'run.ended', outcome: 'completed' }, usage && { usage })];
     },
     flush: close,
     markDeclined(id) {
@@ -217,7 +294,7 @@ export function createAcpMapper(newId: () => string): AcpMapper {
     },
     tool(id) {
       const t = tools.get(id);
-      return t && { title: t.title, kind: t.kind, input: t.input };
+      return t && { title: t.title, kind: t.kind, input: t.input, site: t.site };
     },
     ensureTool(call) {
       if (tools.has(call.toolCallId)) return [];
@@ -226,39 +303,27 @@ export function createAcpMapper(newId: () => string): AcpMapper {
   };
 }
 
-const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
-
-function targetOf(category: ApprovalCategory, call: ToolCallUpdate, input: unknown, cwd: string): ApprovalTarget {
-  const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
-  const target: ApprovalTarget = {};
-  const command = Array.isArray(raw.command) ? raw.command.filter((x) => typeof x === 'string').join(' ') : str(raw.command);
-  if (command) {
-    target.command = command;
-    target.cwd = str(raw.cwd) ?? cwd;
-  }
-  const path = call.locations?.[0]?.path ?? str(raw.path) ?? str(raw.file_path) ?? str(raw.filePath);
-  if (path && category !== 'shell') target.path = path;
-  const url = str(raw.url);
-  if (url) {
-    try {
-      target.host = new URL(url).host;
-    } catch {
-      // Not a URL: no host.
-    }
-  }
-  return target;
-}
-
-/** The approval card for a `session/request_permission` tool call (allow once / deny only). */
-export function approvalInput(call: ToolCallUpdate, known: KnownTool | undefined, cwd: string): NativeApprovalInput {
-  const kind = call.kind ?? known?.kind;
-  const category = toolCategory(kind);
+/**
+ * The approval the host is asked for a `session/request_permission` tool call: the title, and
+ * whatever command, path or URL the agent sent (an opaque `other` tool with a command is shown and
+ * ruled on as a shell command).
+ */
+export function approvalRequest(call: ToolCallUpdate, known: KnownTool | undefined): ApprovalRequest {
   const input = call.rawInput !== undefined ? call.rawInput : known?.input;
+  const acpKind = call.kind ?? known?.kind;
+  const kind = toolKind(effectiveKind(acpKind, input));
+  const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const command = commandOf(input);
+  const path = call.locations?.[0]?.path ?? str(raw.path) ?? str(raw.file_path) ?? str(raw.filePath) ?? str(raw.notebook_path);
+  const url = str(raw.url);
+  const description = str(raw.description);
   return {
     toolId: call.toolCallId,
-    category,
-    title: call.title ?? known?.title ?? 'Tool',
-    availableDecisions: ['allow_once', 'deny'],
-    target: targetOf(category, call, input, cwd),
+    kind,
+    title: call.title || known?.title || call.name || 'Tool',
+    ...(command !== undefined && { command }),
+    ...(path !== undefined && kind !== 'shell' && { path }),
+    ...((url ?? description) !== undefined && { description: url ?? description }),
+    ...((acpKind || call.name) && { extensions: { ...(acpKind && { acpKind }), ...(call.name && { name: call.name }) } }),
   };
 }

@@ -1,14 +1,19 @@
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { posix } from 'node:path';
-import { assertDefinitionValues, probeNode } from './spec.js';
+import { assertDefinitionValues, instanceId, sameSpec, serviceNames, unitEnv } from './spec.js';
 import type { AgentService, ServiceDeps, ServiceSpec, ServiceStatus } from './types.js';
 
 export const SYSTEMD_UNIT = 'uncage-agent.service';
 
-/** `$XDG_CONFIG_HOME/systemd/user/uncage-agent.service`, else `~/.config/systemd/user/…` (systemd.unit(5)). */
-export function systemdUnitPath(home: string, env: NodeJS.ProcessEnv): string {
-  const base = env.XDG_CONFIG_HOME && posix.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : posix.join(home, '.config');
-  return posix.join(base, 'systemd', 'user', SYSTEMD_UNIT);
+/**
+ * `$XDG_CONFIG_HOME/systemd/user/<unit>`, else `~/.config/systemd/user/<unit>` (systemd.unit(5)): the
+ * user manager only reads units from there, so a custom `UNCAGE_HOME` install puts its suffixed
+ * unit (`uncage-agent-<id>.service`) there too.
+ */
+export function systemdUnitPath(osHome: string, env: NodeJS.ProcessEnv, unit: string = SYSTEMD_UNIT): string {
+  const base = env.XDG_CONFIG_HOME && posix.isAbsolute(env.XDG_CONFIG_HOME) ? env.XDG_CONFIG_HOME : posix.join(osHome, '.config');
+  return posix.join(base, 'systemd', 'user', unit);
 }
 
 /** `%` starts a specifier in every unit setting: `%%` is a literal percent. */
@@ -48,22 +53,25 @@ function words(line: string, exec: boolean): string[] {
 }
 
 /**
- * The user unit: `ExecStart="<node>" "<bin.js>" "agent"`, restarted on failure after 10 s (a clean
- * exit — no websites — stays stopped), logs appended to `<logsDir>/agent(.err).log`, started with the
- * user manager (`WantedBy=default.target`).
+ * The user unit: `ExecStart="<node>" "<bin.js>" "agent" "--foreground"`, restarted on failure after
+ * 10 s (a clean exit stays stopped), logs appended to `<logsDir>/agent(.err).log`, started with the
+ * user manager (`WantedBy=default.target`). `Environment=` holds only PATH, HOME and UNCAGE_HOME.
  */
 export function systemdUnit(spec: ServiceSpec): string {
   assertDefinitionValues(spec, 'systemd');
   const exec = [spec.nodePath, spec.cliEntry, ...spec.args].map((a) => quote(a, true)).join(' ');
-  return `# Written by "uncage agent install". Remove with "uncage agent uninstall".
+  const env = unitEnv(spec)
+    .map(([k, v]) => quote(`${k}=${v}`, false))
+    .join(' ');
+  return `# Written by "uncage service install". Remove with "uncage service uninstall".
 [Unit]
-Description=Uncage agent (Connected Mode)
+Description=Uncage agent
 
 [Service]
 Type=simple
 ExecStart=${exec}
 WorkingDirectory=${spec_(spec.workingDir)}
-Environment=${quote(`PATH=${spec.env.PATH}`, false)} ${quote(`HOME=${spec.env.HOME}`, false)}
+Environment=${env}
 Restart=on-failure
 RestartSec=10
 StandardOutput=append:${spec_(posix.join(spec.logsDir, 'agent.log'))}
@@ -76,10 +84,7 @@ WantedBy=default.target
 
 /** Reads a spec back from a unit written by `systemdUnit` (null when it is not one). */
 export function parseSystemdUnit(text: string): ServiceSpec | null {
-  const get = (key: string): string | undefined => {
-    const m = new RegExp(`^${key}=(.*)$`, 'm').exec(text);
-    return m?.[1];
-  };
+  const get = (key: string): string | undefined => new RegExp(`^${key}=(.*)$`, 'm').exec(text)?.[1];
   const execStart = get('ExecStart');
   const out = get('StandardOutput');
   const workingDir = get('WorkingDirectory');
@@ -95,17 +100,11 @@ export function parseSystemdUnit(text: string): ServiceSpec | null {
     nodePath: argv[0]!,
     cliEntry: argv[1]!,
     args: argv.slice(2),
-    env: { PATH: env.PATH ?? '', HOME: env.HOME ?? '' },
+    env,
     workingDir: unspec(workingDir),
     logsDir: posix.dirname(unspec(out.slice('append:'.length))),
   };
 }
-
-const exists = (p: string): Promise<boolean> =>
-  stat(p).then(
-    () => true,
-    () => false,
-  );
 
 /** `loginctl show-user <user> -p Linger` → true / false; null when loginctl cannot tell. */
 export async function lingerEnabled(d: Pick<ServiceDeps, 'exec' | 'env' | 'username'>): Promise<boolean | null> {
@@ -122,65 +121,72 @@ export async function lingerEnabled(d: Pick<ServiceDeps, 'exec' | 'env' | 'usern
 
 /** Linux: a systemd user unit, `systemctl --user`. */
 export function systemdService(d: ServiceDeps): AgentService {
-  const path = systemdUnitPath(d.home, d.env);
+  const unit = serviceNames(instanceId(d.env, d.osHome)).systemdUnit;
+  const path = systemdUnitPath(d.osHome ?? homedir(), d.env, unit);
   const ctl = (...args: string[]) => d.exec('systemctl', ['--user', ...args]);
+  const read = () => readFile(path, 'utf8').catch(() => null);
   return {
     kind: 'systemd',
-    /** Writes the unit, `daemon-reload`, `enable --now`; a re-install also restarts a running agent. */
+    name: unit,
     async install(spec) {
-      const reinstall = await exists(path);
+      const text = await read();
+      const previous = text === null ? null : parseSystemdUnit(text);
+      if (sameSpec(previous, spec)) {
+        await ctl('enable', '--now', unit);
+        return { unitPath: path, change: 'unchanged', notes: [] };
+      }
+      const unitText = systemdUnit(spec);
       await mkdir(posix.dirname(path), { recursive: true });
       await mkdir(spec.logsDir, { recursive: true, mode: 0o700 });
-      await writeFile(path, systemdUnit(spec), { mode: 0o644 });
+      await writeFile(path, unitText, { mode: 0o644 });
       await ctl('daemon-reload');
-      await ctl('enable', '--now', SYSTEMD_UNIT);
-      if (reinstall) await ctl('restart', SYSTEMD_UNIT);
+      await ctl('enable', '--now', unit);
+      // A running agent from the old unit is replaced by one from the new unit.
+      if (text !== null) await ctl('restart', unit);
       const notes: string[] = [];
       if ((await lingerEnabled(d)) === false) {
         const user = d.username ?? d.env.USER ?? '$USER';
         notes.push(`The agent stops when you log out. To keep it running: loginctl enable-linger ${user}`);
       }
-      return { definitionPath: path, notes };
+      return { unitPath: path, change: text === null ? 'installed' : 'replaced', notes };
     },
-    /** `disable --now`, removes the unit, `daemon-reload`. Config and data stay. */
     async uninstall() {
-      if (!(await exists(path))) return { removed: false };
-      await ctl('disable', '--now', SYSTEMD_UNIT).catch(() => undefined);
+      if ((await read()) === null) return { removed: false };
+      await ctl('disable', '--now', unit).catch(() => undefined);
       await rm(path, { force: true });
       await ctl('daemon-reload').catch(() => undefined);
       return { removed: true };
     },
+    async start() {
+      if ((await read()) === null) return false;
+      await ctl('start', unit);
+      return true;
+    },
+    async stop() {
+      if ((await read()) === null) return false;
+      await ctl('stop', unit);
+      return true;
+    },
     async restart() {
-      if (!(await exists(path))) return false;
-      try {
-        await ctl('restart', SYSTEMD_UNIT);
-        return true;
-      } catch {
-        return false;
-      }
+      if ((await read()) === null) return false;
+      await ctl('restart', unit);
+      return true;
     },
     async status(): Promise<ServiceStatus> {
-      const text = await readFile(path, 'utf8').catch(() => null);
-      const spec = text === null ? null : parseSystemdUnit(text);
-      let running = false;
-      let detail: string | undefined;
-      if (text !== null) {
-        const state = await ctl('is-active', SYSTEMD_UNIT).then(
-          (r) => r.stdout.trim(),
-          (e: { stdout?: string }) => (e.stdout ?? '').trim() || 'unknown',
-        );
-        running = state === 'active';
-        if (!running) detail = state;
-      }
-      const node = spec ? await probeNode(d.exec, spec.nodePath) : { nodeExists: null, nodeVersion: null };
+      const text = await read();
+      if (text === null) return { kind: 'systemd', installed: false, running: false, pid: null, unitPath: null, spec: null };
+      const { stdout } = await ctl('show', unit, '-p', 'ActiveState', '-p', 'MainPID').catch((e: { stdout?: string }) => ({ stdout: e.stdout ?? '' }));
+      const state = /^ActiveState=(.*)$/m.exec(stdout)?.[1]?.trim() ?? 'unknown';
+      const pid = Number(/^MainPID=(\d+)$/m.exec(stdout)?.[1] ?? 0);
+      const running = state === 'active';
       return {
         kind: 'systemd',
-        installed: text !== null,
+        installed: true,
         running,
-        spec,
-        ...node,
-        definitionPath: text === null ? null : path,
-        ...(detail ? { detail } : {}),
+        pid: running && pid > 0 ? pid : null,
+        unitPath: path,
+        spec: parseSystemdUnit(text),
+        ...(!running && { detail: state }),
       };
     },
   };

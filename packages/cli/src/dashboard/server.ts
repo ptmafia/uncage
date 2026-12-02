@@ -1,69 +1,21 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { openUrlCommand, type ExecFn } from '@uncage/agent';
-import type { AcpRegistry, Which } from '@uncage/runtime-acp';
-import { detectLocale, type DialogLocale } from '../confirm-dialog.js';
-import type { AgentService } from '../service/index.js';
-import { ActionError, dashboardData, disconnectSite, setRuntime, type DashboardDeps } from './actions.js';
+import type { CliContext } from '../context.js';
+import { CliError, errorMessage } from '../output.js';
+import type { CommandDeps } from '../commands/shared.js';
+import { acceptPending, ActionError, dashboardRuntimes, dashboardState, pendingView, revokeFromPage } from './actions.js';
 import { dashboardPage } from './page.js';
 
-export const DASHBOARD_HELP = `uncage dashboard - a local page for this computer's connected websites
+/** The largest JSON body an action takes. */
+export const MAX_BODY_BYTES = 16 * 1024;
 
-Usage:
-  uncage dashboard [--no-browser]
-
-Opens a page (only on this computer, at 127.0.0.1) that shows every connected website with its
-domain, machine id, status and recent activity, lets you disconnect a website (like
-"uncage sites remove") and turn ACP agents on or off (like "uncage runtimes enable|disable").
-The link works once (it carries a one-time secret after "#", traded for a session in that browser
-tab); the page stops when you close it or after 30 minutes idle. Run it again for a new link.
-
-Options:
-  --no-browser   Print the link instead of opening a browser.
-  -h, --help     Show this help.`;
-
-export interface StartDashboardDeps {
-  home: string;
-  exec: ExecFn;
-  /** Open the browser (default true). */
-  open?: boolean;
-  /** Stop after this long without a request (default 30 min). */
-  idleMs?: number;
-  /** Stop this long after the page closed (`/api/bye`) unless it comes back (a reload). Default 10 s. */
-  graceMs?: number;
-  platform?: NodeJS.Platform;
-  /** The background agent, restarted after changes (null: none). Default null. */
-  service?: AgentService | null;
-  fetch?: typeof fetch;
-  locale?: DialogLocale;
-  registry?: AcpRegistry;
-  which?: Which;
-}
-
-export interface Dashboard {
-  /** `http://127.0.0.1:<port>/#t=<token>`: the one link that opens the page (the token is never sent in a request line). */
+export type Dashboard = {
+  /** `http://127.0.0.1:<port>/?k=<token>`: the only way in. */
   url: string;
-  /** Resolves once the server stopped (idle, page closed, or `close()`). */
-  closed: Promise<void>;
+  port: number;
   close(): Promise<void>;
-}
-
-const sameSecret = (a: string | undefined, b: string): boolean => {
-  if (a === undefined) return false;
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
 };
-
-/** A path segment; a malformed escape is a bad request (400), not a server error. */
-function decode(segment: string): string {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    throw new ActionError(400, 'bad_request', 'Malformed path.');
-  }
-}
 
 const SECURITY_HEADERS = {
   'cache-control': 'no-store',
@@ -74,132 +26,148 @@ const SECURITY_HEADERS = {
   'cross-origin-resource-policy': 'same-origin',
 } as const;
 
+const sameSecret = (a: string | null, b: string): boolean => {
+  if (a === null) return false;
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+
+/** A path segment; a malformed escape is a bad request, not a server error. */
+function decode(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    throw new ActionError(400, 'bad_request', 'Malformed path.');
+  }
+}
+
+/** The request's JSON object body: `content-type: application/json`, at most `MAX_BODY_BYTES`. */
+async function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const type = (req.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+  if (type !== 'application/json') {
+    req.resume();
+    throw new ActionError(415, 'bad_request', 'Send a JSON body (content-type: application/json).');
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req as AsyncIterable<Buffer>) {
+    size += c.length;
+    if (size > MAX_BODY_BYTES) throw new ActionError(413, 'bad_request', 'The request body is too large.');
+    chunks.push(c);
+  }
+  let v: unknown;
+  try {
+    v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new ActionError(400, 'bad_request', 'The request body is not JSON.');
+  }
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new ActionError(400, 'bad_request', 'The request body must be a JSON object.');
+  return v as Record<string, unknown>;
+}
+
 /**
- * `uncage dashboard`: a page on 127.0.0.1 (random port). Every request must carry `Host:
- * 127.0.0.1:<port>` (DNS rebinding) and no foreign `Origin`. No cookies (they ignore ports, so any
- * other 127.0.0.1 server could collect one). The link's 32-byte token sits in the URL fragment,
- * which browsers never send: `GET /` serves a page with no secret, whose script trades the token
- * once (`POST /api/session`, header `x-uncage-link`, this page's own `Origin`) for an API token it
- * keeps in `sessionStorage` (per origin, so per port). Every other `/api/*` needs that token in
- * `x-uncage-dashboard`; state changes are POSTs that also carry this page's own `Origin`. No CORS
- * headers, ever.
+ * `uncage dashboard`'s server on `127.0.0.1:<port>` (0: a free port). Every request, the page and
+ * the API alike, must carry `?k=<token>` (32 random bytes; else 401) and `Host: 127.0.0.1:<port>`
+ * (DNS rebinding; else 421). A foreign `Origin` gets 403 on any request; a state change is a POST
+ * with this page's own `Origin` (a missing one is refused too) and a JSON body. No cookies, no CORS.
+ * The page script runs under a per-response CSP nonce; it has no inline event handlers.
  */
-export async function startDashboard(d: StartDashboardDeps): Promise<Dashboard> {
-  /** The link's one-time token: void once traded for a session. */
-  let token: string | null = randomBytes(32).toString('base64url');
-  const linkToken = token;
-  /** The session's API token (header `x-uncage-dashboard`), once the link was traded. */
-  let api: string | null = null;
-  const locale = d.locale ?? detectLocale(process.env);
-  const deps: DashboardDeps = {
-    home: d.home,
-    service: d.service ?? null,
-    fetch: d.fetch ?? fetch,
-    ...(d.registry ? { registry: d.registry } : {}),
-    ...(d.which ? { which: d.which } : {}),
-  };
-  const idleMs = d.idleMs ?? 1_800_000;
-  const graceMs = d.graceMs ?? 10_000;
+export async function startDashboard(o: { ctx: CliContext; deps: CommandDeps; port?: number }): Promise<Dashboard> {
+  const token = randomBytes(32).toString('base64url');
+  const { ctx, deps } = o;
   let host = '';
   let self = '';
 
-  let resolveClosed!: () => void;
-  const closed = new Promise<void>((r) => (resolveClosed = r));
-  let timer: NodeJS.Timeout | undefined;
-  const arm = (ms: number) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => void close(), ms);
-    timer.unref();
-  };
-
   const send = (res: ServerResponse, status: number, body: string, headers: Record<string, string> = {}) => {
-    res.writeHead(status, { ...SECURITY_HEADERS, 'content-length': Buffer.byteLength(body), ...headers });
+    res.writeHead(status, { ...SECURITY_HEADERS, 'content-length': String(Buffer.byteLength(body)), ...headers });
     res.end(body);
   };
+  const text = (res: ServerResponse, status: number, body: string) => send(res, status, body, { 'content-type': 'text/plain; charset=utf-8' });
   const json = (res: ServerResponse, status: number, v: unknown) => send(res, status, JSON.stringify(v), { 'content-type': 'application/json; charset=utf-8' });
-  const deny = (res: ServerResponse) => send(res, 403, 'Forbidden', { 'content-type': 'text/plain; charset=utf-8' });
-  const header = (req: IncomingMessage, name: string): string | undefined => {
-    const v = req.headers[name];
-    return typeof v === 'string' ? v : undefined;
-  };
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    // DNS rebinding: a page on evil.com resolving to 127.0.0.1 sends its own Host.
-    if (req.headers.host !== host) return deny(res);
-    // Another origin (a web page, even another localhost port) never gets anything.
-    const origin = req.headers.origin;
-    if (origin !== undefined && origin !== self) return deny(res);
+    // DNS rebinding: a page on evil.example resolving to 127.0.0.1 sends its own Host.
+    if (req.headers.host !== host) {
+      req.resume();
+      return text(res, 421, 'Misdirected request');
+    }
     const url = new URL(req.url ?? '/', self);
+    if (!sameSecret(url.searchParams.get('k'), token)) {
+      req.resume();
+      return text(res, 401, 'This page needs the link "uncage dashboard" printed. Run it again for a new one.');
+    }
+    // Another origin (a web page, even another 127.0.0.1 port) never gets anything.
+    const origin = req.headers.origin;
+    if (origin !== undefined && origin !== self) {
+      req.resume();
+      return text(res, 403, 'Forbidden');
+    }
     const method = req.method ?? 'GET';
-
-    // The page itself holds no secret: anyone who can reach it learns nothing.
-    if (method === 'GET' && url.pathname === '/') {
-      const nonce = randomBytes(16).toString('base64');
-      return send(res, 200, dashboardPage(locale, nonce), {
-        'content-type': 'text/html; charset=utf-8',
-        'content-security-policy': `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
-      });
+    if (method === 'GET' || method === 'HEAD') {
+      req.resume();
+      if (url.pathname === '/') {
+        const nonce = randomBytes(16).toString('base64');
+        return send(res, 200, dashboardPage(nonce), {
+          'content-type': 'text/html; charset=utf-8',
+          'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+        });
+      }
+      if (url.pathname === '/api/state') return json(res, 200, await dashboardState(ctx, deps));
+      if (url.pathname === '/api/runtimes') return json(res, 200, { runtimes: await dashboardRuntimes(ctx, deps) });
+      const pending = /^\/api\/sites\/([^/]+)\/pending$/.exec(url.pathname);
+      if (pending) return json(res, 200, await pendingView(ctx, deps, decode(pending[1]!)));
+      return json(res, 404, { error: { code: 'not_found', message: 'Not found.' } });
     }
-    if (!url.pathname.startsWith('/api/')) return send(res, 404, 'Not found', { 'content-type': 'text/plain; charset=utf-8' });
-
-    // One time: the link's token (from the fragment, read by the page script) becomes the API token.
-    if (url.pathname === '/api/session') {
-      if (method !== 'POST' || origin !== self || token === null || !sameSecret(header(req, 'x-uncage-link'), token)) return deny(res);
-      token = null;
-      api = randomBytes(32).toString('base64url');
-      arm(idleMs);
-      return json(res, 200, { apiToken: api });
+    if (method !== 'POST') {
+      req.resume();
+      return send(res, 405, 'Method not allowed', { 'content-type': 'text/plain; charset=utf-8', allow: 'GET, POST' });
     }
-    if (api === null || !sameSecret(header(req, 'x-uncage-dashboard'), api)) return deny(res);
-    arm(idleMs);
-
-    if (method === 'GET' && url.pathname === '/api/sites') return json(res, 200, await dashboardData(deps));
-    if (method !== 'POST') return send(res, 404, 'Not found', { 'content-type': 'text/plain; charset=utf-8' });
-
-    // State changes: the API token (checked above) and this page's own Origin, never a missing one.
-    if (origin !== self) return deny(res);
-    if (url.pathname === '/api/bye') {
-      arm(graceMs);
-      return send(res, 204, '');
+    // State changes: this page's own Origin, never a missing one, and a JSON body (no form post can send one).
+    if (origin !== self) {
+      req.resume();
+      return text(res, 403, 'Forbidden');
     }
-    const site = /^\/api\/sites\/([^/]+)\/disconnect$/.exec(url.pathname);
-    if (site) return json(res, 200, await disconnectSite(deps, decode(site[1]!)));
-    const rt = /^\/api\/runtimes\/([^/]+)\/(enable|disable)$/.exec(url.pathname);
-    if (rt) return json(res, 200, await setRuntime(deps, decode(rt[1]!), rt[2] === 'enable'));
-    return json(res, 404, { error: { code: 'not_found', message: 'Not found.' } });
+    const action = /^\/api\/sites\/([^/]+)\/(accept|revoke)$/.exec(url.pathname);
+    if (!action) {
+      req.resume();
+      return json(res, 404, { error: { code: 'not_found', message: 'Not found.' } });
+    }
+    const body = await jsonBody(req);
+    const key = decode(action[1]!);
+    if (action[2] === 'accept') return json(res, 200, await acceptPending(ctx, deps, key, body));
+    return json(res, 200, await revokeFromPage(ctx, deps, key, body));
   }
 
   const server = createServer((req, res) => {
-    // Bodies are never needed; drain whatever is sent.
-    req.resume();
     handle(req, res).catch((e: unknown) => {
-      if (res.headersSent) return res.destroy();
-      if (e instanceof ActionError) json(res, e.status, { error: { code: e.code, message: e.message } });
-      else json(res, 500, { error: { code: 'internal', message: e instanceof Error ? e.message : String(e) } });
+      if (res.headersSent) return void res.destroy();
+      if (e instanceof ActionError) return json(res, e.status, { error: { code: e.code, message: e.message } });
+      if (e instanceof CliError) return json(res, 500, { error: { code: e.code, message: e.message } });
+      json(res, 500, { error: { code: 'internal', message: errorMessage(e) } });
     });
   });
   await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve());
+    server.once('error', (e: NodeJS.ErrnoException) => {
+      if (e.code === 'EADDRINUSE') reject(new CliError('port_in_use', `Port ${o.port} on 127.0.0.1 is in use. Pick another with --port <n>, or leave it out for a free one.`));
+      else reject(e);
+    });
+    server.listen(o.port ?? 0, '127.0.0.1', () => resolve());
   });
   const port = (server.address() as AddressInfo).port;
   host = `127.0.0.1:${port}`;
   self = `http://${host}`;
-  arm(idleMs);
 
   let closing: Promise<void> | undefined;
-  function close(): Promise<void> {
-    closing ??= new Promise<void>((resolve) => {
-      clearTimeout(timer);
-      server.close(() => resolve());
-      server.closeAllConnections();
-    }).then(resolveClosed);
-    return closing;
-  }
-
-  const url = `${self}/#t=${linkToken}`;
-  if (d.open !== false) {
-    await d.exec(...openUrlCommand(url, d.platform ?? process.platform)).catch(() => undefined);
-  }
-  return { url, closed, close };
+  return {
+    url: `${self}/?k=${token}`,
+    port,
+    close() {
+      closing ??= new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      return closing;
+    },
+  };
 }

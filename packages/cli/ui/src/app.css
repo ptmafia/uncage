@@ -1,0 +1,11 @@
+/* The page chrome around the Uncage components (they style themselves with --uncage-* vars). */
+html, body, #root { height: 100%; margin: 0; }
+.ul-shell { display: flex; flex-direction: column; height: 100%; background: var(--uncage-canvas); }
+.ul-bar {
+  display: flex; align-items: center; gap: 12px; padding: 0 16px; height: 44px; flex: none;
+  border-bottom: 1px solid var(--uncage-border-soft); background: var(--uncage-surface);
+  font: 14px/1 system-ui, sans-serif; color: var(--uncage-ink-2);
+}
+.ul-brand { font-weight: 600; color: var(--uncage-ink); }
+.ul-mode { color: var(--uncage-ink-3); }
+.ul-main { flex: 1; min-height: 0; }

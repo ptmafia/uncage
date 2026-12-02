@@ -1,6 +1,6 @@
 /**
  * stdio MCP ↔ the run's loopback Streamable-HTTP site server, for ACP agents without HTTP MCP.
- * Usage: node mcp-stdio-bridge.js <url>, with the bearer token in UNCAGE_MCP_TOKEN.
+ * Usage: node mcp-stdio-bridge.js <url>, with the bearer token in UNCAGE_SITE_MCP_TOKEN (never in argv).
  * Messages are proxied unchanged in both directions.
  */
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -8,9 +8,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 
 const url = process.argv[2];
-const token = process.env.UNCAGE_MCP_TOKEN;
+const token = process.env.UNCAGE_SITE_MCP_TOKEN;
 if (!url || !token) {
-  process.stderr.write('usage: UNCAGE_MCP_TOKEN=<token> mcp-stdio-bridge <url>\n');
+  process.stderr.write('usage: UNCAGE_SITE_MCP_TOKEN=<token> mcp-stdio-bridge <url>\n');
   process.exit(2);
 }
 

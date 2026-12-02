@@ -1,23 +1,23 @@
-import { ATTACHMENT_LIMITS, type RuntimeCapabilities } from '@uncage/protocol';
 import { Plus } from 'lucide-react';
 import { useRef, type JSX } from 'react';
 import { useUi } from '../../context.js';
 
-/** The `accept` list for the runtime's attachment kinds, e.g. `.png,.jpg,…,.pdf`. */
-export function acceptList(caps: RuntimeCapabilities['attachments'] | undefined): string {
-  if (!caps) return '';
-  const exts = [...(caps.images ? ATTACHMENT_LIMITS.imageExt : []), ...(caps.files ? ATTACHMENT_LIMITS.fileExt : [])];
-  return exts.map((e) => `.${e}`).join(',');
-}
-
-/** "+" button opening the file picker (multiple files, filtered to what the runtime accepts). */
+/**
+ * "+" button opening the file picker (multiple files; `accept` narrows it, e.g. `image/*` for an
+ * image-only runtime). Disabled with `reason` (shown as its tooltip and accessible description)
+ * when the runtime takes no attachments.
+ */
 export function AttachButton({
   accept,
   disabled = false,
+  reason,
+  reasonId,
   onFiles,
 }: {
   accept: string;
   disabled?: boolean;
+  reason?: string;
+  reasonId?: string;
   onFiles(files: File[]): void;
 }): JSX.Element {
   const { t } = useUi();
@@ -28,12 +28,18 @@ export function AttachButton({
         type="button"
         className="uc-btn uc-btn-ghost uc-tool uc-tool-icon"
         aria-label={t.attach}
-        title={t.attach}
+        title={reason ?? t.attach}
         disabled={disabled}
+        {...(reason && reasonId ? { 'aria-describedby': reasonId } : {})}
         onClick={() => input.current?.click()}
       >
         <Plus aria-hidden />
       </button>
+      {reason && reasonId && (
+        <span id={reasonId} className="uc-sr-only">
+          {reason}
+        </span>
+      )}
       <input
         ref={input}
         type="file"

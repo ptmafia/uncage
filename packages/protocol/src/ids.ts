@@ -1,11 +1,8 @@
-export type IdPrefix = 'ses' | 'run' | 'apr' | 'msg' | 'tool' | 'req';
+import { z } from 'zod';
 
-export const newId = (prefix: IdPrefix): string => `${prefix}_${globalThis.crypto.randomUUID().replaceAll('-', '')}`;
-
-export const formatEventId = (sequence: number): string =>
-  `evt_${String(sequence).padStart(10, '0')}`;
-
-export const parseEventId = (eventId: string): number | null => {
-  const match = /^evt_(\d{10})$/.exec(eventId);
-  return match?.[1] === undefined ? null : Number(match[1]);
-};
+/**
+ * An id the hub hands the agent (session, run, approval, tool call, file): letters, digits, `_` and `-`,
+ * 1–128 characters. The agent may use ids in names and paths, so nothing else is accepted.
+ */
+export const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+export const IdSchema = z.string().regex(ID_PATTERN);

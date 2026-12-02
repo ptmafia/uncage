@@ -1,156 +1,106 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import type { ExecFn } from '@uncage/agent';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { agentService, detectServiceKind } from './index.js';
-import { lingerEnabled, parseSystemdUnit, SYSTEMD_UNIT, systemdService, systemdUnit, systemdUnitPath } from './systemd.js';
-import type { ServiceSpec } from './types.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { serviceSpec } from './spec.js';
+import { parseSystemdUnit, systemdService, systemdUnit, systemdUnitPath } from './systemd.js';
+import { specFor } from './test-helpers.js';
 
-const cleanups: string[] = [];
+let home: string;
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), 'uncage-systemd-'));
+});
 afterEach(async () => {
-  for (const d of cleanups.splice(0)) await rm(d, { recursive: true, force: true });
+  await rm(home, { recursive: true, force: true });
 });
-async function tmpHome(): Promise<string> {
-  const h = await mkdtemp(join(tmpdir(), 'uncage-systemd-'));
-  cleanups.push(h);
-  return h;
+
+/** A fake `systemctl --user`: enabled units are active with MainPID 777. */
+function fakeSystemctl() {
+  const active = new Set<string>();
+  const calls: string[][] = [];
+  const exec: ExecFn = async (file, args) => {
+    calls.push([file, ...args]);
+    if (file === 'loginctl') return { stdout: 'Linger=no\n', stderr: '' };
+    const [, cmd, ...rest] = args;
+    const unit = rest[rest.length - 1]!;
+    if (cmd === 'enable' || cmd === 'start' || cmd === 'restart') active.add(unit);
+    if (cmd === 'disable' || cmd === 'stop') active.delete(unit);
+    if (cmd === 'show') {
+      const u = rest[0]!;
+      return { stdout: active.has(u) ? 'ActiveState=active\nMainPID=777\n' : 'ActiveState=inactive\nMainPID=0\n', stderr: '' };
+    }
+    return { stdout: '', stderr: '' };
+  };
+  return { exec, calls, active };
 }
-const spec = (home: string): ServiceSpec => ({
-  nodePath: '/home/u/.local/share/fnm/node-versions/v22.23.4/installation/bin/node',
-  cliEntry: '/home/u/.local/share/fnm/node-versions/v22.23.4/installation/lib/node_modules/@uncage/cli/dist/bin.js',
-  args: ['agent'],
-  env: { PATH: '/home/u/.local/share/fnm/node-versions/v22.23.4/installation/bin:/usr/bin:/bin', HOME: home },
-  workingDir: home,
-  logsDir: `${home}/.uncage/logs`,
-});
-const ok = (stdout = '') => ({ stdout, stderr: '' });
 
-describe('systemd user unit', () => {
-  it('is quoted, restarts on failure after 10 s, appends logs and starts with the user manager', () => {
-    const unit = systemdUnit({ ...spec('/home/u'), cliEntry: '/opt/50% "x"/$HOME\\bin.js' });
-    expect(unit).toContain('ExecStart="/home/u/.local/share/fnm/node-versions/v22.23.4/installation/bin/node" "/opt/50%% \\"x\\"/$$HOME\\\\bin.js" "agent"');
-    expect(unit).toContain('\nRestart=on-failure\n');
-    expect(unit).toContain('\nRestartSec=10\n');
-    expect(unit).toContain('\nStandardOutput=append:/home/u/.uncage/logs/agent.log\n');
-    expect(unit).toContain('\nStandardError=append:/home/u/.uncage/logs/agent.err.log\n');
-    expect(unit).toContain('\nWorkingDirectory=/home/u\n');
-    expect(unit).toContain('\nEnvironment="PATH=/home/u/.local/share/fnm/node-versions/v22.23.4/installation/bin:/usr/bin:/bin" "HOME=/home/u"\n');
-    expect(unit).toMatch(/\[Install\]\nWantedBy=default\.target\n$/);
-    expect(parseSystemdUnit('[Service]\nExecStart=/bin/true\n')).toBeNull();
-    // A line break would start a new setting (e.g. a second ExecStart): refused.
-    expect(() => systemdUnit({ ...spec('/home/u'), cliEntry: '/x\nExecStartPre=/bin/evil' })).toThrow(/line break/);
-    expect(() => systemdUnit({ ...spec('/home/u'), env: { PATH: '/bin\r', HOME: '/home/u' } })).toThrow(/line break/);
+describe('systemd', () => {
+  it('systemd unit has Restart=on-failure and no secrets in Environment', async () => {
+    const node = process.execPath;
+    const spec = await serviceSpec({
+      home,
+      execPath: node,
+      argv1: node,
+      platform: 'linux',
+      osHome: '/home/me',
+      env: { PATH: '/usr/bin:/bin', UNCAGE_HOME: home, ANTHROPIC_API_KEY: 'sk-secret', OPENAI_API_KEY: 'sk-other', GITHUB_TOKEN: 'ghp_x', AWS_SECRET_ACCESS_KEY: 'aws' },
+    });
+    const unit = systemdUnit(spec);
+    expect(unit).toMatch(/^Restart=on-failure$/m);
+    expect(unit).toMatch(/^WantedBy=default\.target$/m);
+    const env = /^Environment=(.*)$/m.exec(unit)![1]!;
+    expect(env).not.toMatch(/sk-secret|sk-other|ghp_x|aws|API_KEY|TOKEN/);
+    expect(Object.keys(parseSystemdUnit(unit)!.env)).toEqual(['PATH', 'HOME', 'UNCAGE_HOME']);
+    expect(parseSystemdUnit(unit)!.env).toMatchObject({ HOME: '/home/me', UNCAGE_HOME: home });
+    expect(/^ExecStart=(.*)$/m.exec(unit)![1]).toBe(`${JSON.stringify(spec.nodePath)} ${JSON.stringify(spec.cliEntry)} "agent" "--foreground"`);
+    // Without UNCAGE_HOME there is no UNCAGE_HOME line at all.
+    const own = await serviceSpec({ home, execPath: node, argv1: node, platform: 'linux', osHome: home, env: { PATH: '/usr/bin' } });
+    expect(Object.keys(own.env)).toEqual(['PATH', 'HOME']);
   });
 
-  it('lives in $XDG_CONFIG_HOME/systemd/user, else ~/.config/systemd/user', () => {
-    expect(systemdUnitPath('/home/u', {})).toBe('/home/u/.config/systemd/user/uncage-agent.service');
-    expect(systemdUnitPath('/home/u', { XDG_CONFIG_HOME: '/cfg' })).toBe('/cfg/systemd/user/uncage-agent.service');
-    expect(systemdUnitPath('/home/u', { XDG_CONFIG_HOME: 'relative' })).toBe('/home/u/.config/systemd/user/uncage-agent.service');
+  it.skipIf(process.platform !== 'linux' || !existsSync('/usr/bin/systemd-analyze'))(
+    'the generated user unit passes systemd-analyze verify',
+    async () => {
+      const node = process.execPath;
+      const spec = await serviceSpec({
+        home, execPath: node, argv1: node, platform: 'linux', osHome: home, env: { PATH: '/usr/bin:/bin' },
+      });
+      const unit = join(home, 'uncage-agent.service');
+      await writeFile(unit, systemdUnit(spec));
+      expect(() => execFileSync('/usr/bin/systemd-analyze', ['--user', 'verify', unit], {
+        env: { ...process.env, XDG_RUNTIME_DIR: home },
+      })).not.toThrow();
+    },
+  );
+
+  it('round-trips specifiers, quotes and dollars', () => {
+    const odd = specFor('/home/a b', { nodePath: '/opt/50%/node', cliEntry: '/opt/$HOME/"x"/bin.js', env: { PATH: '/a:/b', HOME: '/home/a b' } });
+    const unit = systemdUnit(odd);
+    expect(unit).toContain('"/opt/50%%/node"');
+    expect(unit).toContain('$$HOME');
+    expect(parseSystemdUnit(unit)).toEqual(odd);
   });
 
-  it('systemd install: writes the unit, daemon-reload, enable --now; uninstall: disable --now, rm, daemon-reload', async () => {
-    const home = await tmpHome();
-    const exec = vi.fn<ExecFn>(async (file, args) => (file === 'loginctl' ? ok(`Linger=${args[1] === 'u' ? 'yes' : 'no'}\n`) : ok()));
-    const svc = systemdService({ platform: 'linux', home, env: { USER: 'u' }, exec });
+  it('install, status with the main pid, replace with stale paths, uninstall twice', async () => {
+    const sc = fakeSystemctl();
+    const s = systemdService({ platform: 'linux', home, osHome: home, env: {}, exec: sc.exec, username: 'me' });
     const path = systemdUnitPath(home, {});
-    expect(await svc.install(spec(home))).toEqual({ definitionPath: path, notes: [] });
-    expect(exec.mock.calls).toEqual([
-      ['systemctl', ['--user', 'daemon-reload']],
-      ['systemctl', ['--user', 'enable', '--now', SYSTEMD_UNIT]],
-      ['loginctl', ['show-user', 'u', '-p', 'Linger']],
-    ]);
-    expect(parseSystemdUnit(await readFile(path, 'utf8'))).toEqual(spec(home));
-    expect((await stat(join(home, '.uncage', 'logs'))).isDirectory()).toBe(true);
-
-    // A re-install (e.g. after switching Node) also restarts the running agent.
-    exec.mockClear();
-    await svc.install(spec(home));
-    expect(exec.mock.calls.slice(0, 3)).toEqual([
-      ['systemctl', ['--user', 'daemon-reload']],
-      ['systemctl', ['--user', 'enable', '--now', SYSTEMD_UNIT]],
-      ['systemctl', ['--user', 'restart', SYSTEMD_UNIT]],
-    ]);
-
-    exec.mockClear();
-    expect(await svc.restart()).toBe(true);
-    expect(exec.mock.calls).toEqual([['systemctl', ['--user', 'restart', SYSTEMD_UNIT]]]);
-
-    exec.mockClear();
-    expect(await svc.uninstall()).toEqual({ removed: true });
-    expect(exec.mock.calls).toEqual([
-      ['systemctl', ['--user', 'disable', '--now', SYSTEMD_UNIT]],
-      ['systemctl', ['--user', 'daemon-reload']],
-    ]);
-    await expect(stat(path)).rejects.toThrow();
-    exec.mockClear();
-    expect(await svc.uninstall()).toEqual({ removed: false });
-    expect(await svc.restart()).toBe(false);
-    expect(exec).not.toHaveBeenCalled();
-  });
-
-  it('install notes the linger hint when linger is off', async () => {
-    const home = await tmpHome();
-    const exec = vi.fn<ExecFn>(async (file) => (file === 'loginctl' ? ok('Linger=no\n') : ok()));
-    const { notes } = await systemdService({ platform: 'linux', home, env: { USER: 'u' }, exec }).install(spec(home));
-    expect(notes).toEqual(['The agent stops when you log out. To keep it running: loginctl enable-linger u']);
-    expect(await lingerEnabled({ exec: async () => ok('Linger=yes'), env: { USER: 'u' } })).toBe(true);
-    expect(
-      await lingerEnabled({
-        exec: async () => {
-          throw new Error('no loginctl');
-        },
-        env: { USER: 'u' },
-      }),
-    ).toBeNull();
-  });
-
-  it('agent status reports the pinned Node and whether it still exists', async () => {
-    const home = await tmpHome();
-    let active = true;
-    const exec = vi.fn<ExecFn>(async (file, args) => {
-      if (file === 'systemctl' && args[1] === 'is-active') {
-        if (active) return ok('active\n');
-        throw Object.assign(new Error('exit 3'), { stdout: 'failed\n' });
-      }
-      if (file === process.execPath) return ok('v22.23.4\n');
-      return ok();
-    });
-    const svc = systemdService({ platform: 'linux', home, env: {}, exec });
-    expect(await svc.status()).toMatchObject({ kind: 'systemd', installed: false, running: false, spec: null });
-    const s = { ...spec(home), nodePath: process.execPath };
-    await svc.install(s);
-    expect(await svc.status()).toEqual({
-      kind: 'systemd',
-      installed: true,
-      running: true,
-      spec: s,
-      nodeExists: true,
-      nodeVersion: 'v22.23.4',
-      definitionPath: systemdUnitPath(home, {}),
-    });
-    active = false;
-    await svc.install({ ...s, nodePath: join(home, 'removed', 'node') });
-    expect(await svc.status()).toMatchObject({ running: false, detail: 'failed', nodeExists: false, nodeVersion: null });
-  });
-});
-
-describe('detectServiceKind', () => {
-  it('darwin launchd, win32 schtasks; linux systemd only when systemctl --user show-environment works', async () => {
-    const works = vi.fn<ExecFn>(async () => ok('HOME=/home/u\n'));
-    const fails = vi.fn<ExecFn>(async () => {
-      throw Object.assign(new Error('Failed to connect to bus: No medium found'), { code: 1 });
-    });
-    const base = { home: '/home/u', env: {} };
-    expect(await detectServiceKind({ ...base, platform: 'darwin', exec: fails })).toBe('launchd');
-    expect(await detectServiceKind({ ...base, platform: 'win32', exec: fails })).toBe('schtasks');
-    expect(await detectServiceKind({ ...base, platform: 'linux', exec: works })).toBe('systemd');
-    expect(works).toHaveBeenCalledWith('systemctl', ['--user', 'show-environment']);
-    expect(await detectServiceKind({ ...base, platform: 'linux', exec: fails })).toBe('none');
-    expect(await detectServiceKind({ ...base, platform: 'freebsd', exec: works })).toBe('none');
-    const none = await agentService({ ...base, platform: 'linux', exec: fails });
-    expect(none.kind).toBe('none');
-    expect((await none.install(spec('/home/u'))).notes[0]).toMatch(/uncage agent$/);
-    expect(await none.status()).toMatchObject({ kind: 'none', installed: false, running: null });
+    expect(path).toBe(posix.join(home, '.config', 'systemd', 'user', 'uncage-agent.service'));
+    const r = await s.install(specFor(home, { nodePath: '/old/node' }));
+    expect(r.change).toBe('installed');
+    expect(r.notes).toEqual(['The agent stops when you log out. To keep it running: loginctl enable-linger me']);
+    expect(sc.calls).toContainEqual(['systemctl', '--user', 'enable', '--now', 'uncage-agent.service']);
+    expect(await s.status()).toMatchObject({ installed: true, running: true, pid: 777, unitPath: path });
+    sc.calls.length = 0;
+    expect((await s.install(specFor(home))).change).toBe('replaced');
+    expect(parseSystemdUnit(await readFile(path, 'utf8'))?.nodePath).toBe('/opt/node/bin/node');
+    expect(sc.calls.map((c) => c[2])).toEqual(expect.arrayContaining(['daemon-reload', 'enable', 'restart']));
+    expect(await s.stop()).toBe(true);
+    expect(await s.status()).toMatchObject({ running: false, pid: null, detail: 'inactive' });
+    expect(await s.uninstall()).toEqual({ removed: true });
+    expect(await s.uninstall()).toEqual({ removed: false });
   });
 });

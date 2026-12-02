@@ -1,7 +1,7 @@
 {
   "name": "@uncage/testkit",
-  "version": "0.1.1",
-  "description": "Fake runtime adapter and adapter contract suite for Uncage tests",
+  "version": "1.0.0-next.0",
+  "description": "Test kit for Uncage 1.0: hub store and bus contracts, agent transport contract, hub harness, Node hub with WebSocket, fake agent, fake runtime, the runtime contract suite, scripted Codex / ACP backends and the live runtime suite",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -16,20 +16,35 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./fake-runtime": {
+      "types": "./dist/fake-runtime-module.d.ts",
+      "import": "./dist/fake-runtime-module.js"
     }
   },
   "scripts": {
     "build": "tsup",
-    "test": "vitest run",
+    "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "live": "vitest run --config vitest.live.config.ts",
+    "skew": "node dist/skew/run-skew.js"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.4.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@agentclientprotocol/sdk": "2.7.0",
+    "@electric-sql/pglite": "^0.5.15",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@uncage/agent": "workspace:^",
+    "@uncage/hub": "workspace:^",
     "@uncage/protocol": "workspace:^",
     "vitest": "^5.1.0",
+    "ws": "^8.18.3",
     "zod": "^4.6.7"
   },
-  "private": true
+  "private": true,
+  "devDependencies": {
+    "@types/pg": "^8.23.1",
+    "esbuild": "^0.28.2",
+    "pg": "^8.23.1"
+  }
 }

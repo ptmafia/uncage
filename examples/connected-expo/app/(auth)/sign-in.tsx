@@ -1,7 +1,7 @@
 /**
- * Sign-in: `POST <site>/api/app/token` with a username (connected-demo's DEMO-ONLY login, no
- * password; the public demo ignores the name and creates a guest). A real site signs in with its
- * own authentication and returns its own token here.
+ * Sign-in: `POST <site>/api/app/sign-in` with a username (connected-demo's DEMO-ONLY login, no
+ * password). The site answers with an app token pair (`@uncage/hub/app-tokens`). A real site signs
+ * in with its own authentication and returns its own pair here.
  */
 import { useState, type JSX } from 'react';
 import { KeyboardAvoidingView, ScrollView, StyleSheet, Text, TextInput } from 'react-native';
@@ -25,7 +25,6 @@ export default function SignIn(): JSX.Element {
     setBusy(true);
     setError(undefined);
     try {
-      // The home screen then opens a pending /device link, if one brought the user here.
       await signIn(name);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

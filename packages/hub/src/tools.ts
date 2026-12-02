@@ -1,150 +1,255 @@
-import { UncageError } from '@uncage/core/errors';
-import { ToolCallResultSchema, ToolSpecSchema, type ToolCallResult, type ToolSpec } from '@uncage/protocol';
+import type { ErrorBody } from '@uncage/protocol';
 import { z } from 'zod';
-import type { FilePull } from './files.js';
-import type { HubUser } from './types.js';
+import { publishHints } from './hints.js';
+import { storableValue } from './text.js';
+import type { Bus } from './bus/index.js';
+import type { HubLogger } from './logger.js';
+import type { HubStore, HubTx, ToolCallOutcome, ToolCallRecord } from './store/types.js';
 
-export interface ToolContext {
-  /** The session's owner: the hub re-checks that the session belongs to this machine and user. */
-  user: HubUser;
+/** What a site tool handler learns about the call besides its input. */
+export type ToolContext = {
+  /** The user who owns the session the agent called the tool from. */
+  user: { id: string };
   sessionId: string;
   runId: string;
-  /**
-   * Aborted when the call is abandoned: it timed out (120 s by default), its run ended (on whichever
-   * hub instance learns of it), or the hub is shutting down. A dropped machine connection does not
-   * abort it: the call finishes and its result reaches the machine once it is back. Pass it on to
-   * your own I/O.
-   */
+  /** Aborts when this node's 60 s lease on the call runs out (another node may then run it again). */
   signal: AbortSignal;
-  /** Files from the session workspace on the machine (the file channel). */
-  files: {
-    /**
-     * Every file under `path` (a file or directory relative to the session workspace), at most
-     * `maxBytes` in total (default and maximum 50 MiB; 10 MiB per file). All-or-nothing: see
-     * `FilePull`. Symlinks are never followed; hard-linked files in a directory are skipped and
-     * listed in `skipped`.
-     */
-    pull(path: string, o?: { maxBytes?: number }): FilePull;
-    /** One file's bytes (at most 10 MiB). Rejects for a directory. */
-    read(path: string): Promise<Uint8Array>;
+};
+
+/**
+ * A tool the website offers to agents (see `defineTool`). The hub runs `handler` on the website's
+ * backend when an agent calls the tool, and sends the outcome back to the agent.
+ */
+export type SiteTool = {
+  name: string;
+  description: string;
+  input: z.ZodType;
+  requiresConfirmation?: boolean;
+  handler: (input: unknown, ctx: ToolContext) => Promise<unknown>;
+};
+
+/**
+ * Defines a site tool. `input` validates what the agent sends (invalid input is answered with
+ * `invalid_request` and the handler is not called) and is offered to the agent as JSON Schema.
+ *
+ * Each call runs once per claim: the claiming node holds a 60 s lease, and the hub does not renew
+ * it. A handler should finish within 60 s (watch `ctx.signal`); one that takes longer may run
+ * again on another node, and only the first completion is delivered to the agent.
+ * A handler that throws is answered with `internal` and the error's message.
+ */
+export function defineTool<I extends z.ZodType>(t: {
+  name: string;
+  description: string;
+  input: I;
+  requiresConfirmation?: boolean;
+  handler: (input: z.infer<I>, ctx: ToolContext) => Promise<unknown>;
+}): SiteTool {
+  return t as SiteTool;
+}
+
+/** How long a node holds a claimed tool call before another node may take it over. */
+export const TOOL_LEASE_MS = 60_000;
+/** Most runnable calls one ingest picks up for its machine. */
+const RUNNABLE_BATCH = 20;
+/** Most tool calls one hub instance runs at once; the rest wait unclaimed (still pending in the store). */
+export const MAX_CONCURRENT_TOOL_CALLS = 20;
+
+/** A FIFO counting semaphore. */
+function semaphore(max: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async (fn) => {
+    if (active >= max) await new Promise<void>((r) => waiting.push(r));
+    else active++;
+    try {
+      return await fn();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
   };
 }
 
 /**
- * A website capability offered to the agent as an MCP tool. It executes on the hub instance that
- * receives the call (WebSocket: the node holding the machine's connection; HTTP: whichever instance
- * the call's POST reaches), as the session's owner (`ctx.user`); the machine only ever receives its
- * name, description and JSON Schema. Each call runs at most once: a retried call gets the stored
- * result, and a call whose instance died mid-handler fails with "Site tool "<name>" timed out on the
- * website. Please try again." instead of running again — keep handlers within your platform's
- * duration limit and, where you can, idempotent.
+ * The outcome as it will be stored and sent (a JSON round trip with NUL and lone surrogates replaced
+ * by U+FFFD), or an `internal` error when it has no JSON form.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export interface SiteTool<I = any> {
-  /** `^[a-z][a-z0-9_]{0,47}$`, no `__`. */
-  name: string;
-  description: string;
-  /** Arguments are validated (and parsed: defaults, transforms) with this before `handler` runs. */
-  input: z.ZodType<I>;
-  /** When true the user confirms each call in the website UI first. */
-  requiresConfirmation?: boolean;
-  /**
-   * Returns a `ToolCallResult`, a string (→ one text block) or any other JSON value (→ one json
-   * block). A throw becomes a `tool_failed` error carrying its message, which the user and the
-   * model see: throw user-safe messages (no stack traces, SQL or secrets).
-   */
-  handler(args: I, ctx: ToolContext): Promise<ToolCallResult | string | object>;
-}
-
-/**
- * Declares a site tool, keeping the handler's `args` typed from `input`. Its `input` is turned
- * into JSON Schema (`z.toJSONSchema`) for the machine.
- *
- * @example
- * const lookupOrder = defineTool({
- *   name: 'lookup_order',
- *   description: 'Look up one of the signed-in user\'s orders',
- *   input: z.object({ id: z.string() }),
- *   handler: async ({ id }, ctx) => db.orders.find({ id, userId: ctx.user.id }),
- * });
- */
-export function defineTool<I>(t: SiteTool<I>): SiteTool<I> {
-  return t;
-}
-
-/** The declarative spec sent to machines (input → JSON Schema). Throws on an invalid tool. */
-export function toToolSpec(t: SiteTool): ToolSpec {
-  const r = ToolSpecSchema.safeParse({
-    name: t.name,
-    description: t.description,
-    inputSchema: z.toJSONSchema(t.input, { io: 'input', unrepresentable: 'any' }) as Record<string, unknown>,
-    requiresConfirmation: t.requiresConfirmation ?? false,
-  });
-  if (!r.success) throw new Error(`Invalid site tool "${t.name}": ${r.error.issues[0]?.message ?? 'bad shape'}`);
-  return r.data;
-}
-
-/** A handler's return value as a `ToolCallResult`. */
-export function normalizeToolResult(v: unknown): ToolCallResult {
-  if (v === undefined || v === null) return { content: [] };
-  if (typeof v === 'string') return { content: [{ type: 'text', text: v }] };
-  if (typeof v === 'object' && !Array.isArray(v) && 'content' in v) {
-    const r = ToolCallResultSchema.safeParse(v);
-    if (r.success) return r.data;
+function jsonOutcome(outcome: ToolCallOutcome): ToolCallOutcome {
+  try {
+    return storableValue(outcome);
+  } catch {
+    return { ok: false, error: { code: 'internal', message: 'Tool result is not JSON-serializable' } };
   }
-  return { content: [{ type: 'json', json: v }] };
 }
 
-/** A tool call from a machine, already checked to belong to `user`'s session on that machine. */
-export interface ToolCallRequest {
-  user: HubUser;
-  machineId: string;
-  sessionId: string;
-  runId: string;
-  tool: string;
-  args: unknown;
-  /** The machine's `tool_call` id. */
-  callId?: string;
+export type ToolRunnerDeps = {
+  store: HubStore;
+  bus: Bus;
+  tools: readonly SiteTool[];
+  nodeId: string;
+  now: () => Date;
+  logger: HubLogger;
+  waitUntil?: (p: Promise<unknown>) => void;
+};
+
+export type ToolRunner = {
+  /** Registered tool names (ingest refuses calls for any other name). */
+  readonly names: ReadonlySet<string>;
+  /**
+   * After an ingest commit: runs `inserted` and the machine's other runnable calls in the
+   * background. Never throws; failures are logged.
+   */
+  afterIngest(machineId: string, inserted: readonly string[]): void;
+  /** Claims and runs one call; does nothing when another node holds it or it is done. */
+  runToolCall(machineId: string, id: string): Promise<void>;
+  /** Resolves when all background work started so far has settled. */
+  idle(): Promise<void>;
+};
+
+/** The `toolResult` command for a completed call (idempotent by its id). */
+async function appendToolResult(t: HubTx, machineId: string, toolCallId: string, outcome: ToolCallOutcome, at: string) {
+  return t.appendCommand(machineId, {
+    id: `tool:${toolCallId}`,
+    op: 'toolResult',
+    args: { toolCallId, ...outcome },
+    at,
+  });
 }
-
-/** Seam for executing site tools on the hub node that holds the machine connection. */
-export interface ToolExecutor {
-  execute(call: ToolCallRequest, ctx: Pick<ToolContext, 'signal' | 'files'>): Promise<ToolCallResult>;
-}
-
-const MAX_ERROR_MESSAGE = 2000;
-
-const issuesText = (issues: readonly z.core.$ZodIssue[]): string =>
-  issues
-    .slice(0, 5)
-    .map((i) => `${i.path.length > 0 ? i.path.join('.') : '(root)'}: ${i.message}`)
-    .join('; ');
 
 /**
- * Runs `SiteTool`s: validates args with the tool's zod `input` (`invalid_request` when they do not
- * match — the agent may have used a permissive schema), calls the handler, normalizes its result.
- * Handler throws become `tool_failed` with the thrown message.
+ * Inside the ingest transaction (machine row already locked): completes a just-inserted call
+ * whose tool was not offered to its run, or is not registered here, with `tool_not_offered`.
+ * Returns the toolResult command seq, or null when the call is runnable.
  */
-export function siteToolExecutor(tools: readonly SiteTool[]): ToolExecutor {
-  const byName = new Map(tools.map((t) => [t.name, t]));
-  return {
-    async execute(call, ctx) {
-      const tool = byName.get(call.tool);
-      if (!tool) throw new UncageError('tool_failed', { message: `Unknown site tool "${call.tool}".` });
-      const parsed = await tool.input.safeParseAsync(call.args);
+export async function refuseUnoffered(
+  t: HubTx,
+  call: ToolCallRecord,
+  offered: readonly string[],
+  registered: ReadonlySet<string>,
+  at: string,
+): Promise<number | null> {
+  if (offered.includes(call.name) && registered.has(call.name)) return null;
+  const outcome: ToolCallOutcome = {
+    ok: false,
+    error: { code: 'tool_not_offered', message: `Tool ${JSON.stringify(call.name)} was not offered to run ${call.runId}` },
+  };
+  if (!(await t.completeToolCall(call.machineId, call.id, outcome))) return null;
+  return (await appendToolResult(t, call.machineId, call.id, outcome, at)).seq;
+}
+
+const errorOutcome = (error: ErrorBody): ToolCallOutcome => ({ ok: false, error });
+
+export function createToolRunner(deps: ToolRunnerDeps): ToolRunner {
+  const { store, bus, logger } = deps;
+  const byName = new Map<string, SiteTool>();
+  for (const tool of deps.tools) {
+    if (byName.has(tool.name)) throw new Error(`createHub: duplicate site tool name ${JSON.stringify(tool.name)}`);
+    byName.set(tool.name, tool);
+  }
+  const pending = new Set<Promise<unknown>>();
+  const limit = semaphore(MAX_CONCURRENT_TOOL_CALLS);
+
+  const track = (p: Promise<unknown>) => {
+    const settled = p.catch((e: unknown) => logger.warn('uncage hub: background tool work failed', { error: String(e) }));
+    pending.add(settled);
+    void settled.finally(() => pending.delete(settled));
+    deps.waitUntil?.(settled);
+  };
+
+  async function runToolCall(machineId: string, id: string): Promise<void> {
+    const start = deps.now();
+    const leaseUntil = new Date(start.getTime() + TOOL_LEASE_MS);
+    const claimed = await store.tx(async (t) => {
+      const ok = await t.claimToolCall(machineId, id, deps.nodeId, leaseUntil.toISOString(), start.toISOString());
+      if (!ok) return null;
+      const call = (await t.getToolCall(machineId, id))!;
+      const session = await t.getSession(call.sessionId);
+      return { call, session };
+    });
+    if (!claimed) return;
+    const { call, session } = claimed;
+
+    let outcome: ToolCallOutcome;
+    const tool = byName.get(call.name);
+    if (!tool) {
+      outcome = errorOutcome({ code: 'tool_not_offered', message: `Tool ${JSON.stringify(call.name)} is not registered on this hub` });
+    } else if (!session) {
+      outcome = errorOutcome({ code: 'internal', message: `Session ${call.sessionId} not found` });
+    } else {
+      const parsed = tool.input.safeParse(call.input);
       if (!parsed.success) {
-        throw new UncageError('invalid_request', {
-          message: `Invalid arguments for site tool "${tool.name}": ${issuesText(parsed.error.issues)}`,
-        });
+        outcome = errorOutcome({ code: 'invalid_request', message: z.prettifyError(parsed.error) });
+      } else {
+        // The handler runs outside any transaction; its signal aborts when the lease runs out.
+        const ac = new AbortController();
+        const timer = setTimeout(
+          () => ac.abort(new Error('Tool call lease expired')),
+          Math.max(0, leaseUntil.getTime() - deps.now().getTime()),
+        );
+        try {
+          const result = await tool.handler(parsed.data, {
+            user: { id: session.userId },
+            sessionId: call.sessionId,
+            runId: call.runId,
+            signal: ac.signal,
+          });
+          outcome = result === undefined ? { ok: true } : { ok: true, result };
+        } catch (e) {
+          outcome = errorOutcome({ code: 'internal', message: e instanceof Error ? e.message : String(e) });
+        } finally {
+          clearTimeout(timer);
+        }
       }
-      let raw: unknown;
+    }
+
+    // A result with no JSON form would make the store throw on every attempt, leaving the call to
+    // run again after each lease; it is answered as an internal error instead.
+    const final = jsonOutcome(outcome);
+    const complete = () =>
+      store.tx(async (t) => {
+        const machine = await t.lockMachine(call.machineId);
+        if (!machine) return null;
+        const current = await t.getToolCall(machineId, id);
+        if (current?.sessionId !== call.sessionId) return null;
+        if (!(await t.completeToolCall(machineId, id, final, deps.nodeId))) return null;
+        return (await appendToolResult(t, machine.id, id, final, deps.now().toISOString())).seq;
+      });
+    let seq: number | null;
+    try {
+      seq = await complete();
+    } catch (first) {
+      logger.warn('uncage hub: tool call completion failed; retrying once', { toolCallId: id, error: String(first) });
       try {
-        raw = await tool.handler(parsed.data, { user: call.user, sessionId: call.sessionId, runId: call.runId, ...ctx });
+        seq = await complete();
       } catch (e) {
-        const message = (e instanceof Error ? e.message : String(e)) || `Site tool "${tool.name}" failed.`;
-        throw new UncageError('tool_failed', { message: message.slice(0, MAX_ERROR_MESSAGE) });
+        // The call stays claimed; once the lease expires the next ingest for this machine runs it again.
+        logger.warn('uncage hub: tool call completion failed; left for lease expiry', { toolCallId: id, error: String(e) });
+        return;
       }
-      return normalizeToolResult(raw);
+    }
+    if (seq !== null) await publishHints(bus, [{ log: { kind: 'machine', id: call.machineId }, seq }], logger);
+  }
+
+  async function drain(machineId: string, inserted: readonly string[]): Promise<void> {
+    const runnable = await store.tx((t) => t.listRunnableToolCalls(machineId, deps.now().toISOString(), RUNNABLE_BATCH));
+    const ids = new Set([...inserted, ...runnable.map((c) => c.id)]);
+    await Promise.all(
+      [...ids].map((id) =>
+        limit(() => runToolCall(machineId, id)).catch((e: unknown) => logger.warn('uncage hub: tool call failed', { toolCallId: id, error: String(e) })),
+      ),
+    );
+  }
+
+  return {
+    names: new Set(byName.keys()),
+    afterIngest(machineId, inserted) {
+      // Without registered tools every call is refused at ingest, so nothing can be runnable.
+      if (byName.size > 0) track(drain(machineId, inserted));
+    },
+    runToolCall,
+    async idle() {
+      while (pending.size > 0) await Promise.all([...pending]);
     },
   };
 }

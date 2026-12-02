@@ -1,4 +1,5 @@
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 
 type Id = number | string;
 
@@ -26,8 +27,11 @@ export class JsonRpcError extends Error {
   }
 }
 
-const METHOD_NOT_FOUND = -32601;
+export const METHOD_NOT_FOUND = -32601;
 const INTERNAL_ERROR = -32603;
+
+/** A child started with piped stdio (`spawnRun` always pipes). */
+type PipedChild = ChildProcess & { stdin: Writable; stdout: Readable; stderr: Readable };
 
 /**
  * JSON-RPC over a child process's stdio, one JSON object per line.
@@ -43,11 +47,17 @@ export class JsonRpcPeer {
   private exited = false;
   private exitCode: number | null = null;
   private readonly exitedPromise: Promise<void>;
+  private readonly proc: PipedChild;
+  /** The error that kept the child from starting (e.g. `ENOENT`), if any. */
+  spawnError: NodeJS.ErrnoException | undefined;
 
   constructor(
-    private readonly proc: ChildProcessWithoutNullStreams,
+    child: ChildProcess,
     private readonly opts: JsonRpcPeerOptions = {},
   ) {
+    if (!child.stdin || !child.stdout || !child.stderr) throw new Error('JsonRpcPeer needs a child with piped stdio');
+    const proc = child as PipedChild;
+    this.proc = proc;
     proc.stdout.setEncoding('utf8');
     proc.stdout.on('data', (chunk: string) => this.onData(chunk));
     // Drain stderr so a chatty child never blocks on a full pipe.
@@ -60,9 +70,11 @@ export class JsonRpcPeer {
         this.handleExit(code);
         resolve();
       });
-      // Spawn failures (e.g. ENOENT) emit 'error' and never 'exit'.
-      // `on`, not `once`: a later 'error' (e.g. a failed kill) must never go unhandled.
-      proc.on('error', () => {
+      // Spawn failures (e.g. ENOENT) emit 'error' and never 'exit'. `on`, not `once`: a later
+      // 'error' (a failed kill, with the child still running) must never go unhandled.
+      proc.on('error', (err: NodeJS.ErrnoException) => {
+        if (proc.pid !== undefined) return;
+        this.spawnError ??= err;
         this.handleExit(null);
         resolve();
       });
@@ -108,6 +120,11 @@ export class JsonRpcPeer {
 
   get closed(): boolean {
     return this.exited;
+  }
+
+  /** Closes the child's stdin (the app-server exits on EOF); does not wait. */
+  end(): void {
+    if (!this.proc.stdin.destroyed) this.proc.stdin.end();
   }
 
   async close(): Promise<void> {

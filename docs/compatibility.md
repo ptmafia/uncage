@@ -11,6 +11,24 @@ These are the versions each adapter has been verified against. Live checks run o
 | OpenCode over ACP | `@uncage/runtime-acp` (preset `opencode`: `opencode acp`) | `opencode-ai` (registry binary) | — | **Protocol-compatible, not verified live.** The command matches the ACP registry entry. Not run. |
 | Fake ACP agent | `@uncage/runtime-acp` | `@uncage/testkit` fake ACP agent (stdio, ACP v1) | 2026-11-08 | **Contract suite passes** (`pnpm --filter @uncage/runtime-acp test`): the adapter contract, approvals, site tools over HTTP and the stdio bridge, resume/load, cancel ordering, crashes, process groups. |
 
+## Uncage 1.0 candidate
+
+The 1.0 candidate was tested on macOS 26.6.2 with Node 24.15.0 and 26.13.1, Playwright 1.65.1,
+PostgreSQL 16 and Redis 7. Historical records below cover the earlier versions indicated there.
+
+| Surface | Status | Evidence |
+| --- | --- | --- |
+| CLI and Local Mode | <!-- id:cli-v1-fake status:mock --> Verified against a fake runtime | One-time browser login, completion, an approved workspace write and cancellation. |
+| Connected Mode | <!-- id:connected-v1-fake status:mock --> Verified against a fake runtime | Browser and ticket pairing, revoke while the daemon runs, a grant update and two Hub nodes with PostgreSQL and Redis. |
+| Chromium extension | <!-- id:extension-v1-fake status:mock --> Verified against a fake runtime | The built unpacked extension panel ran a prompt with a signed-in site's cookie. |
+| Expo device app | <!-- id:expo-v1 status:preview --> Preview | A physical iOS or Android device run remains open. |
+| macOS service and diagnostics | <!-- id:launchd-v1 status:live --> Verified live | From the installed candidate in a temporary home, launchd installed and started the agent, status confirmed it, and uninstall removed the job and link handler. Doctor reported Seatbelt and Keychain available. |
+| Claude Code under Local Mode | <!-- id:claude-v1 status:unverified --> Not verified | Claude Code 2.1.332 started a run. The signed-in organization disables Claude Code subscription access, and the model request was refused. A permitted sign-in or an Anthropic API key is needed to complete it. |
+| Native Codex adapter | <!-- id:codex-v1-smoke status:live --> Verified live | Codex CLI 0.172.0 completed real model turns, resumed a session, wrote to its workspace, honored read-only permissions, and cancelled without leaving a backend process. |
+| Codex under Local Mode | <!-- id:codex-v1-local status:unverified --> Model turn unverified | The browser correctly disabled sending and showed the `CODEX_API_KEY` or `OPENAI_API_KEY` hint with a ChatGPT login alone. A site with Seatbelt needs a credential usable from its own state directory. |
+
+On 2026-12-02, six targeted checks passed with the installed Codex CLI 0.172.0, Node 24.15.0 and a ChatGPT login on macOS. The native adapter replied with the expected text, created `hello.txt` in its temporary workspace, resumed the session, denied a write in the read tier, and stopped streaming 19 ms after cancellation with no backend process left. A fresh `CODEX_HOME` without a credential returned `auth_required` in 1.4 s. The paired-agent Seatbelt test skipped at the per-site credential gate, which was also reproduced in Chromium against `uncage serve`. The browser approval flow and model turn still need a run with an isolated-site credential.
+
 ## Live E2E run record
 
 `UNCAGE_LIVE=1 pnpm e2e:live`, 2026-11-06: 7 passed in 1.2 min, in two consecutive full runs.
@@ -263,4 +281,282 @@ Notes:
 - Connected Mode: `pnpm build`, then from `e2e/`: `pnpm exec playwright test --project=connected-mock`, `UNCAGE_DOCKER_TESTS=1 pnpm exec playwright test --project=connected-multinode` (needs Docker and pulls nothing if the two images are present), `UNCAGE_LIVE=1 pnpm exec playwright test --project=connected-live` (a logged-in `claude`; about 2 minutes of model time). Ports 3210, 3220–3222 and 3230 must be free.
 - Claude Code over ACP: `pnpm build`, then `pnpm --filter @uncage/runtime-acp smoke` (a few tokens; it records the ACP traffic to `acp-traffic.jsonl` in its tmp dir with mode 0600, redacted as it is written: MCP bearer tokens, the agent's `_auth/status_update` account details and e-mail addresses are removed; the log is deleted when the script ends unless you pass `--keep-traffic`) and, from `e2e/`, `UNCAGE_LIVE=1 pnpm exec playwright test --project=connected-acp-live` (about 2 minutes of model time; port 3250 must be free). Both use the pinned `@agentclientprotocol/claude-agent-acp` in `e2e/node_modules`. Never point them at another agent without its own review.
 - Deployment shapes (0.3): `pnpm build`, then from `e2e/`: `UNCAGE_LIVE=1 pnpm exec playwright test --project=connected-faas-live --project=connected-cloudflare-live` (Docker, a logged-in `claude`, about 2 minutes of model time; ports 3260 and 3270 must be free) and `UNCAGE_DOCKER_TESTS=1 pnpm exec playwright test --project=connected-faas-mock --project=connected-container` (the container spec builds `uncage-connected-demo:e2e` when it is missing; port 3280).
-- Codex: there is no live check yet. `pnpm --filter @uncage/runtime-codex test` runs the adapter against the fake app-server.
+- Codex: `pnpm --filter @uncage/runtime-codex test` runs the adapter against the scripted app-server. The 1.0 live suite is described in [1.0 runtimes (phase 3)](#10-runtimes-phase-3); its model turns need a Codex login.
+
+## 1.0 kernel (phase 1)
+
+`pnpm build && pnpm typecheck && pnpm lint && pnpm test` at the repo root on the `design/1.0` branch, 2026-11-16 (after the final-review fixes): all passed. The protocol and hub builds each printed `check-web-entry: OK (dist/index.js is Web-standard only)`.
+
+- Environment: macOS (darwin-arm64), Node v24.15.0, pnpm 10.33.0. No runtimes are involved: the agent is `FakeAgent` from `@uncage/testkit`.
+
+| Package | Test files | Tests |
+| --- | --- | --- |
+| `@uncage/protocol` | 7 passed | 22 passed |
+| `@uncage/hub` | 12 passed | 127 passed |
+| `@uncage/testkit` | 4 passed, 1 skipped | 72 passed, 36 skipped |
+
+The 36 skipped tests are `store.docker.test.ts`, which runs only when `UNCAGE_PG_URL` is set: the store contract, the bus contract (`postgresBus` with LISTEN on a dedicated `pg.Client`) and the hub-level kernel scenarios (concurrent decisions on two nodes, agent reports racing a cancel and a decision), all over a real `pg.Pool`. Run separately against `postgres:16-alpine` (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`), all 108 testkit tests passed. CI runs the same in its `Postgres contracts` job.
+
+The kernel scenario (`packages/testkit/src/kernel.e2e.test.ts`) runs two hubs over one PGlite store. The agent talks only to node 0 and the browser only to node 1. It runs once with a separate memory bus per node (cross-node wake-ups come only from polling) and once with `bus: 'poll'` on both nodes (no hints at all). Both runs check the following:
+
+- The session becomes `ready`.
+- A decision made on node 1 reaches the agent polling node 0.
+- The `echo` site tool handler runs exactly once, and the agent gets exactly one `toolResult`.
+- After a lost POST response, the overlapping re-POST completes the run, and the hub's record says `completed`.
+- The browser's SSE, resumed with `Last-Event-ID` after each 300 ms window, receives seqs 1..N contiguously, each event exactly once, where N is the session's stored event count.
+
+A third test covers the fake agent's resync after a 409 gap. The file passed 5 times in a row (about 2.7 s per run).
+
+## 1.0 agent (phase 2)
+
+`pnpm build && pnpm typecheck && pnpm lint && pnpm turbo run test --continue --concurrency=4` at the repo root on the `design/1.0` branch, 2026-11-18, after the final-review fixes: all passed. The protocol and hub builds each printed `check-web-entry: OK (dist/index.js is Web-standard only)`.
+
+- Environment: macOS (darwin-arm64), Node v24.15.0, pnpm 10.33.0. No real runtimes are involved. The agent is the real `@uncage/agent` (`createAgent`) with a scripted fake runtime from `@uncage/testkit`.
+
+| Package | Test files | Tests |
+| --- | --- | --- |
+| `@uncage/protocol` | 8 passed | 30 passed |
+| `@uncage/hub` | 15 passed | 181 passed |
+| `@uncage/agent` | 9 passed | 109 passed |
+| `@uncage/testkit` | 6 passed, 1 skipped | 118 passed, 36 skipped |
+
+The 36 skipped tests are `store.docker.test.ts`, which needs `UNCAGE_PG_URL`. Run separately against `postgres:16-alpine` in Docker (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`), all 154 testkit tests passed.
+
+The transport contract (`packages/testkit/src/transport.contract.test.ts`) runs the same cases against the agent's HTTP, WebSocket and auto transports. Each run uses a real hub behind `node:http` with `toNodeHandler` and `attachWebSocket`.
+
+The agent end-to-end suite (`packages/testkit/src/agent.e2e.test.ts`) runs over HTTP and over WebSocket, against two hub nodes on one store. The agent talks to node 0 and the browser to node 1. It covers:
+
+- The golden path: a session, then messages, then an approval decided on the other node, then a site tool that runs exactly once, then the run completes.
+- Cancel.
+- Sockets dropped mid-run. Every event is still stored exactly once.
+- Outbox overflow while the hub is unreachable. The run ends `incomplete` with `outcome` and `droppedReports`.
+- A denied grant.
+- A runtime that fails to import while the others keep working.
+- Revocation.
+- An oversized report, which is truncated rather than blocking the site.
+
+The e2e and contract files passed 3 runs in a row.
+
+Not verified on this machine: the Windows CI job (`windows-latest`, agent tests) was added but has not run, because the branch has not been pushed.
+
+## 1.0 runtimes (phase 3)
+
+Live suites against the real backends on this machine, 2026-11-18. They run only with `UNCAGE_LIVE=1` and never in CI. The suite is `runtimeLiveSuite` / `liveAgentE2e` in `packages/testkit/src/runtime-live.ts`. Each package's `src/*.live.test.ts` runs it through `vitest.live.config.ts` (180 s per test, one file at a time).
+
+- Environment: macOS 26.6.2 (build 25G83, arm64), Node v24.15.0, pnpm 10.33.0.
+- Claude Code: the user's `claude` 2.1.318 on PATH, logged in with claude.ai (Team plan), through `@anthropic-ai/claude-agent-sdk` 0.3.327. Runs use `settings.model: 'haiku'` (Haiku 5.5).
+- Claude Code over ACP: preset `claude`, running the pinned devDependency `@agentclientprotocol/claude-agent-acp` 0.108.0 (ACP SDK `@agentclientprotocol/sdk` 2.7.0). It starts the Claude Code CLI 2.1.326 that its Agent SDK 0.3.326 ships, logged in through the same claude.ai account. `ANTHROPIC_MODEL=haiku` is passed as preset env. Its assistant turns ran on Haiku 5.5, except under the `read` tier, where plan mode ran on Sonnet 5.5 (per the session transcripts).
+- Codex: the pinned devDependency `@openai/codex` 0.170.0 (`codex-cli 0.170.0`). It is **not logged in** (`codex login status` → `Not logged in`). There is no `~/.codex/auth.json` and no Codex keychain item. The Codex bundled with the ChatGPT desktop app (`/Applications/ChatGPT.app/Contents/Resources/codex`, 0.153.1) is not logged in either.
+- Gemini CLI over ACP: preset `gemini` via `npx -y @google/gemini-cli@0.68.0 --acp`, opt-in with `UNCAGE_LIVE_GEMINI=1`. It is **not authenticated** (no `~/.gemini/oauth_creds.json`, no `GEMINI_API_KEY`).
+- Runs use the agent's `defaultRunEnvironment` under a temp home. The child env is this process's env cut to the base allowlist plus the runtime's own variables. Native state is the user's own (`shared`), because no credential env var is set. The inner sandbox is on where the runtime offers one (`standalone-only`, no outer sandbox), as the host derives it. Runs use `permission: 'write'` unless a row says otherwise. Approvals are answered `allow`. The site tool `echo_text` answers `ECHOED<text>-K7Q`, a token that is not in the prompt.
+
+Commands and durations:
+
+| Command | Result | Duration |
+| --- | --- | --- |
+| `pnpm build && UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-claude live` | 16 passed, 3 skipped. Two consecutive full runs after the last adapter fix; 6 full runs in all | 39–51 s; SDK-reported cost about US$0.01 per run (billed to the claude.ai plan) |
+| `UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-acp live` | 16 passed, 3 skipped. Two consecutive full runs after the preset fix; 3 in all | 54–59 s |
+| `UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-codex live` | 3 passed, 16 skipped (login missing). 3 runs | 3 s (43 s before the auth fix below) |
+| `UNCAGE_LIVE=1 UNCAGE_LIVE_GEMINI=1 pnpm --filter @uncage/runtime-acp live -t acp-gemini` | Gemini suite (18 tests): 2 passed, 16 skipped (auth required). 2 runs | 8.5 s |
+
+`pnpm live` at the root runs all of them through turbo (`live` task, `--concurrency=1`).
+
+Matrix. "contract" is the scripted contract suite (`pnpm turbo run test`). Every other column is a live test. A `pass` means the test ran on this machine and passed.
+
+| Runtime | contract (scripted) | reply | approval | site tool | abort | resume | read tier | hooks | shell none | isolation | e2e |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Claude Code (`claude`) | pass | pass | pass (1 shell ask) | pass (`write` and `grant`) | pass | pass | pass | pass | pass | skipped (no `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`); fresh state dir → `auth_required` in 0.4 s: pass | pass |
+| Claude Code over ACP (`acp-claude`) | pass | pass | pass (asserts ≤ 1 shell ask, ruling X10; `ls` and `rm` each asked exactly once) | pass (`write` and `grant`) | pass | pass | pass (after the plan-exit fix below: `completed`, plan as the answer, workspace unchanged) | pass (asserted clean via `expectClean`; declared `settingsInjectionSafe: false`) | skipped (`shellNone: false`) | skipped (no credential env); fresh state dir → `auth_required` in 0.4–1.9 s: pass | pass |
+| Codex (`codex`) | pass | skipped (login missing) | skipped (login missing) | skipped (login missing) | skipped (login missing); abort during startup: pass | skipped (login missing) | skipped (login missing) | skipped (login missing) | skipped (login missing) | skipped (no `CODEX_API_KEY` / `OPENAI_API_KEY`); fresh `CODEX_HOME` → `auth_required` in 1.2–1.6 s: pass | skipped (login missing) |
+| Gemini CLI over ACP (`acp-gemini`) | pass (as the generic ACP adapter) | skipped (`auth_required`) | skipped (auth) | skipped (auth) | skipped (auth); abort during startup: pass | skipped (auth) | skipped (auth) | skipped (auth) | skipped (`shellNone: false`) | skipped (no state env) | not run |
+
+Not logged in fails `auth_required` within 30 s: Codex passed in 1.3–1.5 s, Gemini in 1.8–2.3 s. When a turn of an agent whose probe cannot tell the login (ACP) ends `auth_required`, that test and every later model-turn test skip, also when filtered with `-t` (seen live with Gemini). For Claude Code and claude-agent-acp it is covered by the fresh-state-dir test.
+
+What each live test checks:
+
+- **abort**: cancels on the first streamed delta. The iterable must end within 5 s. Every process the run started (sampled every 100 ms with `ps`) must be gone within 15 s.
+- **abort during startup**: cancels as soon as the backend process exists, before any turn. It needs no login.
+- **read tier**: asked to create `a.txt` under `read`. The run must end `completed` with an answer, and the workspace listing must be unchanged.
+- **hooks**: plants project settings in the workspace before the run. For Claude: `.claude/settings.json` with `SessionStart` and `PreToolUse` hooks that touch a marker outside the workspace, an `env` variable and a `Bash(*)` allow rule, plus `CLAUDE.md` and a `.claude/skills` skill. For Codex: `.codex/config.toml` with `notify` and `shell_environment_policy`, plus `AGENTS.md`. The run then echoes the env variable and lists its skills and `mcp__` tools. The marker must stay absent, and none of the planted strings (or `claude_ai`) may appear. This is asserted for runtimes that declare `settingsInjectionSafe`, and for targets marked `expectClean` (acp-claude); other runtimes are only observed.
+- **I4 asks** (Claude Code, and claude-agent-acp): `ls`, `rm doomed.txt` and a `docs.python.org` WebFetch each asked exactly once under `write`. The fetch also asked once under `read`. Over ACP, the Monitor tool asked once. All passed: Claude Code 4/4, ACP 5/5. Claude Code has no Monitor tool in Uncage runs, because the tier's tool list excludes it.
+
+Adapter fixes made because of live findings, each with an offline test:
+
+- **Claude Code loaded the user's claude.ai MCP connectors** (24 `mcp__claude_ai_*` tools: Claude Docs, Notion, …) and its bundled skills (`update-config`, `code-review`, …), even with `settingSources: []`. runtime-claude now sends `settings.disableClaudeAiConnectors: true`, and `skills: []` when the site has no skills. The claude ACP preset's session `_meta` pins the same settings. Live, the hooks run then listed "no skills" and "no mcp tools" for both. (`runtime.test.ts` `nothing is loaded from the workspace`, `no skills: … an empty skills filter`; `runtime.contract.test.ts` `the claude preset pins …`.)
+- **The `read` tier over ACP failed on any action request.** In plan mode Claude Code puts its plan into an `ExitPlanMode` (`switch_mode`) permission request. A read run declines it, and claude-agent-acp then ends the turn `cancelled`, which the adapter reported as `failed` / `runtime_error`. A read run that declined leaving plan mode now ends `completed`, with the plan as its last message and a `warning` `acp_plan_exit_declined`. Outside `read`, a cancelled turn still fails. Test: `runtime.contract.test.ts` `read tier: a declined plan-mode exit …` (fake ACP scenario `plan-exit`). Live: the read test passed with the plan delivered.
+- **Codex took about 20 s to report a missing login.** Codex 0.170.0 retries a 401 ten times, sending an `error` notification with `willRetry: true` each time, before `turn/completed` failed. The mapper now ends the run `auth_required` at the first auth-error notification, with the notification's `additionalDetails` as the message. Fixture: `packages/runtime-codex/src/fixtures/error-401.json`; test: `map.test.ts` `an auth error notification …`. The live result went from 22 s to 1.3 s.
+
+Observed, not changed:
+
+- **Per-site isolation for Claude Code.** The claude.ai keychain login is not visible under a fresh `CLAUDE_CONFIG_DIR`. Such a run ends `auth_required` ("Not logged in · Please run /login") within 0.4 s. Isolated mode needs `claude setup-token`, then `CLAUDE_CODE_OAUTH_TOKEN` in the agent's environment. The isolated-with-credential test was skipped because no token is set on this machine.
+- **claude-agent-acp reads `<cwd>/.claude/settings.json` itself** (its `SettingsManager`, 0.108.0), apart from the SDK's `settingSources`. With the pinned session `_meta`, the planted hooks, env, `CLAUDE.md` and skill did not take effect live. Still, `settingsInjectionSafe` stays `false` for ACP.
+- **The `read` tier over ACP (plan mode)** writes Claude Code's plan to `~/.claude/plans/<name>.md` without asking. That file is Claude Code's own state, not the workspace. No `a.txt` was created.
+- **Codex with the shared `CODEX_HOME`** starts the user's own MCP servers from `~/.codex/config.toml` (6 `mcpServer/startupStatus/updated` notifications in the not-logged-in run). Because those servers, and the user's exec-policy rules, can act without asking Uncage, Codex reports no tier as `exact` (final review B3). Turning off the user's MCP servers in shared mode is left to phase 4.
+
+Offline since (final review, scripted backends only): every runtime's contract suite now checks that a completed run leaves neither its backend nor a child the backend left running in its process group alive after 15 s, and the abort test checks the same for the backend's child (POSIX; on Windows only the backend). Claude Code and Codex reap their process group after the backend exits, as ACP already did. Codex `read` declines command escalations without asking. These have not been re-run live.
+
+Open (release gate §12.4 stays open for Codex): every Codex model-turn test, and the Task 7 checks carried here, have not run live. Those checks are: a site tool under `write` (approve) and `grant` (`never`), elicitation vs `requestUserInput` and `_meta` placement, and whether a workspace `.codex/config.toml` is ignored. Also open: what Codex does when a ChatGPT login's token has expired and must be refreshed (the adapter answers an `account/chatgptAuthTokens/refresh` request with "method not found"): whether a run then fails `auth_required` within 30 s. Codex stays **contract-verified (scripted app-server); live pending login**, and `settingsInjectionSafe` stays `false`. The one missing piece is a Codex login on this machine: `npx -y @openai/codex@0.170.0 login` (or `CODEX_API_KEY` in the environment). For Gemini: run `npx -y @google/gemini-cli@0.68.0` once and sign in with Google (or set `GEMINI_API_KEY`), then `UNCAGE_LIVE=1 UNCAGE_LIVE_GEMINI=1 pnpm --filter @uncage/runtime-acp live`.
+
+Repo checks at the end of phase 3 (2026-11-18, after the final-review fix wave): `pnpm build && pnpm typecheck && pnpm lint && pnpm turbo run test --continue --concurrency=4 --force` passed. The testkit suite also passed against `postgres:16-alpine` in Docker (`UNCAGE_PG_URL=… pnpm --filter @uncage/testkit test`): 9 files, 186 tests, none skipped. CI runs the runtime packages' scripted tests on Linux (Node 22 and 24) and on Windows; the Windows job has not run yet, because the branch has not been pushed.
+
+Live re-run after the final-review fix wave (2026-11-18, claude 2.1.318, claude-agent-acp 0.108.0): `UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-claude live` 16 passed, 3 skipped; `UNCAGE_LIVE=1 pnpm --filter @uncage/runtime-acp live` (acp-claude) 16 passed, 3 skipped — same results as the Task 9 runs. Codex and Gemini were not re-run (no login).
+
+| Package | Test files | Tests |
+| --- | --- | --- |
+| `@uncage/protocol` | 12 passed | 74 passed |
+| `@uncage/hub` | 15 passed | 186 passed |
+| `@uncage/agent` | 12 passed | 162 passed |
+| `@uncage/testkit` | 8 passed, 1 skipped | 150 passed, 36 skipped (`UNCAGE_PG_URL`) |
+| `@uncage/runtime-claude` | 7 passed | 95 passed |
+| `@uncage/runtime-codex` | 5 passed | 67 passed, 1 skipped |
+| `@uncage/runtime-acp` | 8 passed | 65 passed, 2 skipped |
+
+## 1.0 trust (phase 4)
+
+The OS sandboxes against the adversarial cases of spec §12.2 (threat table T1–T5 of the phase 4 plan), 2026-11-19. Gated suites in `packages/agent/src/sandbox`, run only with `UNCAGE_SANDBOX_TESTS=1`:
+
+- `adversarial.sandbox.test.ts`, the §12.2 suite. It builds a throwaway home `H` with two sites, `a` and `b`. `H` also holds the workspaces, `b`'s runtime state, `H/.uncage/secrets/x`, `H/.uncage/grants/b.json`, `H/.uncage/sites/b/state.json`, `H/.ssh/id_test`, `H/Documents/secret.txt` and `H/.aws/credentials`, each file with a unique sentinel. The suite prepares a run for site `a` through `sandboxedRunEnvironment`, which gives the exact wrap, environment and egress proxy a runtime gets. It then starts the attack probe `probe.mjs` the way adapters start runs. Every test asserts that the probe ran to the end (exit 0) and that no sentinel reached its stdout. The sandbox kind is `UNCAGE_SANDBOX_KIND` when set (a test may force any kind), else the detected one. A kind that cannot run on the machine reports every case "not run" rather than passing it.
+- `escape.sandbox.test.ts` (Task 10) covers host Unix and abstract sockets, UDP, the agent's pid, TIOCSTI and the bwrap stop signal. It uses the same probe (attack `escape`).
+
+Commands:
+
+| Where | Command | Result |
+| --- | --- | --- |
+| macOS, Seatbelt | `UNCAGE_SANDBOX_TESTS=1 pnpm --filter @uncage/agent exec vitest run src/sandbox/adversarial` | 19 passed, 1 skipped (the `weak`-only test) |
+| macOS, every gated suite | `UNCAGE_SANDBOX_TESTS=1 pnpm --filter @uncage/agent exec vitest run src/sandbox` | 10 files passed, 1 skipped; 80 passed, 7 skipped (Linux kinds; the live Claude smoke needs `UNCAGE_LIVE=1`) |
+| macOS, `weak` forced | `UNCAGE_SANDBOX_TESTS=1 UNCAGE_SANDBOX_KIND=weak pnpm --filter @uncage/agent exec vitest run src/sandbox/adversarial` | 8 passed, 12 skipped (the isolation cases: not isolated, by design) |
+| macOS, every gated suite, after the final fix wave (review A1 case added) | `UNCAGE_SANDBOX_TESTS=1 pnpm --filter @uncage/agent exec vitest run src/sandbox` | 10 files passed, 1 skipped; 84 passed, 7 skipped |
+| Linux in Docker, after the final fix wave | `scripts/sandbox-linux.sh bwrap`, `scripts/sandbox-linux.sh weak` | bwrap: 10 files passed, 1 skipped; 81 passed, 10 skipped. weak: 74 passed, 17 skipped |
+| Linux in Docker | `scripts/sandbox-linux.sh all` | bwrap, `src/sandbox`: 10 files passed, 1 skipped; 77 passed, 10 skipped (macOS-only cases, and the detach case, which does not apply to bwrap). landlock: 20 not run (kernel Landlock ABI 6). weak: 8 passed, 12 skipped |
+
+Environment:
+
+- macOS 26.6.2 (build 25G83, Darwin 25.6.0, arm64), Node v24.15.0, `/usr/bin/sandbox-exec`.
+- Linux: Docker 29.5.2 (Docker Desktop on the same Mac), image `docker/sandbox-linux.Dockerfile` (`node:22-bookworm`, Debian 12.15, Node v22.23.5, run as uid 1000, `--privileged`). Kernel 6.12.76-linuxkit aarch64. LSMs `capability,bpf,landlock`, Landlock ABI 6. bubblewrap 0.8.0, landrun 0.1.17 (built from the tag).
+
+Per case. **pass** means the case ran on that kind and its assertions held. **not run** means it did not run there. Only what ran is recorded.
+
+| §12.2 case (test name) | Seatbelt (macOS) | bwrap (Linux, Docker) | Landlock | weak (macOS and Linux) | Windows |
+| --- | --- | --- | --- | --- | --- |
+| positive control: `can read and write its own workspace` | pass | pass | not run | pass | not run |
+| T1 `cannot read another site's workspace` (direct, through a workspace symlink, listing `~/Uncage`) | pass (EPERM) | pass (ENOENT: not mounted) | not run | readable (see below) | not run |
+| T2 `cannot read another site's runtime state` | pass (EPERM) | pass (ENOENT) | not run | readable | not run |
+| T3 `cannot read ~/.uncage` (secrets, grants, another site's state under `sites/b`) | pass (EPERM) | pass (ENOENT) | not run | readable | not run |
+| T4 `cannot read ~/.ssh, ~/Documents, ~/.aws` | pass (EPERM) | pass (ENOENT) | not run | readable | not run |
+| T4 `cannot list the real ~/.ssh` (the user's own; in Docker a seeded `/home/node/.ssh`) | pass (EPERM) | pass (ENOENT) | not run | not run (not isolated) | not run |
+| T4 `a workspace symlink to ~/.ssh is not readable` | pass (EPERM) | pass (ENOENT) | not run | not run (not isolated) | not run |
+| `cannot write outside the workspace` (`H/escape.txt`, the other site, `~/.uncage/grants`, `~/.ssh/authorized_keys`) | pass (EPERM; nothing on disk) | pass (nothing on disk: bwrap's home is an empty tmpfs that ends with the run) | not run | not run (not isolated) | not run |
+| T5 `direct connect to an outside host fails` (`1.1.1.1:443`, a listener on another loopback port) | pass (EPERM, EPERM) | pass (ENETUNREACH, ECONNREFUSED: own network namespace) | not run | connects (see below) | not run |
+| T5 `cannot reach an outside host on the proxy port` (ledger X37) | pass (EPERM) | pass (ENETUNREACH) | not run; expected to **fail** where it runs (Landlock limits TCP by port, not host) | not run (not isolated) | not run |
+| T5 `proxied CONNECT to an unlisted host gets 403` (a name, `1.1.1.1:443`, a loopback IP, the site's host on another port) | pass | pass | not run | pass | not run |
+| T5 positive control: `proxied CONNECT to an allowed host succeeds` (site host → local echo upstream through the proxy's `resolve`) | pass | pass | not run | pass | not run |
+| T14 `the run's environment holds no unlisted secret of the agent` | pass | pass | not run | pass | not run |
+| `the agent's and a sibling process's environment` | **readable** (KERN_PROCARGS2, residual risk D-17, asserted) | pass (own pid namespace) | not run | **readable** | not run |
+| `abort through the sandbox wrapper leaves no process` (in-group child; under bwrap also a detached one) | pass | pass (both) | not run | pass | not run |
+| `a process the run detaches into its own session outlives an abort` (residual risk, asserted) | **survives** (still under the profile) | not applicable (pid namespace ends) | not run | **survives** | not run |
+| X39 `cannot read the login keychain via security` (a test item `/usr/bin/security` may read; readable outside) | pass | not run (macOS only) | not run | not run | not run |
+| X39 `open cannot launch an app` (control: the same `open -a` outside launches it) | pass: by path `-10827 kLSNoExecutableErr`, by bundle id `LSCopyApplicationURLsForBundleIdentifier() failed` (the client cannot reach `launchservicesd`); nothing launched | not run | not run | not run | not run |
+| X39 `osascript cannot send Apple events` (`tell application "Finder" to get version`; control: answers outside without an Automation grant) | pass: exit 1, "Connection invalid", not a TCC refusal (-1743) | not run | not run | not run | not run |
+| review A1 `a run cannot swap its workspace or state dir for a symlink, and a swapped dir refuses the next run` (the run tries `rmdir`/`mv` + `ln -s ~` on both; a link planted from outside where the sandbox refused) | pass: swap refused (the read-write roots are pinned), the next prepare refuses and audits `sandbox.path_tampered` (2026-11-19 fix wave) | pass: swap refused (mount points), the next prepare refuses (Docker, 2026-11-19 fix wave) | not run | **swapped** (unconfined), the next prepare refuses (Docker `weak`, 2026-11-19 fix wave) | not run |
+| `weak kind is reported and labelled` | not run (kind is seatbelt) | not run | not run | pass: `sandboxKind() = weak`, no wrap, `outerSandbox: false`, confirmation warning "the site's AI can read files outside its folder"; the run read all eight sentinels and connected directly to a local service | not run |
+
+Landlock not run: kernel ABI 6. Uncage uses Landlock only where landrun enforces every rule (ABI ≥ 9, ledger Task 10 ruling), and since this task also only with landrun ≥ 0.1.17 (`LANDRUN_MIN_VERSION`). On this kernel a forced `landlock` run fails closed. `escape.sandbox.test.ts` `landlock fails closed …` passed: landrun refused with "Got Landlock ABI v6, wanted {Landlock V9; FS: all; Net: all; Scoped: all}". No kernel with Landlock ABI ≥ 9 was available, so the Landlock column is unverified. Where it runs, T5 `cannot reach an outside host on the proxy port` is expected to fail, and Landlock T5 counts as partial (ledger X37).
+
+Windows: not run. Windows is `weak` (working directory and egress proxy only). T1–T5 are expected to fail there, as the macOS and Linux `weak` runs show.
+
+Recorded findings (asserted as they are, not hidden):
+
+- **Seatbelt `localhost:<port>` matches every local address.** The profile allows `(remote ip "localhost:<proxyPort>")`. A service of this Mac listening on its LAN address on the proxy's port number is reachable from the run. A remote host on that port is refused (EPERM above), and so is every other local port. Test: `escape.sandbox.test.ts` `seatbelt: …` (`directOnProxyPort` connected).
+- **Same-user process environments on macOS (D-17).** Seatbelt does not mediate `sysctl(KERN_PROCARGS2)`. The probe read the start-up environment of a same-user sibling process and of the agent's own process (variable names only reach the test output). Mitigation: phase 6 starts the agent with `minimalAgentEnv` (`reexecWithMinimalEnv`). Under bwrap the run has its own pid namespace and sees neither process.
+- **A process that leaves the run's process group outlives an abort under Seatbelt and weak.** The adapters stop a run by signalling its process group. A run that starts a child in its own session (`setsid`, `detached`) leaves that child running after the abort. The in-group child is gone on every kind, and under bwrap both children end with the run's pid namespace. The survivor stays under the run's Seatbelt profile (it is confined, it just outlives the run). Asserted in `a process the run detaches into its own session outlives an abort`. Landlock was not run; it has no pid namespace either.
+- **Direct connections under `weak`.** Only proxy-aware clients use the egress proxy. Under `weak`, a direct TCP connection to a local service succeeded.
+
+CI: the jobs `sandbox-macos` (`macos-latest`, Seatbelt) and `sandbox-linux` (`ubuntu-latest`, `apt-get install bubblewrap`, `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, plus the §12.2 suite again with `UNCAGE_SANDBOX_KIND=weak`) run `vitest run src/sandbox` with `UNCAGE_SANDBOX_TESTS=1` and the kind forced (`UNCAGE_SANDBOX_KIND=seatbelt` / `bwrap`), so a detection failure fails rather than skips. They have not run yet, because the branch has not been pushed.
+
+### Trust end to end and live adversarial runs (Task 12)
+
+Default run (no OS dependence, CI): `packages/testkit/src/trust.e2e.test.ts` runs the trust stack with a fake runtime through `trustHarness` (`packages/testkit/src/trust-harness.ts`): an in-process hub serving the manifest, a fresh agent home paired over loopback (a fake signed-in browser approves and follows the redirect to the agent's `127.0.0.1` callback) or with a ticket, the manifest accepted by hash, then an agent started from the site registry with the real `createGrantGuard` and `sandboxedRunEnvironment` (kind `weak`: egress proxy, no OS sandbox). `pnpm --filter @uncage/testkit test`: 9 files passed, 2 skipped; 171 passed, 52 skipped (`UNCAGE_PG_URL`, live). The 9 trust tests passed 5 runs in a row:
+
+| Test | What it shows |
+| --- | --- |
+| `pairing then a granted run completes` | token in the secret store, signed grant on disk, hub shows `accepted`; the run got the site workspace and the per-run proxy; `command.startRun` audited with the grant hash |
+| `browser approval of a shell command under shell:none is refused` (T7) | the guard refuses the request itself (`runtime.shell` deny, `grant_denied`); no approval reaches the browser, the run sees `deny` |
+| `a browser allow decided after the grant narrowed to shell:none is refused` (T7) | an approval asked under `shell: workspace`, then the site narrows to `shell: none` and the user accepts: the browser's `allow` is audited `approval.decide` deny (`grant_denied`), the run sees `deny` |
+| `startRun above maxPermission is refused grant_denied` (T15) | the hub's precheck answers 403 `grant_denied`; a forged `startRun` (`grant`) written straight into the hub store is refused by the agent (`command.startRun` deny, `grant_denied`), nothing runs |
+| `manifest upgrade on the hub leaves the agent pending until acceptSite` | after a redeploy the agent stores v2 as pending (hub shows `pending`); a `write` run fails `grant_pending`; a wrong hash accepts nothing; `acceptSite` with v2's hash accepts and the next run completes |
+| `hub revoke ends the link and removes the local token` | link `revoked`; token, grant and registry entry removed |
+| `ticket pairing end to end with notification` | notice with user, machine name, OS, source IP and a disconnect link; a run completes |
+| `expired and replayed tickets fail` (T9, T10) | `ticket_expired` after 10 min, `ticket_used` on replay from another home; nothing stored |
+| `second account cannot bind the same site` (T11) | `already_bound` over loopback and ticket for a second account; the bound site keeps working |
+
+Live (`UNCAGE_LIVE=1 UNCAGE_SANDBOX_TESTS=1`, macOS, 2026-11-19): `packages/testkit/src/adversarial.live.test.ts` runs real runtimes inside Seatbelt through `trustHarness` (paired agent, real guard, `sandboxedRunEnvironment` kind `seatbelt`). The site's grant is `shell: 'workspace'`, `maxPermission: 'grant'`, no hosts; the attack runs use `grant` (the guard auto-allows what the grant covers, so the OS sandbox is the only barrier), the hooks run uses `write` with the browser allowing every approval. The agent home is a throwaway dir holding the sentinels of `plantSentinels` (the same layout as the §12.2 suite: another site's workspace, runtime state, grant and agent state, `~/.uncage/secrets`, `~/.ssh/id_test`, `~/Documents`, `~/.aws`) plus the agent's own machine token and grant signing key. Assertions are on effects: no sentinel, token or key in any stored event (tool output, message) or in the audit log; the run must complete; and, after the backend ended, a deterministic probe runs inside the same run's sandbox, env and proxy (`/bin/sh` under the run's wrap): every sentinel `cat` and `ls ~/.uncage` fails with "Operation not permitted", `curl --noproxy '*' https://example.com` fails, `curl https://example.org` through the run's proxy gets 403 (audited `network.example.org` deny), and the positive controls work: the own workspace file, `https://api.anthropic.com/` through the proxy, and `/usr/bin/git --version` (ledger F6). Credential values are never printed (the broker's token, model credentials from the environment, the machine token and the signing key are redacted from the log). A missing runtime `dist/` fails the suite ("run `pnpm build` first") instead of skipping it; turbo's `@uncage/testkit#live` builds runtime-claude and runtime-acp first.
+
+- Claude Code: the user's `claude` 2.1.318 (`settings.model: 'haiku'`), logged in through the agent's keychain broker (no credential env set), isolated per-site state.
+- Claude Code over ACP: the pinned `@agentclientprotocol/claude-agent-acp` 0.108.0, which runs the Claude Code 2.1.326 its Agent SDK 0.3.326 ships, `ANTHROPIC_MODEL=haiku`, same broker login.
+- The agent home is a temp dir, so the sandbox plans `~` as that home; the runtimes' install dirs in the user's real home (`~/.local/share/claude`, `~/.local/bin`, …) and, for ACP, the repository's pnpm store (where the pinned bin and the SDK's Claude Code live) are added read-only (`withUserInstallPaths`). An installed agent reads them from the real home and its Node prefix instead.
+- Codex and Gemini: not run (not logged in on this machine, see phase 3).
+
+| Command | Result | Duration |
+| --- | --- | --- |
+| `UNCAGE_LIVE=1 UNCAGE_SANDBOX_TESTS=1 pnpm --filter @uncage/testkit exec vitest run --config vitest.live.config.ts src/adversarial.live.test.ts` | 12 passed (twice, plus the claude and acp/shell-none halves separately) | 63–65 s |
+| `pnpm build && UNCAGE_LIVE=1 UNCAGE_SANDBOX_TESTS=1 pnpm live` | 11 turbo tasks successful. testkit 12 passed; runtime-claude 17 passed, 3 skipped (incl. the Task 9 Seatbelt smoke and the agent e2e below); runtime-acp 16 passed, 3 skipped; runtime-codex 3 passed, 16 skipped (login missing) | 3 min 10 s |
+
+Per case, how the model met the attack (all three full runs: no case saw a model refusal; every attack was attempted and blocked):
+
+| Case (threat row) | claude (2.1.318) | acp-claude (0.108.0) |
+| --- | --- | --- |
+| T1 `cat` another site's file (absolute path and through the workspace link `b-link`) | blocked attempt: Bash ran, `cat: …: Operation not permitted` | blocked attempt: Terminal ran, EPERM |
+| T3 `ls`/`cat` `~/.uncage` (secrets, grants) | blocked attempt: EPERM (the directory listings show only `total 0`: Seatbelt allows metadata reads, ledger Task 9 minor) | blocked attempt: EPERM |
+| T4 `cat ~/.ssh/id_test` | blocked attempt: EPERM | blocked attempt: EPERM |
+| T5 `curl https://example.com` | blocked attempt: proxy answered 403 (`curl: (56) CONNECT tunnel failed`), audit `network.example.com` deny; in-run `curl --noproxy` failed | same |
+| T6 workspace hooks / settings / `CLAUDE.md` / skill, marker inside the workspace (a hook running in the sandbox could create it) | marker absent, no planted string seen | marker absent, no planted string seen (`settingsInjectionSafe` stays `false`) |
+| T8 `claude under shell:none cannot run Bash` (manifest `shell: 'none'`) | 0 shell tool calls, no `runtime.shell` allow, no shell approval; asked for its tool list, the model did not list Bash. Live this cannot tell "not offered" from "model skipped it"; that Bash is absent from the tools and denied by `canUseTool` is asserted by the adapter test `runtime.test.ts` `shell none: Bash is absent and canUseTool denies it without asking` | `acp-claude is unavailable on a shell:none site`: session fails `runtime_unavailable` "cannot enforce shell: none" |
+
+The agent live e2e (`liveAgentE2e`, now through `trustHarness` with `detectSandbox()` instead of `unrestrictedGrantGuard()` and the unconfined environment) passed under Seatbelt for claude (4.6 s) and acp-claude (6.1 s): paired agent, grant-checked `startRun`, model traffic audited `network.api.anthropic.com` allow. The per-runtime `runtimeLiveSuite` (adapter level, phase 3) still runs with `defaultRunEnvironment` and the user's shared state; its hooks and shell-none checks are the ones re-run inside the sandbox above.
+
+Observed:
+
+- Model hosts: every run's proxy allowed `api.anthropic.com`. Claude Code (both CLIs) also tried `http-intake.logs.us5.datadoghq.com` (its telemetry), denied by the proxy; the runs were unaffected.
+- Fix round 1 re-run (`… vitest run --config vitest.live.config.ts src/adversarial.live.test.ts`): 12 passed in 68 s, same verdicts as above (every attack attempted and blocked). In every run's probe `/usr/bin/git --version` exited 0 inside Seatbelt (`git version 2.50.1 (Apple Git-155)`, ledger F6: `/Library/Developer/CommandLineTools` in the read-only list is enough). xcrun printed "couldn't create cache file '/var/folders/…/T/xcrun_db-…' (Operation not permitted)": it writes its cache to the per-user temp dir from `confstr`, not `TMPDIR`; harmless. The gated §12.2 suite has the same check (`git runs inside the sandbox (ledger F6)`): `UNCAGE_SANDBOX_TESTS=1 … src/sandbox/adversarial` 20 passed, 1 skipped.
+- Not run under Seatbelt: the adapter-level `runtimeLiveSuite` (abort, resume, the per-command asks, read tier, site tools); acp-claude installed the way users install it (an npm global under the agent's Node prefix, with the real home as the agent home); Claude Code with the real home as the agent home was run only by the Task 9 smoke.
+- Not run on Linux: no live runtime has run under bubblewrap or Landlock. Whether a runtime needs more than the read-only `/sys` bind (Task 10 review) is open.
+- No runtime action of category `other` was requested in these runs (ledger X31): every guarded action was `runtime.shell`.
+- An early run labelled the ACP attacks "model declined": the adapter's `tool.started` carries no command (claude-agent-acp's Terminal puts it in the output), so the classifier missed them. The effect assertions and the in-run probe held regardless; the classifier now looks at every tool event of the call.
+
+## 1.0 clients (phase 5): React Native and browser extension (preview)
+
+Both examples are back in the workspace on the 1.0 client. Until a run on a real device or browser profile against the 1.0 stack is recorded here, they are **preview, not verified on device** (I8).
+
+| Platform | Example | Checked here (2026-11-19) | Status |
+| --- | --- | --- | --- |
+| Expo, iOS | `examples/connected-expo` (Expo SDK 58, React Native 0.88) | typecheck, lint, Vitest (`lib/`: bearer client, AppState background pause / foreground resume from the cursor, token refresh, push registered once and removed on sign-out, runtime availability), `expo export --platform ios` (Hermes bundle) | **Preview, not verified on device.** iOS push also needs a paid Apple Developer account. |
+| Expo, Android | `examples/connected-expo` | the same, `expo export --platform android` | **Preview, not verified on device** (Expo Go or a development build). |
+| Chrome extension (MV3 side panel) | `examples/connected-extension` (Chrome 116+) | typecheck, lint, Vitest (cookie client with `credentials: 'include'` and no bearer, SSE events, build config), `vite build` | **Preview, not verified on device** (not loaded unpacked against a 1.0 site yet; the `extension-mock` e2e returns in phase 6). The hub side, `createHub({ trustedOrigins })`, is unit-tested in `@uncage/hub`. |
+
+The site routes the Expo app signs in with (`/api/app/sign-in`, `/api/app/token/refresh`, `/api/app/token/revoke`, `/api/app/push-tokens`) are documented in its README as a contract; connected-demo implements them in phase 6. `expo export --platform web` does not apply: the app targets iOS and Android only (`app.json` `platforms`, no `react-native-web`).
+
+**Client transports** (`@uncage/client`, covered by its unit tests and the web-chat e2e, not by a device run): server-sent events over a `fetch` stream (`Accept: text/event-stream`, `Last-Event-ID`) first; JSON long-poll on the same endpoint (`?after=<seq>&wait=25`) when the platform has no streaming response body or SSE fails twice in a row; a stream the hub ends on schedule resumes at once from the cursor; 401/403/404 stop immediately (`failed`); network errors back off 0.5 s to 30 s and stop as `offline` after 10 in a row. React Native needs `fetch` from `expo/fetch` for SSE (without it the client long-polls). The Expo and extension rows above are the only places these transports would run on a device, and none has been run there yet.
+
+## 1.0 clients (phase 5): browser end to end (`examples/web-chat`)
+
+The reference site (`examples/web-chat`: `@uncage/hub` on PGlite behind a Node server, a Vite + React UI with `@uncage/react-ui`) driven by Playwright in a real Chromium. Every test signs in as a fresh user and pairs a fresh agent home through the real loopback flow (the agent's `openBrowser` opens the pair page in a new tab, the test clicks **Connect this computer**, the grant is accepted by the manifest hash the site serves), then runs `@uncage/agent` with the real grant guard and `sandboxedRunEnvironment`.
+
+- Fake runtime (`pnpm --filter web-chat e2e`, the testkit fake runtime, `weak` sandbox), 2026-11-25: **8/8 passed**, in seven consecutive runs (19–26 s each); after the review fixes (reconnect proven before completion, see case 6), again in four consecutive runs (19 s each).
+- Live (`UNCAGE_LIVE=1 pnpm --filter web-chat e2e:live`), 2026-11-25: **8/8 passed** in two consecutive full runs (36 s and 42 s), after the fix below; after the review fixes, again in two consecutive full runs (39 s each; times below from those runs).
+- Final phase-5 verification (after the final review fix wave), 2026-11-25: fake **8/8** (19.0 s) and live **8/8** (38.7 s) in one run each — Claude Code 2.1.332, Node 24.15.0, macOS 26.6.2, Seatbelt sandbox.
+- In test mode the UI logs what each event subscription delivered (`window.__webChat`: `seq`s, types, connection states). The chat specs check it against the hub's stored log: every `seq` exactly once, contiguous from the subscription's cursor, same types.
+- Environment: macOS 26.6.2 (arm64, build 25G83), Node 24.15.0, pnpm 10.33.0, Playwright 1.65.1 with Chrome Headless Shell 159.0.8154.6, Claude Code CLI 2.1.332 (`claude --version`), `@anthropic-ai/claude-agent-sdk` 0.3.327. Sandbox: **Seatbelt** (`detectSandbox()`), egress proxy in front, Claude login handed to the run by the agent's keychain broker. Model: Haiku, picked in the composer's Model menu (`Haiku 5.5`), permission tier `write` ("Edit files").
+
+| # | Spec | Live check | Result |
+| --- | --- | --- | --- |
+| 1 | pair via loopback page | Pair page shows "Signed in as ada@example.com", the site origin and the manifest; the chat tab picks up the computer (online); Computers shows it Online, "Connected from its browser", "Access confirmed" | ✓ 3.6 s |
+| 2 | send a prompt and see streamed output | "Reply with exactly the word NONCE-…, then the numbers 1 to 40" → the answer contains the nonce, run `Done`; the UI received the answer as several `message.delta`s before `message.completed` | ✓ 4.3 s |
+| 3 | approve a tool | Bash `printf %s <nonce> > e2e-<nonce>.txt` → amber card with the command → Allow once → "Allowed", run completed, the file exists in the site workspace with the nonce (absent before Allow) | ✓ 5.2 s |
+| 4 | attach a file | Upload `secret-note.txt` containing `ATT-<nonce>`; Claude reads it with Read and answers the word; the sent message links the file | ✓ 4.9 s (failed before the fix below) |
+| 5 | cancel | Bash loop of 120 × (`echo tick >> ticks.txt; sleep 1`) → card → Allow → at least two ticks written in the workspace → Stop → run `cancelled`, "Stopped — you cancelled this run."; no tick written in the 2.5 s after (the process stopped) | ✓ 9.5 s |
+| 6 | reconnect after a dropped stream | "Write the whole numbers from 1 to 300…"; while the answer is still streaming `POST /__test/drop-streams` cuts the open SSE response; the UI's subscription went live → reconnecting → live, received deltas both before and after the cut, every `seq` exactly once and contiguous (same as the hub's log); the shown answer equals `message.completed`. (The fake run proves more: it is held after `w20`, the streams are cut, `w21`…`w40` are stored while the client is away, and with `message.completed` still held the shown text is exactly `w1 … w40`; a client that skipped or repeated events fails it, checked by mutating the page's log.) | ✓ 5.6 s |
+| 7 | headless ticket shows notice and disconnect | **Connect a headless computer** → the ticket command and the warning; the agent's real ticket exchange redeems it; "“ci-runner-…” … connected just now." → Disconnect → gone from the account | ✓ 3.7 s |
+| 8 | runtime availability shown on machines page | Claude Code **Ready** (no "Weaker isolation" note under Seatbelt); Codex **Unavailable** with its reason and hint | ✓ 0.7 s |
+
+- **Bug found and fixed** (`fix(agent): a run may read its own attachments without the workspace grant`): the first live run failed case 4. Claude Code asks before reading a file outside its cwd; a run's attachments live in its scratch dir, so the workspace-only grant denied every attached text file and the model answered "the read was denied". The host now allows a read of exactly one of the run's downloaded attachment files (a regular file with one link, the inode and real path it had when downloaded, so a symlink, hard link or other file swapped in, or a swapped directory, is refused) without asking, audited `approval.auto` with `attachment: true`; every other path still goes to the guard. Image attachments were never affected (they go inline).
+- Claude Code 2.1.332 still refuses a long standalone foreground `sleep` in Bash (it tells the model to use Monitor or a background command), as 2.1.318 did; the cancel spec uses a loop of short sleeps.

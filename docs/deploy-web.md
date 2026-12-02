@@ -4,6 +4,8 @@
 
 ## 1. Vercel：官网 + 帮助站
 
+官网和帮助站在工作区一起构建。CI 会检查三语页面、链接、示例代码以及构建产物中的 canonical、sitemap 和 llms.txt。
+
 推荐复用现在那个 `connected-demo` 项目（它的网址会从报错页变成官网）。也可以新建项目，设置相同。
 
 > **网址已定为 https://uncage-dev.vercel.app。** 每个 npm 包的 homepage、各个 README 和帮助站的默认地址（`apps/docs/src/nav.mjs` 的 `SITE_ORIGIN`）都指向它。以后换域名（例如绑定自定义域名）时，要把这些引用一次性改掉，并同步 `SITE_URL`。
@@ -30,20 +32,21 @@
 1. New project → Deploy from GitHub repo → 选 `ptmafia/uncage`。
 2. 服务 **Settings → Config-as-code** 路径填 `examples/connected-demo/railway.json`。
 3. **Variables**：
-   - `DEMO_PUBLIC=1`、`DOCS_URL=<第 1 步的网址>/docs/`。
+   - `DEMO_PUBLIC=1` 为浏览器和 Expo 客户端分配随机访客身份。
    - `DEMO_SECRET`（推荐）：用 `openssl rand -base64 48` 生成；设了之后重新部署不会让访客掉登录。
-   - `TRUST_PROXY=1`：Railway 的边缘会覆盖 `X-Forwarded-For`，最右边一项就是访客 IP，限流才能按访客区分（镜像里不再默认开启）。
-   - 自定义域名走 Cloudflare 代理时再加 `CLIENT_IP_HEADER=x-real-ip`（或 `cf-connecting-ip`），否则所有访客共用一个限流桶。
+   - 可用 `CLIENT_IP_HEADER` 指定由可信代理设置的客户端 IP 请求头，例如 Cloudflare 的 `cf-connecting-ip`。Hub 在配对通知和限流中使用该地址。
    - `railway.json` 设置了 `watchPatterns`：只有 demo、`packages/`、`pnpm-lock.yaml` 或 `.dockerignore` 变化时才重新部署（没有 Volume 时每次部署都会清空数据）。
 4. **Networking → Generate Domain**，得到 `https://xxx.up.railway.app`。
 5. 回到官网的 Vercel 项目，把这个地址（Vercel 方案则是 demo 项目的 `https://<项目>.vercel.app`）填进 `PUBLIC_DEMO_URL`，重新部署。
 
-**选项 B：Vercel（FaaS 模式）。** 在 Vercel 里**另建一个项目**，和第 1 步的官网项目分开（`connected-demo` 这个项目已经改作官网，所以 demo 项目要换一个新名字，例如 `uncage-demo`）。Root Directory 设为 `examples/connected-demo`，并准备一个 Postgres（例如 Vercel Marketplace 里的 Neon，用带连接池的连接串）。构建命令、环境变量（`DATABASE_URL`、`DEMO_PUBLIC=1`、`DEMO_SECRET`、`CRON_SECRET`、`PUBLIC_URL`）和每天一次的维护 Cron，全部照 `examples/connected-demo/DEPLOY.md` 的 “Vercel (FaaS mode)” 一节。网页里发送的附件在这种模式下最大 4 MB。
-
-费用：Railway Hobby $5/月（含 $5 用量，demo 一般够用）。想零成本可用 Render 免费档（会休眠，冷启动约 30 秒，重启清数据）。
+**选项 B：Vercel（FaaS 模式）。** 在 Vercel 里**另建一个项目**，和第 1 步的官网项目分开（`connected-demo` 这个项目已经改作官网，所以 demo 项目要换一个新名字，例如 `uncage-demo`）。Root Directory 设为 `examples/connected-demo`，并准备一个 Postgres（例如 Vercel Marketplace 里的 Neon，用带连接池的连接串）。构建命令、环境变量（`UNCAGE_FAAS=1`、`DATABASE_URL`、`DEMO_PUBLIC=1`、`DEMO_SECRET`、`CRON_SECRET`、`PUBLIC_URL`）和 `/api/cron/sweep` 的每日维护任务见 [Vercel and HTTP-only mode](../examples/connected-demo/DEPLOY.md#vercel-and-http-only-mode)。
 
 ## 3. 收尾
 
 - 原来的 GitHub Pages 部署已删除；组织里不需要再开 Pages。
 - CI 里 "Docs" 工作流改名为 **Web**（只做构建与检查，不部署）。如果仓库设置了必需的状态检查（branch protection），把旧的 `build` / `Docs` 换成 `Web`。
-- 验收：打开官网三种语言 → 点 "Docs" 进入对应语言的帮助站 → "在线体验" → 进 demo，用自己的电脑跑一遍。
+- 部署后验收 canonical、sitemap 和 llms.txt：
+  ```sh
+  SITE_URL=https://uncage-dev.vercel.app pnpm smoke:web
+  ```
+- 打开官网下载或安装入口、三种语言的帮助站和在线 Demo。用 1.0 CLI 配对并完成一次实际运行。

@@ -2,16 +2,16 @@
  * Everything that depends on where the app is pointed (read at `expo start` / EAS build time):
  *
  * - `EXPO_PUBLIC_HUB_URL` — the website (connected-demo), e.g. `http://192.168.1.20:3200` in Expo Go
- *   or `https://demo.example.com` for a build. Its host gets the app link for `/device`:
- *   Android `intentFilters` (autoVerify; the site serves `/.well-known/assetlinks.json` from
- *   `ANDROID_PACKAGE` + `ANDROID_SHA256`) and, with `APPLE_TEAM_ID`, iOS `associatedDomains`
- *   (`applinks:<host>`; the site serves `apple-app-site-association` from `APPLE_TEAM_ID` +
- *   `IOS_BUNDLE_ID`; not verified on a device). Both need an https site.
+ *   or `https://demo.example.com` for a build. A plain-http LAN host turns on cleartext traffic for
+ *   Android development builds.
  * - `ANDROID_PACKAGE` / `IOS_BUNDLE_ID` — the app ids (defaults below; use your own for a build).
  * - `EAS_PROJECT_ID` — the EAS project (`eas init` prints it); needed for push tokens.
  * - `GOOGLE_SERVICES_JSON` — path to Firebase's `google-services.json` (FCM, Android push); defaults
  *   to `./google-services.json` when that file exists (git-ignored). On EAS, a file environment variable.
- * - `APPLE_TEAM_ID` — enables the iOS associated domain (universal links; paid Apple account).
+ * - `APPLE_TEAM_ID` — the Apple team for iOS builds (push needs a paid Apple Developer account).
+ *
+ * 1.0 has no app links: computers connect from the computer itself (`uncage connect <site>`), so the
+ * 0.4 `/device` link into this app is gone.
  */
 import { existsSync } from 'node:fs';
 import type { ConfigContext, ExpoConfig } from 'expo/config';
@@ -68,27 +68,11 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       ...config.ios,
       bundleIdentifier: bundleId,
       ...(appleTeamId ? { appleTeamId } : {}),
-      // Universal links need https and a paid Apple Developer account (the entitlement fails to
-      // sign without one), so they are added only with APPLE_TEAM_ID. Not verified on a device.
-      ...(https && url && appleTeamId ? { associatedDomains: [`applinks:${url.hostname}`] } : {}),
     },
     android: {
       ...config.android,
       package: androidPackage,
       ...(googleServicesFile ? { googleServicesFile } : {}),
-      // App Links need https; the site proves the link with /.well-known/assetlinks.json.
-      ...(https && url
-        ? {
-            intentFilters: [
-              {
-                action: 'VIEW',
-                autoVerify: true,
-                data: [{ scheme: 'https', host: url.hostname, path: '/device' }],
-                category: ['BROWSABLE', 'DEFAULT'],
-              },
-            ],
-          }
-        : {}),
     },
     plugins,
     extra: {

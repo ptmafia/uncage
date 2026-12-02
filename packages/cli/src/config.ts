@@ -1,125 +1,108 @@
-import { readFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { AcpRuntimesSchema, DEFAULT_ACP_RUNTIMES, type AcpRuntimesConfig } from '@uncage/agent';
-import { parse } from 'yaml';
+import { agentDir } from '@uncage/agent';
 import { z } from 'zod';
+import { CliError } from './output.js';
 
-export interface UncageConfig {
-  server: { port: number; eventRetentionDays: number };
-  security: { allowedOrigins: string[]; approvalTtlMs: number; allowBypass: boolean };
-  workspace: { allowedRoots: string[]; default: string };
-  runtimes: { claude: { enabled: boolean }; codex: { enabled: boolean; command?: string[] }; acp: AcpRuntimesConfig };
-}
+/** The ACP presets `@uncage/runtime-acp` knows (its `ACP_PRESETS` ids). */
+export const ACP_PRESET_IDS = ['claude', 'gemini', 'opencode'] as const;
 
-export const CONFIG_FILE = 'uncage.config.yaml';
-export const DEFAULT_PORT = 4783;
-
-/** Shape of `uncage.config.yaml`. Every object level is strict: unknown keys are rejected. */
-export const ConfigSchema = z
+const AcpPresetEntry = z.object({ preset: z.enum(ACP_PRESET_IDS) }).strict();
+const AcpCustomEntry = z
   .object({
-    server: z
-      .object({
-        port: z.number().int().min(0).max(65535).default(DEFAULT_PORT),
-        eventRetentionDays: z.number().positive().default(7),
-      })
-      .strict()
-      .default({ port: DEFAULT_PORT, eventRetentionDays: 7 }),
-    security: z
-      .object({
-        allowedOrigins: z.array(z.string()).default([]),
-        approvalTtlMs: z.number().int().positive().default(600_000),
-        /** Enables the `bypassPermissions` permission mode. */
-        allowBypass: z.boolean().default(false),
-      })
-      .strict()
-      .default({ allowedOrigins: [], approvalTtlMs: 600_000, allowBypass: false }),
-    workspace: z
-      .object({
-        allowedRoots: z.array(z.string()).min(1).optional(),
-        default: z.string().optional(),
-      })
-      .strict()
-      .default({}),
-    runtimes: z
-      .object({
-        claude: z.object({ enabled: z.boolean().default(true) }).strict().default({ enabled: true }),
-        codex: z
-          .object({ enabled: z.boolean().default(true), command: z.array(z.string()).min(1).optional() })
-          .strict()
-          .default({ enabled: true }),
-        /** ACP agents: same schema as `runtimes.acp` in ~/.uncage/agent.yaml. */
-        acp: AcpRuntimesSchema.default(DEFAULT_ACP_RUNTIMES),
-      })
-      .strict()
-      .default({ claude: { enabled: true }, codex: { enabled: true }, acp: DEFAULT_ACP_RUNTIMES }),
+    /** `acp-<name>` (the runtime id sites see). */
+    id: z.string().regex(/^acp-[a-z0-9][a-z0-9-]{0,62}$/, 'must be acp-<name> (lowercase letters, digits, dashes)'),
+    displayName: z.string().min(1).max(100),
+    /** The agent's argv; the first entry is found on PATH (no shell). */
+    command: z.array(z.string().min(1)).min(1),
+    env: z.record(z.string(), z.string()).optional(),
   })
   .strict();
+
+const ExtraRuntime = z
+  .object({
+    /** The runtime's id (`meta.id` must match, else the runtime is unavailable). */
+    id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
+    /**
+     * The module to import: a package name, an absolute path, a `file:` URL, or a path relative to
+     * `~/.uncage`. Its export (`export`, default `default`) is a `Runtime` or a factory called with `options`.
+     */
+    module: z.string().min(1),
+    export: z.string().min(1).optional(),
+    options: z.unknown().optional(),
+  })
+  .strict();
+
+/** `<home>/.uncage/config.json`. Every object level is strict: unknown keys are rejected. */
+export const CliConfigSchema = z
+  .object({
+    runtimes: z
+      .object({
+        claude: z.object({ enabled: z.boolean() }).strict().default({ enabled: true }),
+        codex: z.object({ enabled: z.boolean() }).strict().default({ enabled: true }),
+        /** ACP agents offered besides Claude Code and Codex: presets or custom commands. */
+        acp: z.array(z.union([AcpPresetEntry, AcpCustomEntry])).default([{ preset: 'gemini' }, { preset: 'opencode' }]),
+        /** Further runtime modules (a runtime package of your own; the e2e suite loads the testkit fake). */
+        extra: z.array(ExtraRuntime).default([]),
+      })
+      .strict()
+      .default({ claude: { enabled: true }, codex: { enabled: true }, acp: [{ preset: 'gemini' }, { preset: 'opencode' }], extra: [] }),
+    dashboard: z
+      .object({ port: z.number().int().min(0).max(65535).optional() })
+      .strict()
+      .default({}),
+  })
+  .strict();
+
+export type CliConfig = z.infer<typeof CliConfigSchema>;
+export type AcpConfigEntry = CliConfig['runtimes']['acp'][number];
+export type ExtraRuntimeConfig = CliConfig['runtimes']['extra'][number];
+
+/** The CLI's config file of `home`. */
+export const configFile = (home: string): string => join(agentDir(home), 'config.json');
 
 function formatIssues(file: string, err: z.ZodError): string {
   const lines = err.issues.map((i) => {
     if (i.code === 'unrecognized_keys') {
       const base = i.path.join('.');
-      return i.keys.map((k) => `  - unknown key "${base ? `${base}.` : ''}${k}" (not a supported option)`).join('\n');
+      return i.keys.map((k) => `  - unknown key "${base ? `${base}.` : ''}${k}"`).join('\n');
     }
     return `  - ${i.path.join('.') || '(root)'}: ${i.message}`;
   });
-  return `Invalid ${file}:\n${lines.join('\n')}`;
+  return `${file} is not valid:\n${lines.join('\n')}\nFix or remove it, then run the command again.`;
+}
+
+/** Reads `<home>/.uncage/config.json` with defaults (all defaults when it does not exist). */
+export async function loadConfig(home: string): Promise<CliConfig> {
+  const file = configFile(home);
+  let raw: unknown = {};
+  try {
+    raw = JSON.parse(await readFile(file, 'utf8'));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new CliError('config_invalid', `Could not read ${file}: ${e instanceof Error ? e.message : String(e)}. Fix or remove it, then run the command again.`);
+    }
+  }
+  const parsed = CliConfigSchema.safeParse(raw);
+  if (!parsed.success) throw new CliError('config_invalid', formatIssues(file, parsed.error));
+  return parsed.data;
 }
 
 /**
- * Loads `./uncage.config.yaml` (optional), applies defaults, then env overrides (`UNCAGE_PORT`;
- * `UNCAGE_ALLOW_BYPASS=1` turns `security.allowBypass` on). A project file cannot consent to
- * downloading agents: `runtimes.acp.enable` / `consented` are ignored with a warning (`warn`).
+ * Writes `config` (validated) to `<home>/.uncage/config.json` (0600, atomically). Keys left at their
+ * defaults are written too.
  */
-export async function loadConfig(
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  warn: (message: string) => void = (m) => console.error(`! ${m}`),
-): Promise<UncageConfig> {
-  const path = join(cwd, CONFIG_FILE);
-  let raw: unknown = {};
+export async function saveConfig(home: string, config: CliConfig): Promise<void> {
+  const parsed = CliConfigSchema.parse(config);
+  const file = configFile(home);
+  await mkdir(agentDir(home), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    raw = parse(await readFile(path, 'utf8')) ?? {};
+    await writeFile(tmp, `${JSON.stringify(parsed, null, 2)}\n`, { mode: 0o600 });
+    await rename(tmp, file);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw new Error(`Could not read ${path}: ${e instanceof Error ? e.message : String(e)}`, { cause: e });
-    }
+    await rm(tmp, { force: true });
+    throw e;
   }
-  const parsed = ConfigSchema.safeParse(raw);
-  if (!parsed.success) throw new Error(formatIssues(CONFIG_FILE, parsed.error));
-  const c = parsed.data;
-  const { enable, consented } = c.runtimes.acp;
-  if (enable.length > 0 || Object.keys(consented).length > 0) {
-    const ids = [...new Set([...enable, ...Object.keys(consented)])];
-    warn(
-      `${CONFIG_FILE}: runtimes.acp.enable/consented are ignored (a project file cannot consent to running downloaded agents). ` +
-        `Local Mode (uncage serve) runs only agents installed on this computer: presets and agents found on PATH, and runtimes.acp.agents[] from this file. ` +
-        `Agents started through npx/uvx (${ids.join(', ')}) run only in Connected Mode, after: ${ids.map((id) => `uncage runtimes enable ${id}`).join('; ')}`,
-    );
-  }
-
-  let port = c.server.port;
-  if (env.UNCAGE_PORT !== undefined && env.UNCAGE_PORT !== '') {
-    port = Number(env.UNCAGE_PORT);
-    if (!Number.isInteger(port) || port < 0 || port > 65535) {
-      throw new Error(`UNCAGE_PORT must be an integer between 0 and 65535 (got "${env.UNCAGE_PORT}").`);
-    }
-  }
-
-  return {
-    server: { port, eventRetentionDays: c.server.eventRetentionDays },
-    security: { ...c.security, allowBypass: c.security.allowBypass || env.UNCAGE_ALLOW_BYPASS === '1' },
-    workspace: {
-      allowedRoots: c.workspace.allowedRoots ?? [cwd],
-      default: c.workspace.default ?? c.workspace.allowedRoots?.[0] ?? cwd,
-    },
-    runtimes: {
-      claude: c.runtimes.claude,
-      codex: {
-        enabled: c.runtimes.codex.enabled,
-        ...(c.runtimes.codex.command ? { command: c.runtimes.codex.command } : {}),
-      },
-      acp: { ...c.runtimes.acp, enable: [], consented: {} },
-    },
-  };
 }

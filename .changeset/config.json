@@ -2,7 +2,7 @@
   "$schema": "https://unpkg.com/@changesets/config@3.1.1/schema.json",
   "changelog": "@changesets/cli/changelog",
   "commit": false,
-  "fixed": [["@uncage/*"]],
+  "fixed": [["@uncage/agent", "@uncage/cli", "@uncage/client", "@uncage/hub", "@uncage/protocol", "@uncage/react", "@uncage/react-ui", "@uncage/runtime-acp", "@uncage/runtime-claude", "@uncage/runtime-codex"]],
   "linked": [],
   "access": "public",
   "baseBranch": "main",

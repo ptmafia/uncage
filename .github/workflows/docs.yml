@@ -2,11 +2,9 @@ name: Web
 
 # Builds the official site (apps/site) and the help site (apps/docs) as one static output and checks it.
 # Deployment is Vercel's Git integration (vercel.json at the repo root); this workflow needs no secrets.
-# Browser e2e (apps/site `pnpm e2e`) stays local-only.
+# The website and CLI browser suites run in the CI e2e job.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_call:
   workflow_dispatch:
 
 concurrency:
@@ -30,5 +28,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:web
       - run: pnpm check:web
+      - run: pnpm smoke:web apps/site/dist
       - run: pnpm --filter docs check:snippets
       - run: pnpm --filter docs exec node scripts/check-i18n.ts

@@ -1,0 +1,15 @@
+set timeout 45
+set domain [lindex $argv 0]
+spawn -noecho {*}[lrange $argv 1 end]
+expect {
+  -exact "Type $domain to allow, anything else cancels:" {
+    send -- "$domain\r"
+    exp_continue
+  }
+  timeout { exit 124 }
+  eof {
+    set result [wait]
+    if {[lindex $result 2] != 0 || [llength $result] != 4} { exit 1 }
+    exit [lindex $result 3]
+  }
+}

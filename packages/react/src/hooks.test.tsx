@@ -1,308 +1,174 @@
-import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react';
-import type { ActiveRunInfo, SessionSettings } from '@uncage/protocol';
-import { StrictMode, useEffect, type ReactNode } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  useApprovals,
-  useAttachments,
-  useAttachmentUrl,
-  useMachines,
-  useMessages,
-  useRun,
-  useRunningSessions,
-  useSession,
-  useSessions,
-  useSessionSettings,
-} from './hooks.js';
+import { act, cleanup, render, renderHook, waitFor } from '@testing-library/react';
+import { StrictMode, type ReactNode } from 'react';
+import { afterEach, describe, expect, it } from 'vitest';
+import { useApprovals, useComposer, useConnection, useMachines, useSession, useSessions } from './hooks.js';
 import { UncageProvider } from './provider.js';
-import { approval, eventFactory, fakeClient, machine, run, session, snapshot } from './test-fixtures.js';
+import { ev, fakeClient, fakeVisibility, flush, sessionView } from './test-fixtures.js';
 
 afterEach(cleanup);
 
-function Chat() {
-  const { timeline, messages } = useMessages();
-  const { run: current, isActive, send } = useRun();
-  const { connection } = useSession();
-  const { pending } = useApprovals();
-  return (
-    <div>
-      <button onClick={() => void send('hi there')}>send</button>
-      <span data-testid="state">{`${current?.state ?? 'none'}:${String(isActive)}:${connection}:${pending.length}`}</span>
-      <ul>
-        {timeline.map((item) =>
-          item.kind === 'message' ? (
-            <li key={item.id}>{`${messages[item.id]!.role}: ${messages[item.id]!.text}`}</li>
-          ) : null,
-        )}
-      </ul>
-    </div>
-  );
-}
+const wrap = (client: ReturnType<typeof fakeClient>['client'], strict = false) =>
+  function W({ children }: { children: ReactNode }) {
+    const tree = <UncageProvider client={client}>{children}</UncageProvider>;
+    return strict ? <StrictMode>{tree}</StrictMode> : tree;
+  };
 
-function Select({ id }: { id: string }) {
-  const { activeSessionId, select } = useSessions();
-  return activeSessionId ? null : <button onClick={() => void select(id)}>open</button>;
-}
+const caps = {
+  models: [{ id: 'opus', label: 'Opus' }],
+  efforts: ['low', 'high'],
+};
 
 describe('hooks', () => {
-  it('useRun().send then events → useMessages renders assistant text', async () => {
+  it('useSession follows the log and returns items in seq order, runs and the active run', async () => {
     const f = fakeClient();
-    render(
-      <UncageProvider client={f.client}>
-        <Select id="ses_1" />
-        <Chat />
-      </UncageProvider>,
-    );
-    await waitFor(() => expect(f.client.listSessions).toHaveBeenCalled());
-    await act(async () => screen.getByText('open').click());
-    act(() => f.state('live'));
-    await act(async () => screen.getByText('send').click());
-    expect(f.client.startRun).toHaveBeenCalledWith('ses_1', { prompt: 'hi there' });
-    expect(screen.getByText('user: hi there')).toBeTruthy();
-    expect(screen.getByTestId('state').textContent).toBe('queued:true:live:0');
-
-    const ev = eventFactory();
+    const { result } = renderHook(() => useSession('ses_1'), { wrapper: wrap(f.client) });
+    await waitFor(() => expect(f.open()).toHaveLength(1));
     act(() => {
-      f.emit(ev('run.started', { run: run({ prompt: 'hi there' }) }));
-      f.emit(ev('run.updated', { runId: 'run_1', state: 'running' }));
-      f.emit(ev('message.started', { messageId: 'm1', role: 'assistant' }));
-      f.emit(ev('message.delta', { messageId: 'm1', chunkIndex: 0, text: 'Hello, ' }));
-      f.emit(ev('message.delta', { messageId: 'm1', chunkIndex: 1, text: '世界' }));
+      f.open()[0]!.state('live');
+      f.open()[0]!.push(
+        ev(1, 'run.queued', { run: { id: 'run_1', state: 'queued' }, prompt: 'hi', permission: 'write' }, 'run_1'),
+        ev(2, 'message.delta', { messageId: 'm1', chunkIndex: 0, text: 'Hel' }, 'run_1'),
+        ev(3, 'tool.started', { toolId: 't1', name: 'Bash' }, 'run_1'),
+        ev(4, 'message.delta', { messageId: 'm1', chunkIndex: 1, text: 'lo' }, 'run_1'),
+      );
     });
-    expect(screen.getByText('assistant: Hello, 世界')).toBeTruthy();
-    act(() => f.emit(ev('approval.requested', { approval: approval() })));
-    expect(screen.getByTestId('state').textContent).toBe('running:true:live:1');
-    act(() => {
-      f.emit(ev('approval.resolved', { approval: approval({ state: 'approved', version: 2 }) }));
-      f.emit(ev('run.completed', { runId: 'run_1', durationMs: 3 }));
-    });
-    expect(screen.getByTestId('state').textContent).toBe('completed:false:live:0');
-    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+    await waitFor(() => expect(result.current.items).toHaveLength(3));
+    expect(result.current.items.map((i) => i.kind)).toEqual(['user', 'assistant', 'tool']);
+    expect(result.current.items[1]).toMatchObject({ text: 'Hello', streaming: true });
+    expect(result.current.activeRun?.id).toBe('run_1');
+    expect(result.current.runs.map((r) => r.id)).toEqual(['run_1']);
+    expect(result.current.connection).toBe('live');
+    await waitFor(() => expect(result.current.session?.machineId).toBe('mac_1'));
   });
 
-  it('provider survives StrictMode remount and disposes the subscription on unmount', async () => {
+  it('useSession closes the stream on unmount and survives StrictMode', async () => {
     const f = fakeClient();
-    function AutoSelect() {
-      const { select } = useSessions();
-      useEffect(() => void select('ses_1'), [select]);
-      return null;
-    }
-    const view = render(
-      <StrictMode>
-        <UncageProvider client={f.client}>
-          <AutoSelect />
-          <Chat />
-        </UncageProvider>
-      </StrictMode>,
-    );
-    await waitFor(() => expect(f.subs.filter((s) => !s.closed)).toHaveLength(1));
-    const ev = eventFactory();
-    act(() => {
-      f.emit(ev('run.started', { run: run({ prompt: 'restored' }) }));
+    const visibility = fakeVisibility(true);
+    const { unmount } = renderHook(() => useSession('ses_1'), {
+      wrapper: ({ children }) => <StrictMode><UncageProvider client={f.client} adapters={{ visibility: visibility.adapter }}>{children}</UncageProvider></StrictMode>,
     });
-    expect(screen.getByText('user: restored')).toBeTruthy();
-    view.unmount();
-    expect(f.subs.every((s) => s.closed)).toBe(true);
-  });
-});
-
-describe('composer hooks', () => {
-  const wrapper = (f: ReturnType<typeof fakeClient>) =>
-    function W({ children }: { children: ReactNode }) {
-      return <UncageProvider client={f.client}>{children}</UncageProvider>;
-    };
-
-  it('update during active run sets pendingForNextRun until the run ends', async () => {
-    const caps = { ...session().capabilities, efforts: ['low' as const, 'high' as const] };
-    const f = fakeClient(() => snapshot({ session: session({ capabilities: caps }) }));
-    f.client.updateSettings.mockImplementation(async (_id: string, patch: Partial<SessionSettings>) =>
-      session({ capabilities: caps, settings: { permissionMode: 'default', ...patch } }),
-    );
-    const { result } = renderHook(
-      () => ({ settings: useSessionSettings(), sessions: useSessions(), run: useRun() }),
-      { wrapper: wrapper(f) },
-    );
-    expect(result.current.settings.settings).toEqual({ permissionMode: 'default' });
-    await act(async () => result.current.sessions.select('ses_1'));
-    expect(result.current.settings.capabilities?.efforts).toEqual(['low', 'high']);
-    await act(async () => void (await result.current.settings.update({ effort: 'low' })));
-    expect(result.current.settings.pendingForNextRun).toBe(false);
-    await act(async () => void (await result.current.run.send('go')));
-    await act(async () => void (await result.current.settings.update({ effort: 'high' })));
-    expect(result.current.settings.settings.effort).toBe('high');
-    expect(result.current.settings.pendingForNextRun).toBe(true);
-    // Back to the run-start values: nothing is pending any more.
-    await act(async () => void (await result.current.settings.update({ effort: 'low' })));
-    expect(result.current.settings.pendingForNextRun).toBe(false);
-    await act(async () => void (await result.current.settings.update({ effort: 'high' })));
-    expect(result.current.settings.pendingForNextRun).toBe(true);
-    const ev = eventFactory();
-    act(() => f.emit(ev('run.completed', { runId: 'run_1', durationMs: 1 })));
-    expect(result.current.settings.pendingForNextRun).toBe(false);
+    await waitFor(() => expect(f.open()).toHaveLength(1));
+    expect(visibility.listeners.size).toBe(1);
+    unmount();
+    expect(f.open()).toHaveLength(0);
+    expect(visibility.listeners.size).toBe(0);
   });
 
-  it('useAttachments exposes items, ready and rejections; useAttachmentUrl uses the client', async () => {
+  it('useConnection reports paused after the last session watcher is gone', async () => {
+    const f = fakeClient();
+    const { result, rerender } = renderHook(({ watch }) => {
+      useSession(watch ? 'ses_1' : undefined);
+      return useConnection('ses_1');
+    }, { initialProps: { watch: true }, wrapper: wrap(f.client) });
+    await waitFor(() => expect(f.open()).toHaveLength(1));
+    act(() => f.open()[0]!.state('live'));
+    await waitFor(() => expect(result.current.state).toBe('live'));
+    rerender({ watch: false });
+    await waitFor(() => expect(result.current.state).toBe('paused'));
+  });
+
+  it('useComposer: send, settings, permissions capped by the site, runtime models', async () => {
+    const f = fakeClient();
+    f.client.machines.mockResolvedValue([
+      { id: 'mac_1', name: 'Mac', os: 'darwin', lastSeenAt: '', online: true, runtimes: [{ id: 'fake', available: true, capabilities: caps as never }] },
+    ]);
+    const { result } = renderHook(() => ({ c: useComposer('ses_1'), s: useSession('ses_1') }), { wrapper: wrap(f.client) });
+    await waitFor(() => expect(result.current.c.models).toEqual(caps.models));
+    expect(result.current.c.efforts).toEqual(['low', 'high']);
+    expect(result.current.c.permissions).toEqual(['read', 'write']);
+    expect(result.current.c.permission).toBe('write');
+    expect(result.current.c.canSend).toBe(false);
+
+    act(() => result.current.c.setDraft('do it'));
+    act(() => result.current.c.setPermission('read'));
+    await waitFor(() => expect(result.current.c.canSend).toBe(true));
+    expect(result.current.c.permission).toBe('read');
+    await act(async () => {
+      await result.current.c.setModel('opus');
+    });
+    expect(f.client.updateSettings).toHaveBeenCalledWith('ses_1', { model: 'opus' });
+    await waitFor(() => expect(result.current.c.model).toBe('opus'));
+
+    await act(async () => {
+      expect(await result.current.c.send()).toBe(true);
+    });
+    expect(f.client.startRun).toHaveBeenCalledWith('ses_1', { prompt: 'do it', permission: 'read' });
+    expect(result.current.c.draft).toBe('');
+
+    act(() => f.open()[0]!.push(ev(1, 'run.queued', { run: { id: 'run_1', state: 'queued' }, prompt: 'do it', permission: 'read' }, 'run_1')));
+    await waitFor(() => expect(result.current.c.canStop).toBe(true));
+    act(() => result.current.c.setDraft('more'));
+    await flush();
+    expect(result.current.c.canSend).toBe(false);
+    await act(async () => {
+      await result.current.c.stop();
+    });
+    expect(f.client.cancelRun).toHaveBeenCalledWith('run_1');
+  });
+
+  it('useComposer: attachments upload and count as uploading', async () => {
     const f = fakeClient();
     let release!: () => void;
-    f.client.uploadAttachment.mockImplementation(async (sessionId: string, file: { name: string }) => {
-      await new Promise<void>((r) => (release = r));
-      return { id: 'att_1', sessionId, name: file.name, mime: 'text/plain', size: 1, kind: 'file' as const, sha256: '', createdAt: '' };
-    });
-    const caps = { ...session().capabilities, attachments: { images: true, files: true, maxBytes: 100 } };
-    f.client.snapshot.mockResolvedValue(snapshot({ session: session({ capabilities: caps }) }));
-    const { result } = renderHook(
-      () => ({ att: useAttachments(), sessions: useSessions(), url: useAttachmentUrl('att_9') }),
-      { wrapper: wrapper(f) },
+    f.client.uploadFile.mockImplementationOnce(
+      (_s, file: { name: string }) => new Promise((r) => (release = () => r({ id: 'fil_1', sessionId: 'ses_1', name: file.name, mediaType: 'text/plain', bytes: 1, sha256: '', state: 'ready', origin: 'upload', createdAt: '' }))),
     );
-    expect(result.current.url).toBe('/api/uncage/attachments/att_9');
-    expect(result.current.att.ready).toBe(true);
-    await act(async () => result.current.sessions.select('ses_1'));
-    act(() => result.current.att.add([new File(['x'], 'a.txt'), new File([new Uint8Array(101)], 'b.txt')]));
-    expect(result.current.att.items.map((i) => i.name)).toEqual(['a.txt']);
-    expect(result.current.att.rejected).toEqual([{ name: 'b.txt', reason: 'size' }]);
-    expect(result.current.att.ready).toBe(false);
+    const { result } = renderHook(() => useComposer('ses_1'), { wrapper: wrap(f.client) });
+    await act(async () => {
+      await result.current.addFiles([new File(['x'], 'a.txt', { type: 'text/plain' })]);
+    });
+    expect(result.current.uploading).toBe(true);
+    expect(result.current.attachments[0]).toMatchObject({ name: 'a.txt', status: 'uploading' });
     await act(async () => release());
-    expect(result.current.att.items[0]!.status).toBe('ready');
-    expect(result.current.att.ready).toBe(true);
-    act(() => result.current.att.clear());
-    expect(result.current.att.items).toEqual([]);
-    expect(result.current.att.rejected).toEqual([]);
+    await waitFor(() => expect(result.current.attachments[0]).toMatchObject({ status: 'ready', file: { id: 'fil_1' } }));
+    expect(result.current.uploading).toBe(false);
   });
 
-  describe('useRunningSessions', () => {
-    let visibility: DocumentVisibilityState = 'visible';
-    beforeEach(() => {
-      vi.useFakeTimers();
-      visibility = 'visible';
-      vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
-    });
-    afterEach(() => {
-      vi.useRealTimers();
-      vi.restoreAllMocks();
-    });
-    const setVisibility = (v: DocumentVisibilityState) => {
-      visibility = v;
-      document.dispatchEvent(new Event('visibilitychange'));
-    };
-    const info: ActiveRunInfo = { runId: 'run_9', sessionId: 'ses_9', sessionTitle: 'Other', state: 'running' };
-
-    it('useRunningSessions polls and stops when hidden', async () => {
-      const f = fakeClient();
-      f.client.listActiveRuns.mockResolvedValue([info]);
-      const { result, unmount } = renderHook(() => useRunningSessions(), { wrapper: wrapper(f) });
-      await act(async () => {});
-      expect(f.client.listActiveRuns).toHaveBeenCalledTimes(1);
-      expect(result.current).toEqual({ runs: [info], count: 1 });
-      await act(async () => vi.advanceTimersByTimeAsync(3000));
-      expect(f.client.listActiveRuns).toHaveBeenCalledTimes(2);
-      await act(async () => vi.advanceTimersByTimeAsync(3000));
-      expect(f.client.listActiveRuns).toHaveBeenCalledTimes(3);
-
-      act(() => setVisibility('hidden'));
-      await act(async () => vi.advanceTimersByTimeAsync(10_000));
-      expect(f.client.listActiveRuns).toHaveBeenCalledTimes(3);
-
-      f.client.listActiveRuns.mockResolvedValue([]);
-      await act(async () => setVisibility('visible'));
-      expect(f.client.listActiveRuns).toHaveBeenCalledTimes(4);
-      expect(result.current.count).toBe(0);
-      await act(async () => vi.advanceTimersByTimeAsync(3000));
-      expect(f.client.listActiveRuns).toHaveBeenCalledTimes(5);
-
-      unmount();
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(f.client.listActiveRuns).toHaveBeenCalledTimes(5);
-    });
-
-    it('refreshes on local run events', async () => {
-      const f = fakeClient();
-      const { result } = renderHook(() => ({ running: useRunningSessions(), sessions: useSessions(), run: useRun() }), {
-        wrapper: wrapper(f),
-      });
-      await act(async () => result.current.sessions.select('ses_1'));
-      const before = f.client.listActiveRuns.mock.calls.length;
-      f.client.listActiveRuns.mockResolvedValue([{ ...info, runId: 'run_1', sessionId: 'ses_1' }]);
-      await act(async () => void (await result.current.run.send('go')));
-      expect(f.client.listActiveRuns.mock.calls.length).toBe(before + 1);
-      expect(result.current.running.count).toBe(1);
-      f.client.listActiveRuns.mockResolvedValue([]);
-      const ev = eventFactory();
-      await act(async () => f.emit(ev('run.completed', { runId: 'run_1', durationMs: 1 })));
-      expect(f.client.listActiveRuns.mock.calls.length).toBe(before + 2);
-      expect(result.current.running.count).toBe(0);
-    });
-  });
-});
-
-describe('useMachines', () => {
-  const wrap = (f: ReturnType<typeof fakeClient>) =>
-    function Wrapper({ children }: { children: ReactNode }) {
-      return <UncageProvider client={f.client}>{children}</UncageProvider>;
-    };
-
-  it('detects Local Mode from a daemon 404 (no machines, not connected)', async () => {
+  it('useApprovals lists pending approvals and decides', async () => {
     const f = fakeClient();
-    const { result } = renderHook(() => useMachines(), { wrapper: wrap(f) });
-    await waitFor(() => expect(result.current.mode).toBe('local'));
-    expect(result.current.connected).toBe(false);
-    expect(result.current.machines).toEqual([]);
-    expect(result.current.current).toBeUndefined();
-  });
-
-  it('connected: lists machines, the selected one and select()', async () => {
-    const f = fakeClient(undefined, { machines: [machine({ id: 'a', name: 'A' }), machine({ id: 'b', name: 'B', online: false })] });
-    const { result } = renderHook(() => useMachines(), { wrapper: wrap(f) });
-    await waitFor(() => expect(result.current.connected).toBe(true));
-    expect(result.current.selected?.id).toBe('a');
-    expect(result.current.current?.id).toBe('a');
-    act(() => result.current.select('b'));
-    expect(result.current.selected).toMatchObject({ id: 'b', online: false });
-  });
-
-  it('current is the open session\'s own machine (session.machineId), also after a page reload', async () => {
-    const onB = session({ id: 'ses_b', machineId: 'b' });
-    const f = fakeClient(() => snapshot({ session: onB }), {
-      machines: [machine({ id: 'a' }), machine({ id: 'b', online: false })],
+    const { result } = renderHook(() => ({ s: useSession('ses_1'), a: useApprovals('ses_1') }), { wrapper: wrap(f.client) });
+    await waitFor(() => expect(f.open()).toHaveLength(1));
+    act(() => f.open()[0]!.push(ev(1, 'approval.requested', { approval: { id: 'apr_1', title: 'Run ls?' } })));
+    await waitFor(() => expect(result.current.a.pending.map((a) => a.id)).toEqual(['apr_1']));
+    await waitFor(() => expect(result.current.s.session).toBeDefined());
+    await act(async () => {
+      await result.current.a.decide('apr_1', 'deny');
     });
-    f.client.listSessions.mockResolvedValue([onB]);
-    // A fresh provider + store is what a reload gives: nothing remembered in memory.
-    for (let load = 0; load < 2; load++) {
-      const { result, unmount } = renderHook(() => ({ m: useMachines(), s: useSessions() }), { wrapper: wrap(f) });
-      await waitFor(() => expect(result.current.m.connected).toBe(true));
-      expect(result.current.m.selected?.id).toBe('a');
-      expect(result.current.m.current?.id).toBe('a');
-      await act(async () => result.current.s.select('ses_b'));
-      expect(result.current.m.selected?.id).toBe('a');
-      expect(result.current.m.current).toMatchObject({ id: 'b', online: false });
-      expect(result.current.m.currentId).toBe('b');
-      unmount();
-    }
+    expect(f.client.decide).toHaveBeenCalledWith('apr_1', 'deny', 'mac_1');
+    expect(result.current.a.pending).toEqual([]);
   });
 
-  it('a session whose machine is no longer listed has currentId but no current', async () => {
-    const gone = session({ id: 'ses_g', machineId: 'gone' });
-    const f = fakeClient(() => snapshot({ session: gone }), { machines: [machine({ id: 'a' })] });
-    const { result } = renderHook(() => ({ m: useMachines(), s: useSessions() }), { wrapper: wrap(f) });
-    await waitFor(() => expect(result.current.m.connected).toBe(true));
-    await act(async () => result.current.s.select('ses_g'));
-    expect(result.current.m.currentId).toBe('gone');
-    expect(result.current.m.current).toBeUndefined();
+  it('useMachines and useSessions load once and act', async () => {
+    const f = fakeClient({ sessions: [sessionView(), sessionView({ id: 'ses_2' })] });
+    const { result } = renderHook(() => ({ m: useMachines(), s: useSessions() }), { wrapper: wrap(f.client) });
+    await waitFor(() => expect(result.current.m.machines).toHaveLength(1));
+    await waitFor(() => expect(result.current.s.sessions).toHaveLength(2));
+    act(() => result.current.s.select('ses_2'));
+    await waitFor(() => expect(result.current.s.current).toBe('ses_2'));
+    await act(async () => {
+      await result.current.m.revoke('mac_1');
+    });
+    expect(result.current.m.machines).toEqual([]);
+    expect(f.client.machines).toHaveBeenCalledTimes(1);
   });
 
-  it('watch polls while mounted and stops on unmount', async () => {
-    vi.useFakeTimers();
-    try {
-      const f = fakeClient(undefined, { machines: [machine()] });
-      const { unmount } = renderHook(() => useMachines({ watch: true }), { wrapper: wrap(f) });
-      await act(async () => vi.advanceTimersByTimeAsync(0));
-      const n = f.client.machines.mock.calls.length;
-      await act(async () => vi.advanceTimersByTimeAsync(3000));
-      expect(f.client.machines.mock.calls.length).toBe(n + 1);
-      unmount();
-      await vi.advanceTimersByTimeAsync(9000);
-      expect(f.client.machines.mock.calls.length).toBe(n + 1);
-    } finally {
-      vi.useRealTimers();
-    }
+  it('useConnection reports the selected session and reconnects it', async () => {
+    const f = fakeClient();
+    const { result } = renderHook(() => ({ s: useSession('ses_1'), c: useConnection(), list: useSessions() }), { wrapper: wrap(f.client) });
+    act(() => result.current.list.select('ses_1'));
+    await waitFor(() => expect(f.open()).toHaveLength(1));
+    act(() => f.open()[0]!.state('offline'));
+    await waitFor(() => expect(result.current.c.state).toBe('offline'));
+    expect(result.current.c.visible).toBe(true);
+    act(() => result.current.c.reconnect());
+    expect(f.open()[0]!.sub.reconnect).toHaveBeenCalled();
+  });
+
+  it('hooks outside a provider throw a clear error', () => {
+    expect(() => render(<Probe />)).toThrow(/inside <UncageProvider>/);
   });
 });
+
+function Probe() {
+  useSessions();
+  return null;
+}

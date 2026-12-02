@@ -4,12 +4,10 @@
  * therefore refused unless the Worker is reached as localhost / 127.0.0.1 / [::1] or
  * `ALLOW_DEMO_LOGIN=1` is set (only for a throwaway demo). In a real website delete this file
  * and the /login route, and return your own signed-in user from `getUser` in src/hub.ts — that
- * is the only seam the hub uses for browser requests (`{ id, name }` or `null`).
+ * is the only seam the hub uses for browser requests (`{ id, label }` or `null`).
  *
  * The cookie is `<name>.<HMAC-SHA256(name)>` signed with `DEMO_SECRET` via `crypto.subtle`.
  */
-import type { HubUser } from '@uncage/hub';
-
 export const COOKIE = 'cf_demo_user';
 /** A secret shorter than this is refused (a guessable key lets anyone forge a sign-in). */
 export const MIN_SECRET_BYTES = 32;
@@ -73,7 +71,7 @@ function cookieValue(req: Request): string | undefined {
 }
 
 /** The signed-in user of a request, or `null` (no cookie, or a forged / malformed one). */
-export async function userFromRequest(req: Request, secret: string | undefined): Promise<HubUser | null> {
+export async function userFromRequest(req: Request, secret: string | undefined): Promise<{ id: string; label: string } | null> {
   const value = cookieValue(req);
   if (!value) return null;
   const dot = value.lastIndexOf('.');
@@ -82,5 +80,5 @@ export async function userFromRequest(req: Request, secret: string | undefined):
   if (dot <= 0 || !validUserName(name) || !sig) return null;
   // crypto.subtle.verify compares in constant time.
   const ok = await crypto.subtle.verify('HMAC', await hmacKey(secret), sig, encoder.encode(name));
-  return ok ? { id: `user:${name}`, name } : null;
+  return ok ? { id: `user:${name}`, label: name } : null;
 }

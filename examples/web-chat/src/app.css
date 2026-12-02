@@ -1,0 +1,14 @@
+/* The site's own chrome around the Uncage components (they style themselves with --uncage-* vars). */
+.wc-shell { display: flex; flex-direction: column; height: 100%; background: var(--uncage-canvas); }
+.wc-bar {
+  display: flex; align-items: center; gap: 16px; padding: 0 16px; height: 44px; flex: none;
+  border-bottom: 1px solid var(--uncage-border-soft); background: var(--uncage-surface);
+  font: 14px/1 system-ui, sans-serif; color: var(--uncage-ink-2);
+}
+.wc-bar a { color: var(--uncage-ink-2); text-decoration: none; }
+.wc-bar a:hover, .wc-bar a[aria-current='page'] { color: var(--uncage-ink); }
+.wc-bar nav { display: flex; gap: 14px; }
+.wc-brand { font-weight: 600; color: var(--uncage-ink); }
+.wc-me { margin-left: auto; color: var(--uncage-ink-3); }
+.wc-main { flex: 1; min-height: 0; }
+.wc-page { max-width: 680px; margin: 0 auto; padding: 32px 16px; display: grid; gap: 32px; }

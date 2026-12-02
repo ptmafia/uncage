@@ -1,248 +1,188 @@
-/**
- * Traditional mode: machine WebSockets on a Node HTTP server. Builds a `MachineLink` per socket
- * and feeds it to the hub's transport-neutral `MachineHub`; owns what only a socket has (the
- * upgrade, the hello timeout, ping/pong heartbeats, close codes).
- */
-import type { IncomingMessage, Server } from 'node:http';
+import { STATUS_CODES, type IncomingMessage, type Server } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { UncageError } from '@uncage/core/errors';
-import { MAX_FRAME_BYTES, parseAgentFrame, type AgentFrame } from '@uncage/protocol';
-import { WebSocket, WebSocketServer, type RawData } from 'ws';
-import { LINK_CLOSE, type LocalLink, type MachineHub } from '../machines.js';
-import type { MachineRecord } from '../store/store.js';
-import { HUB_INTERNALS, type Hub, type HubInternalsHandle } from '../types.js';
-import { randomHex, unrefTimer } from '../web.js';
+import { AGENT_WS_CLOSE, MAX_AGENT_FRAME_BYTES } from '@uncage/protocol';
+import type { RawData, WebSocket } from 'ws';
+import type { Hub } from '../hub.js';
+import { silentLogger, type HubLogger } from '../logger.js';
+import { nodeRequestHeaders, nodeRequestUrl } from './request.js';
 
-/** Close codes the hub uses on machine sockets. */
-export const CLOSE = {
-  ...LINK_CLOSE,
-  /** Protocol violation (malformed frame, no hello first). */
-  policy: 1008,
-  helloTimeout: 4408,
-  /** Agent too old (`upgrade_required` was sent first). */
-  upgrade: 4426,
-  /** Agent speaks a newer protocol than this hub. */
-  hubTooOld: 4505,
-  /** Missed heartbeats. */
-  offline: 4000,
-} as const;
+export type AttachWebSocketOptions = {
+  /** Upgrade path. Default `${hub.basePath}/agent/ws`. */
+  path?: string;
+  /** Ping interval; a socket that misses two pongs in a row is terminated. Default 30 s. */
+  heartbeatMs?: number;
+  /** Receives unexpected failures while upgrading (they are answered 500 or the socket is destroyed). Default: the hub's logger. */
+  logger?: HubLogger;
+};
 
-const HELLO_TIMEOUT_MS = 10_000;
-/** After sending a close frame to a retired socket, how long before the TCP connection is cut. */
-export const CLOSE_GRACE_MS = 500;
+const CLOSE_GRACE_MS = 1_000;
+const DETACH_GRACE_MS = 2_000;
+const NOT_FOUND = 'HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n';
 
-/** Hubs with a WebSocket server attached (one at a time: one offered URL, one maintenance timer). */
-const attached = new WeakSet<MachineHub>();
-
-function internals(hub: Hub): HubInternalsHandle {
-  const h = (hub as Partial<Hub>)[HUB_INTERNALS];
-  if (!h) throw new Error('attachWebSocket: not a hub created by createHub');
-  return h;
+/** Writes a refusal `Response` as a raw HTTP/1.1 response on a not-yet-upgraded socket, then ends it. */
+async function refuse(socket: Duplex, res: Response): Promise<void> {
+  const body = Buffer.from(await res.arrayBuffer());
+  let head = `HTTP/1.1 ${res.status} ${res.statusText || STATUS_CODES[res.status] || ''}\r\n`;
+  res.headers.forEach((value, name) => {
+    if (name !== 'content-length' && name !== 'connection') head += `${name}: ${value}\r\n`;
+  });
+  head += `content-length: ${body.length}\r\nconnection: close\r\n\r\n`;
+  if (socket.destroyed) return;
+  socket.write(head);
+  socket.end(body);
 }
 
+const toText = (data: RawData): string =>
+  Array.isArray(data) ? Buffer.concat(data).toString('utf8') : Buffer.from(data as Buffer).toString('utf8');
+
 /**
- * Accepts machine WebSockets on `server` at `path` (default `<basePath>/agent`), the traditional
- * mode transport; agents are offered `ws` at `path` (before `http`) until detached. Also runs `hub.maintain()` every
- * `maintenance.intervalMs` (default 60 s) in this long-running process. Returns a function that stops accepting new sockets
- * (connected machines stay until `hub.close()`); `hub.close()` detaches too. One server per hub
- * at a time: a second call before detaching throws.
- *
- *   const server = app.listen(3000);
- *   attachWebSocket(hub, server);
+ * Serves the agent WebSocket transport on a Node HTTP server: upgrades on `path` go through
+ * `hub.agentChannel` (a refusal is written as a plain HTTP response), every other upgrade is left
+ * to the server's other listeners (answered 404 when there is none). `ws` is an optional peer,
+ * loaded here on first use. Resolves to `detach()`: stops accepting upgrades, closes this adapter's
+ * sockets with 1001 and waits (bounded) for their channels to end.
  */
-export function attachWebSocket(hub: Hub, server: Server, o: { path?: string } = {}): () => void {
-  const h = internals(hub);
-  const { machines, logger } = h;
-  const path = o.path ?? `${h.basePath}/agent`;
-  if (!path.startsWith('/')) throw new Error(`attachWebSocket: path must start with "/" (got "${path}")`);
-  if (machines.isClosed) throw new Error('attachWebSocket: the hub is closed');
-  if (attached.has(machines)) throw new Error('attachWebSocket: this hub already has a WebSocket server attached (call its detach function first)');
-  attached.add(machines);
-  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES });
+export async function attachWebSocket(
+  hub: Pick<Hub, 'basePath' | 'agentChannel'> & Partial<Pick<Hub, 'logger'>>,
+  server: Server,
+  opts: AttachWebSocketOptions = {},
+): Promise<() => Promise<void>> {
+  let wsModule: typeof import('ws');
+  try {
+    wsModule = await import('ws');
+  } catch (e) {
+    throw new Error(`attachWebSocket needs the optional peer dependency "ws" (>=8): install it. (${String(e)})`, {
+      cause: e,
+    });
+  }
+  const { WebSocketServer } = wsModule;
+  const path = opts.path ?? `${hub.basePath}/agent/ws`;
+  const heartbeatMs = opts.heartbeatMs ?? 30_000;
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_AGENT_FRAME_BYTES });
+  const logger = opts.logger ?? hub.logger ?? silentLogger;
+  const sockets = new Set<WebSocket>();
+  /** Every channel this adapter opened that has not ended yet: detach() waits for them. */
+  const channels = new Set<Promise<unknown>>();
   let detached = false;
 
-  const listener = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    let pathname: string;
-    try {
-      pathname = new URL(req.url ?? '/', 'http://hub').pathname;
-    } catch {
-      return;
-    }
-    if (pathname !== path) return; // someone else's upgrade (e.g. a dev server's HMR)
-    // Detached or closing: a retryable 503, never 401 (the agent would take it for a revoked token).
-    if (detached || machines.isClosed) {
-      socket.end(
-        `HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nConnection: close\r\n\r\n` +
-          JSON.stringify({ error: new UncageError('internal_error', { message: 'The hub is shutting down; reconnect.', hint: 'Reconnect: another instance will serve the request.' }).toBody() }),
-      );
-      return;
-    }
-    const m = /^Bearer (\S+)$/i.exec(req.headers.authorization ?? '');
-    (m?.[1] ? machines.authenticate(m[1]) : Promise.resolve(null))
-      .then((machine) => {
-        if (detached || machines.isClosed) {
-          socket.end(`HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\n\r\n`);
-          return;
-        }
-        if (!machine) return refuseToken(req, socket);
-        wss.handleUpgrade(req, socket, head, (ws) => onSocket(ws, machine, machines, h, logger));
-      })
-      .catch((err: unknown) => {
-        logger.error({ err }, 'machine upgrade failed');
-        socket.destroy();
+  const serve = (ws: WebSocket, channel: Exclude<Awaited<ReturnType<Hub['agentChannel']>>, Response>) => {
+    sockets.add(ws);
+    let gone = false;
+    const onGone = () => {
+      if (gone) return;
+      gone = true;
+      clearInterval(heartbeat);
+      sockets.delete(ws);
+      channel.close();
+    };
+    ws.on('close', onGone);
+    ws.on('error', onGone);
+
+    /** Replies not sent yet: the socket closes only after they are out. */
+    const sending = new Set<Promise<void>>();
+    ws.on('message', (data) => {
+      const p = channel.receive(toText(data)).then((reply) => {
+        if (reply !== null && ws.readyState === ws.OPEN) ws.send(reply);
       });
-  };
-  /** A missing or wrong token: counts against the `agent_auth` limit like HTTP; 429 once over it, else 401. */
-  async function refuseToken(req: IncomingMessage, socket: Duplex): Promise<void> {
-    try {
-      const headers = new Headers();
-      for (const [k, v] of Object.entries(req.headers)) if (typeof v === 'string') headers.set(k, v);
-      const ip = req.socket.remoteAddress;
-      await h.agentAuthFailed(new Request(`http://hub${req.url ?? '/'}`, { headers }), ip ? { clientIp: ip } : {});
-    } catch (err) {
-      if (err instanceof UncageError && err.code === 'rate_limited') {
-        const retry = Number(err.details?.['retryAfterSec']) || 60;
-        socket.end(
-          `HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: ${retry}\r\nConnection: close\r\n\r\n` + JSON.stringify({ error: err.toBody() }),
-        );
+      sending.add(p);
+      void p.finally(() => sending.delete(p));
+    });
+
+    void channel.closed.then(async ({ code, reason }) => {
+      await Promise.allSettled([...sending]);
+      if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(code, reason);
+      setTimeout(() => {
+        if (ws.readyState !== ws.CLOSED) ws.terminate();
+      }, CLOSE_GRACE_MS).unref();
+    });
+
+    let pongSincePing = true;
+    let missed = 0;
+    ws.on('pong', () => (pongSincePing = true));
+    const heartbeat = setInterval(() => {
+      missed = pongSincePing ? 0 : missed + 1;
+      if (missed >= 2) {
+        ws.terminate();
         return;
       }
-      logger.error({ err }, 'counting a failed machine token failed');
+      pongSincePing = false;
+      if (ws.readyState === ws.OPEN) ws.ping();
+    }, heartbeatMs);
+    heartbeat.unref();
+  };
+
+  const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    let pathname: string | null;
+    try {
+      pathname = new URL(req.url ?? '/', 'http://x').pathname;
+    } catch {
+      pathname = null;
     }
-    socket.end(
-      `HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n` +
-        JSON.stringify({ error: new UncageError('unauthorized', { message: 'Missing or invalid machine token.', hint: 'Run `uncage setup <site>` again to pair this machine.' }).toBody() }),
-    );
-  }
+    if (pathname !== path) {
+      // Not ours. When no other listener can answer it, the socket would hang unauthenticated forever.
+      if (server.listenerCount('upgrade') === 1) {
+        socket.on('error', () => {});
+        socket.end(NOT_FOUND);
+      }
+      return;
+    }
+    socket.on('error', () => {});
+    void (async () => {
+      let channel: Awaited<ReturnType<Hub['agentChannel']>>;
+      try {
+        channel = await hub.agentChannel(new Request(nodeRequestUrl(req), { headers: nodeRequestHeaders(req) }));
+      } catch (e) {
+        logger.warn('uncage hub: agent upgrade failed', { url: req.url, error: String(e) });
+        channel = Response.json({ code: 'internal', message: 'Internal error' }, { status: 500 });
+      }
+      if (channel instanceof Response) {
+        await refuse(socket, channel);
+        return;
+      }
+      const open = channel;
+      const settled: Promise<unknown> = open.closed.then(() => channels.delete(settled));
+      channels.add(settled);
+      if (detached || socket.destroyed) {
+        open.close();
+        socket.destroy();
+        return;
+      }
+      // A handshake `ws` aborts (bad headers) never calls back: the socket's close ends the channel.
+      socket.once('close', () => open.close());
+      wss.handleUpgrade(req, socket, head, (ws) => serve(ws, open));
+    })().catch((e: unknown) => {
+      logger.warn('uncage hub: agent upgrade failed', { url: req.url, error: String(e) });
+      socket.destroy();
+    });
+  };
+  server.on('upgrade', onUpgrade);
 
-  server.on('upgrade', listener);
-  h.enableWebSocket({ path });
-
-  // Long-running process: maintenance on a timer (same code path as FaaS; the lease keeps
-  // several nodes to one run per interval).
-  const sweep = setInterval(() => void hub.maintain().catch((err: unknown) => logger.error({ err }, 'maintenance failed')), h.maintenance.intervalMs);
-  unrefTimer(sweep);
-
-  const detach = () => {
+  return async () => {
     if (detached) return;
     detached = true;
-    attached.delete(machines);
-    h.disableWebSocket();
-    clearInterval(sweep);
-    server.off('upgrade', listener);
+    server.off('upgrade', onUpgrade);
+    const open = [...sockets];
+    await Promise.all(
+      open.map(
+        (ws) =>
+          new Promise<void>((resolve) => {
+            if (ws.readyState === ws.CLOSED) return resolve();
+            const timer = setTimeout(() => ws.terminate(), DETACH_GRACE_MS);
+            ws.once('close', () => {
+              clearTimeout(timer);
+              resolve();
+            });
+            ws.close(AGENT_WS_CLOSE.goingAway, 'server detached');
+          }),
+      ),
+    );
+    // Each channel ends once its socket is gone, after its in-flight replies (bounded).
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled([...channels]),
+      new Promise<void>((r) => (timer = setTimeout(r, DETACH_GRACE_MS))),
+    ]);
+    clearTimeout(timer);
     wss.close();
   };
-  machines.onClose(detach);
-  return detach;
-}
-
-function onSocket(ws: WebSocket, machine: MachineRecord, machines: MachineHub, h: HubInternalsHandle, logger: HubInternalsHandle['logger']): void {
-  const ac = new AbortController();
-  let heartbeat: ReturnType<typeof setInterval> | undefined;
-  let helloSeen = false;
-  let awaitingPong = false;
-  let missed = 0;
-  // `fail` is defined below; the timer only fires after this function returned.
-  const helloTimer = setTimeout(() => fail(CLOSE.helloTimeout, 'hello timeout'), HELLO_TIMEOUT_MS);
-  const stop = () => {
-    ac.abort();
-    clearTimeout(helloTimer);
-    if (heartbeat) clearInterval(heartbeat);
-    heartbeat = undefined;
-  };
-  const link: LocalLink = {
-    kind: 'ws',
-    linkId: randomHex(8),
-    machine,
-    signal: ac.signal,
-    async send(f) {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(f));
-    },
-    close(code, reason) {
-      stop();
-      closeSoon(ws, code, reason);
-    },
-  };
-  /** Closes the socket and retires the link at once. */
-  const fail = (code: number, reason: string) => {
-    link.close(code, reason);
-    machines.removeLocalLink(link);
-  };
-  machines.addLocalLink(link);
-
-  /** Each tick: an unanswered previous ping counts as missed; `missedPings` in a row → offline. */
-  const beat = () => {
-    if (awaitingPong) missed++;
-    if (missed >= h.heartbeat.missedPings) {
-      logger.warn({ machineId: link.machine.id }, 'machine missed heartbeats; marking offline');
-      stop();
-      ws.terminate();
-      machines.removeLocalLink(link);
-      return;
-    }
-    awaitingPong = true;
-    void link.send({ t: 'ping', at: Date.now() });
-  };
-
-  ws.on('error', () => undefined);
-  ws.on('message', (data: RawData, isBinary: boolean) => {
-    if (ac.signal.aborted || ws.readyState !== WebSocket.OPEN) return;
-    let frame: AgentFrame;
-    try {
-      if (isBinary) throw new Error('binary frame');
-      frame = parseAgentFrame(rawToString(data));
-    } catch (err) {
-      logger.warn({ machineId: machine.id, err: (err as Error).message }, 'malformed agent frame');
-      fail(CLOSE.policy, 'malformed frame');
-      return;
-    }
-    if (!helloSeen) {
-      if (frame.t !== 'hello') {
-        fail(CLOSE.policy, 'expected hello');
-        return;
-      }
-      helloSeen = true;
-      clearTimeout(helloTimer);
-      machines
-        .hello(link, frame)
-        .then((r) => {
-          if (r === 'ok') {
-            if (!ac.signal.aborted) {
-              heartbeat = setInterval(beat, h.heartbeat.pingIntervalMs);
-              unrefTimer(heartbeat);
-            }
-            return;
-          }
-          if (r === 'upgrade') fail(CLOSE.upgrade, 'upgrade required');
-          else if (r === 'hub_too_old') fail(CLOSE.hubTooOld, 'protocol not supported by this hub');
-          else fail(CLOSE.revoked, 'revoked');
-        })
-        .catch((err: unknown) => {
-          logger.error({ err, machineId: machine.id }, 'machine hello failed');
-          fail(CLOSE.error, 'hub error');
-        });
-      return;
-    }
-    // Any frame proves the machine is alive.
-    awaitingPong = false;
-    missed = 0;
-    machines.handleMessage(link, frame).catch((err: unknown) => logger.error({ err, machineId: machine.id }, 'agent frame failed'));
-  });
-  ws.on('close', () => {
-    stop();
-    machines.removeLocalLink(link);
-  });
-}
-
-/** Sends a close frame and cuts the connection if the client does not answer within `CLOSE_GRACE_MS`. */
-function closeSoon(ws: WebSocket, code: number, reason: string): void {
-  if (ws.readyState === WebSocket.OPEN) ws.close(code, reason);
-  if (ws.readyState === WebSocket.CLOSED) return;
-  unrefTimer(setTimeout(() => ws.terminate(), CLOSE_GRACE_MS));
-}
-
-function rawToString(data: RawData): string {
-  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
-  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
-  return data.toString('utf8');
 }

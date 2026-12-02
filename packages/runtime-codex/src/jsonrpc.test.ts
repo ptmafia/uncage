@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { JsonRpcPeer } from './jsonrpc.js';
+import { JsonRpcError, JsonRpcPeer, METHOD_NOT_FOUND } from './jsonrpc.js';
 
 // A tiny JSONL child: echoes params, can notify, ask the client, split lines, report raw input, or die.
 const ECHO_CHILD = String.raw`
@@ -18,7 +19,7 @@ process.stdin.on('data', (chunk) => {
     if (m.method === undefined) {
       const orig = waiting.get(m.id);
       waiting.delete(m.id);
-      send({ id: orig, result: { answered: m.result } });
+      send({ id: orig, result: { answered: m.result, error: m.error } });
       continue;
     }
     switch (m.method) {
@@ -45,6 +46,7 @@ process.stdin.on('data', (chunk) => {
     }
   }
 });
+process.stdin.on('end', () => process.exit(0));
 `;
 
 const peers: JsonRpcPeer[] = [];
@@ -116,6 +118,29 @@ describe('JsonRpcPeer', () => {
     await expect(pending).rejects.toThrow(/exited/);
     expect(exits).toEqual([3]);
     await expect(peer.request('echo', {})).rejects.toThrow(/exited/);
+  });
+
+  it('end() closes stdin and the child exits on EOF', async () => {
+    const peer = start();
+    const exits: Array<number | null> = [];
+    peer.onExit((code) => exits.push(code));
+    await peer.request('echo', {});
+    peer.end();
+    await expect.poll(() => exits).toEqual([0]);
+    expect(peer.closed).toBe(true);
+  });
+
+  it('a child that cannot start records spawnError and fails requests', async () => {
+    const peer = new JsonRpcPeer(spawn(join('/nonexistent', 'codex'), ['app-server']));
+    peers.push(peer);
+    await expect(peer.request('initialize', {})).rejects.toThrow(/exited/);
+    expect(peer.spawnError?.code).toBe('ENOENT');
+  });
+
+  it('a request handler error is answered as a JSON-RPC error with its code', async () => {
+    const peer = start();
+    peer.onRequest(() => Promise.reject(new JsonRpcError('client/decide', METHOD_NOT_FOUND, 'nope')));
+    expect(await peer.request('ask', { q: 'x' })).toEqual({ error: { code: -32601, message: 'nope' } });
   });
 
   it('requests time out after requestTimeoutMs', async () => {

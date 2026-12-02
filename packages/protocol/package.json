@@ -1,6 +1,6 @@
 {
   "name": "@uncage/protocol",
-  "version": "0.4.1",
+  "version": "1.0.0-next.0",
   "description": "Uncage wire protocol: types and Zod schemas",
   "type": "module",
   "engines": {
@@ -25,13 +25,16 @@
     }
   },
   "scripts": {
-    "build": "tsup",
-    "test": "vitest run",
+    "build": "tsup && node scripts/check-web-entry.mjs",
+    "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit",
     "lint": "eslint ."
   },
   "dependencies": {
     "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   },
   "license": "MIT",
   "repository": {

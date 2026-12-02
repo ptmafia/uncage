@@ -2057,47 +2057,6 @@
   letter-spacing: 0.12em;
   color: var(--uncage-ink);
 }
-.uc-approve-meta {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 4px 12px;
-  margin: 0;
-  font-size: var(--uncage-text-caption);
-  line-height: var(--uncage-text-caption-lh);
-}
-.uc-approve-meta > div {
-  display: contents;
-}
-.uc-approve-meta dt {
-  color: var(--uncage-ink-3);
-}
-.uc-approve-meta dd {
-  margin: 0;
-  color: var(--uncage-ink);
-  font-variant-numeric: tabular-nums;
-}
-.uc-approve-confirm {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  color: var(--uncage-ink);
-}
-.uc-approve-confirm-input {
-  width: 8em;
-  padding: 8px 10px;
-  border: 1px solid var(--uncage-border-strong);
-  border-radius: var(--uncage-radius-md);
-  background: var(--uncage-surface);
-  color: var(--uncage-ink);
-  font-family: var(--uncage-font-mono);
-  font-size: var(--uncage-text-body);
-  letter-spacing: 0.2em;
-  text-transform: uppercase;
-}
-.uc-approve-confirm-input:focus-visible {
-  outline: none;
-  box-shadow: var(--uncage-shadow-focus);
-}
 .uc-approve-result {
   display: flex;
   align-items: flex-start;
@@ -2211,4 +2170,395 @@
   gap: 4px;
   align-items: center;
   margin-inline-start: auto;
+}
+
+/* ---------- 1.0 additions ---------- */
+
+/* A sent file is a download link that looks like the 0.4 chip. */
+a.uc-file-chip {
+  text-decoration: none;
+}
+a.uc-file-chip:hover {
+  border-color: var(--uncage-border-strong);
+}
+a.uc-file-chip:focus-visible {
+  box-shadow: var(--uncage-shadow-focus);
+  outline: none;
+}
+
+/* "Full output (3.0 MB)" on a step whose output was spilled to a file. */
+.uc-step-file {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  color: var(--uncage-accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.uc-step-file svg {
+  width: 12px;
+  height: 12px;
+}
+.uc-step-file:focus-visible {
+  border-radius: 2px;
+  box-shadow: var(--uncage-shadow-focus);
+  outline: none;
+}
+
+/* The whole text of an answer (or prompt) too long for the event log, under its preview. */
+.uc-message-file {
+  margin-top: 6px;
+}
+
+/* A pill with a leading icon ("Weaker isolation on this computer"). */
+.uc-pill-icon {
+  gap: 4px;
+}
+.uc-pill-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* "not exact" next to a permission tier the runtime cannot map exactly. */
+.uc-menu-tag {
+  flex-shrink: 0;
+  align-self: center;
+  padding: 0 6px;
+  border-radius: 9999px;
+  font-size: var(--uncage-text-micro);
+  line-height: 18px;
+  font-weight: 500;
+  white-space: nowrap;
+  background: var(--uncage-warn-bg);
+  color: var(--uncage-warn-fg);
+}
+
+/* Runtime choice: a weak OS sandbox is said, never hidden. */
+.uc-runtime-help .uc-runtime-weak {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--uncage-warn-fg);
+}
+.uc-runtime-weak svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* Retry inside a connection banner. */
+.uc-banner > .uc-btn-secondary {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* A new session's first send that has not gone out: waiting line, or why it was not sent + Retry. */
+.uc-start {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  color: var(--uncage-ink-2);
+}
+.uc-start:not([data-state="waiting"]) {
+  padding: 10px 12px;
+  border: 1px solid var(--uncage-err-border);
+  border-radius: var(--uncage-radius-md);
+  background: var(--uncage-err-surface);
+  color: var(--uncage-err-fg);
+}
+.uc-start-text {
+  flex: 1;
+  min-width: 0;
+}
+.uc-start-retry {
+  flex-shrink: 0;
+}
+
+/* ---------- Pairing and computers (1.0) ---------- */
+
+/* A uc-root inside another (e.g. <ConnectHeadless> in the connect dialog) takes its parent's surface. */
+.uc-root .uc-root {
+  background: transparent;
+}
+
+/* Pair page: the 0.4 approval card look. */
+.uc-dialog.uc-pair {
+  width: min(500px, 100%);
+}
+.uc-pair-origin {
+  font-weight: 600;
+  word-break: break-all;
+}
+.uc-pair-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 8px 12px;
+  border-radius: var(--uncage-radius-md);
+  background: var(--uncage-surface-2);
+  font-size: var(--uncage-text-ui);
+  line-height: var(--uncage-text-ui-lh);
+  color: var(--uncage-ink);
+}
+.uc-pair-link {
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  color: var(--uncage-accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.uc-pair-link:focus-visible {
+  border-radius: 2px;
+  box-shadow: var(--uncage-shadow-focus);
+  outline: none;
+}
+.uc-pair-allow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.uc-root .uc-pair-allow-title {
+  margin: 0;
+  font-size: var(--uncage-text-ui);
+  line-height: var(--uncage-text-ui-lh);
+  font-weight: 600;
+  color: var(--uncage-ink);
+}
+.uc-pair-manifest {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--uncage-border-soft);
+  border-radius: var(--uncage-radius-md);
+  font-size: var(--uncage-text-ui);
+  line-height: var(--uncage-text-ui-lh);
+}
+.uc-pair-manifest dt {
+  color: var(--uncage-ink-3);
+}
+.uc-pair-manifest dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--uncage-ink);
+}
+.uc-pair-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.uc-pair-chip {
+  padding: 0 6px;
+  border-radius: var(--uncage-radius-xs);
+  background: var(--uncage-surface-2);
+  font-family: var(--uncage-font-mono);
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  color: var(--uncage-ink);
+}
+.uc-dialog-actions a.uc-btn {
+  text-decoration: none;
+}
+
+/* Headless (ticket) flow */
+.uc-headless {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.uc-root .uc-headless-run {
+  margin: 0;
+}
+.uc-headless-warning {
+  font-weight: 500;
+}
+.uc-headless-status {
+  flex-wrap: wrap;
+}
+.uc-headless-expiry {
+  margin-left: auto;
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  font-variant-numeric: tabular-nums;
+  color: var(--uncage-ink-3);
+}
+
+/* "<name> · <os> · <ip> connected just now. Not you? Disconnect" */
+.uc-new-machine {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--uncage-warn-border);
+  border-radius: var(--uncage-radius-md);
+  background: var(--uncage-warn-surface);
+  color: var(--uncage-ink);
+}
+.uc-new-machine[data-state="disconnected"] {
+  border-color: var(--uncage-border-soft);
+  background: var(--uncage-surface-2);
+}
+.uc-new-machine > svg {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  color: var(--uncage-warn-fg);
+}
+.uc-new-machine[data-state="disconnected"] > svg {
+  color: var(--uncage-ok-mark);
+}
+.uc-new-machine-body {
+  flex: 1;
+  min-width: 0;
+}
+.uc-new-machine-text {
+  font-size: var(--uncage-text-ui);
+  line-height: var(--uncage-text-ui-lh);
+}
+.uc-new-machine-text strong {
+  font-weight: 600;
+}
+/* The agent-chosen name: quoted, bold, capped, so it reads apart from the hub's OS and IP. */
+.uc-new-machine-name {
+  display: inline-block;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  font-weight: 600;
+  color: var(--uncage-ink);
+}
+.uc-new-machine-details {
+  color: var(--uncage-ink-2);
+}
+.uc-new-machine-error {
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  color: var(--uncage-err-fg);
+}
+
+/* Machine list */
+.uc-machines {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.uc-machines-title {
+  font-family: var(--uncage-font-serif);
+  font-size: var(--uncage-text-title);
+  line-height: var(--uncage-text-title-lh);
+  font-weight: 500;
+  color: var(--uncage-ink);
+}
+.uc-machine-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.uc-machine-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px;
+  border: 1px solid var(--uncage-border-soft);
+  border-radius: var(--uncage-radius-lg);
+  background: var(--uncage-surface);
+  scroll-margin: 16px;
+}
+.uc-machine-card[data-highlight] {
+  border-color: var(--uncage-accent-ink);
+  box-shadow: var(--uncage-shadow-focus);
+}
+.uc-machine-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.uc-root .uc-machine-card-name {
+  margin: 0;
+  max-width: 32ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--uncage-text-heading);
+  line-height: var(--uncage-text-heading-lh);
+  font-weight: 600;
+  color: var(--uncage-ink);
+}
+.uc-machine-card-state {
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  color: var(--uncage-ink-3);
+}
+.uc-machine-card-end {
+  margin-left: auto;
+}
+.uc-machine-card-meta {
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+  color: var(--uncage-ink-2);
+}
+.uc-machine-card .uc-runtimes-empty {
+  margin-top: 2px;
+  text-align: left;
+  font-size: var(--uncage-text-caption);
+  line-height: var(--uncage-text-caption-lh);
+}
+.uc-machine-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--uncage-err-border);
+  border-radius: var(--uncage-radius-md);
+  background: var(--uncage-err-surface);
+}
+.uc-machine-confirm-title {
+  font-weight: 600;
+  color: var(--uncage-ink);
+}
+
+/* A computer's runtimes, read-only */
+.uc-availability {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 0;
+  padding: 4px 0 0;
+  border-top: 1px solid var(--uncage-divider);
+  list-style: none;
+}
+.uc-availability-item {
+  padding: 6px 0;
+}
+.uc-availability-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.uc-availability-main .uc-pill {
+  margin-left: auto;
+}
+.uc-availability-item:not([data-available]) .uc-runtime-name {
+  color: var(--uncage-ink-3);
+}
+.uc-availability-item .uc-runtime-help {
+  padding-left: 28px;
 }

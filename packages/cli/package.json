@@ -1,10 +1,10 @@
 {
   "name": "@uncage/cli",
-  "version": "0.4.1",
-  "description": "The `uncage` command: serve the local daemon, run doctor, export events, and connect this computer to websites (Connected Mode)",
+  "version": "1.0.0-next.0",
+  "description": "The `uncage` command: connect this computer to websites, run the Uncage agent, and serve Local Mode",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.15.0"
   },
   "bin": {
     "uncage": "./dist/bin.js"
@@ -15,29 +15,33 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && vite build --config ui/vite.config.ts",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p ui",
     "lint": "eslint ."
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.5.15",
     "@uncage/agent": "workspace:^",
-    "@uncage/core": "workspace:^",
+    "@uncage/hub": "workspace:^",
     "@uncage/protocol": "workspace:^",
-    "@uncage/runtime-acp": "workspace:^",
-    "@uncage/runtime-claude": "workspace:^",
-    "@uncage/runtime-codex": "workspace:^",
-    "@uncage/server": "workspace:^",
-    "pino": "^10.4.0",
-    "tldts": "7.4.19",
-    "uqr": "0.1.3",
-    "yaml": "^2.8.0",
+    "ws": "^8.18.3",
     "zod": "^4.6.7"
   },
+  "optionalDependencies": {
+    "@uncage/runtime-acp": "workspace:^",
+    "@uncage/runtime-claude": "workspace:^",
+    "@uncage/runtime-codex": "workspace:^"
+  },
   "devDependencies": {
-    "@uncage/hub": "workspace:*",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@uncage/client": "workspace:*",
+    "@uncage/react-ui": "workspace:*",
     "@uncage/testkit": "workspace:*",
-    "jsqr": "1.4.0"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.3.6"
   },
   "license": "MIT",
   "repository": {

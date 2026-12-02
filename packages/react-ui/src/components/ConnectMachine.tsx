@@ -1,15 +1,27 @@
-import type { MachineInfo } from '@uncage/protocol';
-import { useMachines, useUncageStore } from '@uncage/react';
+import { useMachines, useStoreSelector, useUncageStore, type MachineView } from '@uncage/react';
 import { CheckCircle2, ChevronRight, Laptop } from 'lucide-react';
-import { useEffect, useId, useLayoutEffect, useRef, useState, type JSX, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type JSX, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { cx, useUi } from '../context.js';
-import { errorText } from '../i18n.js';
+import { errorMessage } from '../i18n.js';
+import { ConnectHeadless } from './ConnectHeadless.js';
 import { CopyCommand } from './CopyCommand.js';
 
 /** How often the dialog checks whether the computer came online. */
 export const CONNECT_POLL_MS = 3000;
 
+/**
+ * The site's installer for a computer without the Uncage CLI (`install`: macOS / Linux, `windows`),
+ * and an optional one-click `uncage://connect?…` link for a computer that has it.
+ */
+export interface InstallCommands {
+  install: string;
+  windows?: string;
+  connectUrl?: string;
+}
+
 export interface ConnectMachineProps {
+  /** The site's installer commands (optional: the connect command needs the CLI already installed). */
+  install?: InstallCommands;
   /**
    * `'dialog'` (default): a modal with Cancel (Esc and a backdrop click also close it).
    * `'inline'`: embedded in the page, e.g. the chat's empty state; no Cancel.
@@ -21,7 +33,7 @@ export interface ConnectMachineProps {
    * A computer came online while this was shown (a new one, or a known one reconnecting). It is
    * selected for new sessions before this is called.
    */
-  onConnected?(machine: MachineInfo): void;
+  onConnected?(machine: MachineView): void;
   className?: string;
 }
 
@@ -45,18 +57,41 @@ function detectMobile(nav: { userAgent?: string; platform?: string; userAgentDat
 }
 
 /**
- * "Connect your computer": the one command to run on the computer (the site's checking installer:
- * `install.sh` on macOS / Linux, `install.ps1` on Windows, in OS tabs that start on the detected OS),
- * with a copy button, a secondary `uncage setup <url>` for a computer that already has the CLI, and
- * a live status row that switches from
- * "Waiting for your computer…" to "Connected: <name>" once a computer comes online. Polls the
- * hub every 3 s while shown and the page is visible. Mount it only while it should be visible
- * (unmounting stops the polling). Connected mode only (needs an Uncage hub).
+ * "Connect your computer" (spec §6.5): the command to run on the computer, `uncage connect <site>`
+ * (the site's origin from `GET /site`), which opens this site's pair page in that computer's
+ * browser; optionally the site's installer (OS tabs, starting on the detected OS) and a one-click
+ * `uncage://connect` link. A live row switches from "Waiting for your computer…" to "Connected:
+ * <name>" once a computer comes online (polls every 3 s while shown). "That computer has no
+ * browser?" opens `<ConnectHeadless>` (one-time ticket). Needs an `<UncageProvider>` (or
+ * `<AgentChat>`).
  */
-export function ConnectMachine({ variant = 'dialog', onClose, onConnected, className }: ConnectMachineProps): JSX.Element {
+export function ConnectMachine({ variant = 'dialog', install, onClose, onConnected, className }: ConnectMachineProps): JSX.Element {
   const { t, locale } = useUi();
+  const { machines, loaded } = useMachines({ poll: CONNECT_POLL_MS });
   const store = useUncageStore();
-  const { machines, install, error, connected, loadInstallInfo } = useMachines({ watch: CONNECT_POLL_MS });
+  const origin = useStoreSelector((s) => s.site?.origin);
+  // `loadSite` keeps a failure in the store's `lastError` and leaves `site` unset: shown here with Retry,
+  // never an endless "Loading the command…".
+  const [siteError, setSiteError] = useState<unknown>();
+  const [siteLoading, setSiteLoading] = useState(false);
+  const mountedRef = useRef(true);
+  const loadSite = useCallback(async () => {
+    if (store.getState().site !== undefined) return;
+    setSiteError(undefined);
+    setSiteLoading(true);
+    await store.actions.loadSite();
+    if (!mountedRef.current) return;
+    setSiteLoading(false);
+    const s = store.getState();
+    if (s.site === undefined) setSiteError(s.lastError ?? new Error('GET /site failed'));
+  }, [store]);
+  useEffect(() => {
+    mountedRef.current = true;
+    void loadSite();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [loadSite]);
   const id = useId();
   const [tab, setTab] = useState<'unix' | 'windows'>('unix');
   // After mount, not in the initializer: the server render (and hydration) must match, and Node has a
@@ -67,8 +102,7 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
     setTab(detectOs());
     setMobile(detectMobile());
   }, []);
-  const [installFailed, setInstallFailed] = useState<typeof error>();
-  const [joined, setJoined] = useState<MachineInfo>();
+  const [joined, setJoined] = useState<MachineView>();
   /** Ids online when the dialog opened (captured from the first connected-mode list). */
   const baseline = useRef<Set<string> | null>(null);
   const onConnectedRef = useRef(onConnected);
@@ -76,19 +110,8 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
     onConnectedRef.current = onConnected;
   });
 
-  const mounted = useRef(true);
   useEffect(() => {
-    mounted.current = true;
-    void loadInstallInfo().then((ok) => {
-      if (mounted.current && !ok) setInstallFailed(store.getState().machines.error);
-    });
-    return () => {
-      mounted.current = false;
-    };
-  }, [store, loadInstallInfo]);
-
-  useEffect(() => {
-    if (!connected || joined) return;
+    if (!loaded || joined) return;
     if (baseline.current === null) {
       baseline.current = new Set(machines.filter((m) => m.online).map((m) => m.id));
       return;
@@ -101,16 +124,8 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
       return;
     }
     setJoined(fresh);
-    store.actions.selectMachine(fresh.id);
     onConnectedRef.current?.(fresh);
-  }, [connected, machines, joined, store]);
-
-  const retryInstall = () => {
-    setInstallFailed(undefined);
-    void loadInstallInfo().then((ok) => {
-      if (mounted.current && !ok) setInstallFailed(store.getState().machines.error);
-    });
-  };
+  }, [loaded, machines, joined]);
 
   const dialog = variant === 'dialog';
   const panel = useRef<HTMLDivElement>(null);
@@ -161,9 +176,6 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
     document.getElementById(`${id}-tab-${to}`)?.focus();
   };
 
-  const shownError = installFailed && errorText(t, installFailed);
-  const retryable = installFailed !== undefined;
-  const pollError = error && !installFailed && error.code === 'rate_limited' ? errorText(t, error) : undefined;
 
   const body = (
     <div
@@ -193,45 +205,18 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
         <div className="uc-connect-step">
           <div className="uc-connect-step-body">
             <h3 className="uc-connect-step-title">{t.connectOneCommand}</h3>
-            <div className="uc-tabs" role="tablist" aria-label={t.osTabs}>
-              {(['unix', 'windows'] as const).map((k) => (
-                <button
-                  key={k}
-                  id={`${id}-tab-${k}`}
-                  type="button"
-                  role="tab"
-                  className="uc-tab"
-                  aria-selected={tab === k}
-                  aria-controls={`${id}-panel`}
-                  tabIndex={tab === k ? 0 : -1}
-                  onClick={() => setTab(k)}
-                  onKeyDown={onTabKey}
-                >
-                  {k === 'unix' ? t.osUnix : t.osWindows}
+            {origin ? (
+              <CopyCommand command={`uncage connect ${origin}`} />
+            ) : siteError !== undefined ? (
+              <div className="uc-banner" data-tone="err" role="alert">
+                <span className="uc-banner-text">{t.siteLoadFailed(errorMessage(t, siteError))}</span>
+                <button type="button" className="uc-btn uc-btn-secondary uc-btn-sm" disabled={siteLoading} onClick={() => void loadSite()}>
+                  {t.retry}
                 </button>
-              ))}
-            </div>
-            <div id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-tab-${tab}`} className="uc-tabpanel">
-              {shownError ? (
-                <div className="uc-connect-error" role="alert">
-                  <span>{shownError.message}</span>
-                  {retryable && (
-                    <button type="button" className="uc-btn uc-btn-secondary uc-btn-sm" onClick={retryInstall}>
-                      {t.retry}
-                    </button>
-                  )}
-                </div>
-              ) : !install ? (
-                <p className="uc-connect-muted">{t.loadingCommands}</p>
-              ) : tab === 'unix' ? (
-                <CopyCommand command={install.install} />
-              ) : install.windows ? (
-                <CopyCommand command={install.windows} />
-              ) : (
-                // A custom client without a Windows installer: the site's choice, not a promise.
-                <p className="uc-connect-muted">{t.windowsNotOffered}</p>
-              )}
-            </div>
+              </div>
+            ) : (
+              <p className="uc-connect-muted">{t.loadingCommands}</p>
+            )}
             <p className="uc-connect-note">{t.connectOneCommandNote}</p>
             {install?.connectUrl && /^uncage:\/\/connect\?/i.test(install.connectUrl) && !mobile && (
               <p className="uc-connect-oneclick">
@@ -243,8 +228,35 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
             )}
             {install && (
               <div className="uc-connect-alt">
-                <p className="uc-connect-note">{t.connectAlreadyInstalled}</p>
-                <CopyCommand command={install.setup} />
+                <p className="uc-connect-note">{t.connectInstallFirst}</p>
+                <div className="uc-tabs" role="tablist" aria-label={t.osTabs}>
+                  {(['unix', 'windows'] as const).map((k) => (
+                    <button
+                      key={k}
+                      id={`${id}-tab-${k}`}
+                      type="button"
+                      role="tab"
+                      className="uc-tab"
+                      aria-selected={tab === k}
+                      aria-controls={`${id}-panel`}
+                      tabIndex={tab === k ? 0 : -1}
+                      onClick={() => setTab(k)}
+                      onKeyDown={onTabKey}
+                    >
+                      {k === 'unix' ? t.osUnix : t.osWindows}
+                    </button>
+                  ))}
+                </div>
+                <div id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-tab-${tab}`} className="uc-tabpanel">
+                  {tab === 'unix' ? (
+                    <CopyCommand command={install.install} />
+                  ) : install.windows ? (
+                    <CopyCommand command={install.windows} />
+                  ) : (
+                    // A site without a Windows installer: its choice, not a promise.
+                    <p className="uc-connect-muted">{t.windowsNotOffered}</p>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -255,11 +267,6 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
         {joined ? <CheckCircle2 className="uc-connect-ok" aria-hidden /> : <span className="uc-live-dot" aria-hidden />}
         <span>{joined ? t.computerConnected(joined.name) : t.waitingForComputer}</span>
       </p>
-      {pollError && (
-        <p className="uc-connect-muted" role="note">
-          {pollError.message}
-        </p>
-      )}
 
       <details className="uc-connect-more">
         <summary>
@@ -267,8 +274,7 @@ export function ConnectMachine({ variant = 'dialog', onClose, onConnected, class
           <span>{t.noBrowserTitle}</span>
         </summary>
         <div className="uc-connect-more-body">
-          <p>{t.noBrowserBody}</p>
-          {install && <CopyCommand command={`${install.setup} --no-browser`} />}
+          <ConnectHeadless />
         </div>
       </details>
 

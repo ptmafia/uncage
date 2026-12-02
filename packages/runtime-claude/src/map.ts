@@ -1,34 +1,37 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { ERROR_CATALOG, type ApprovalCategory, type ErrorCode, type RuntimeEvent } from '@uncage/protocol';
+import { MAX_EXTENSIONS_BYTES, type ErrorCode, type Extensions, type RuntimeEvent, type ToolKind } from '@uncage/protocol';
+import { SITE_TOOL_PREFIX } from './site-tools.js';
 
-/** Deny messages the adapter sends back through `canUseTool`. */
-export const DENIED_MESSAGE = 'The user denied this action.';
-export const EXPIRED_MESSAGE = 'The approval request expired.';
-export const CANCELLED_MESSAGE = 'Run cancelled.';
-
-const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep']);
 const NETWORK_TOOLS = new Set(['WebFetch', 'WebSearch']);
-const AUTH_ERRORS = new Set(['authentication_failed', 'oauth_org_not_allowed']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+/** `assistant.error` values that mean Claude Code has no usable login. */
+const AUTH_ERRORS = new Set(['authentication_failed', 'oauth_org_not_allowed', 'cloud_credential_error']);
 
 /** How Claude Code reports a `resume` session id it doesn't have (CLI 2.1 / SDK 0.3). */
 const RESUME_MISSING = /No conversation found with session ID/i;
-
 export const isResumeFailure = (message: string): boolean => RESUME_MISSING.test(message);
 
-export function categorize(toolName: string): ApprovalCategory {
-  if (toolName === 'Bash') return 'shell';
-  if (FILE_TOOLS.has(toolName)) return 'file';
-  if (NETWORK_TOOLS.has(toolName)) return 'network';
-  if (toolName.startsWith('mcp__')) return 'mcp';
+/** What a Claude Code tool touches. */
+export function claudeKind(name: string): ToolKind {
+  if (SHELL_TOOLS.has(name)) return 'shell';
+  if (EDIT_TOOLS.has(name)) return 'edit';
+  if (READ_TOOLS.has(name)) return 'read';
+  if (NETWORK_TOOLS.has(name)) return 'network';
+  if (name.startsWith(SITE_TOOL_PREFIX)) return 'site';
+  if (name.startsWith('mcp__')) return 'mcp';
   return 'other';
 }
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
 
-function toolTitle(name: string, input: unknown): string {
+/** A short title for a tool call: the command (80 chars), the file, or the tool name. */
+export function toolTitle(name: string, input: unknown): string {
   const i = (input ?? {}) as Record<string, unknown>;
-  if (name === 'Bash') return str(i.command)?.slice(0, 80) ?? name;
-  if (name === 'Read' || name === 'Write' || name === 'Edit') return str(i.file_path) ?? name;
+  if (SHELL_TOOLS.has(name)) return str(i.command)?.slice(0, 80) ?? name;
+  if (EDIT_TOOLS.has(name) || READ_TOOLS.has(name)) return str(i.file_path) ?? str(i.notebook_path) ?? str(i.pattern) ?? name;
+  if (name.startsWith(SITE_TOOL_PREFIX)) return name.slice(SITE_TOOL_PREFIX.length);
   return name;
 }
 
@@ -36,30 +39,36 @@ function toolTitle(name: string, input: unknown): string {
 function resultText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
-  return content
-    .flatMap((b: { type?: unknown; text?: unknown }) => (b.type === 'text' && typeof b.text === 'string' ? [b.text] : []))
-    .join('\n');
+  return content.flatMap((b: { type?: unknown; text?: unknown }) => (b.type === 'text' && typeof b.text === 'string' ? [b.text] : [])).join('\n');
 }
 
-export function runFailed(code: ErrorCode, message: string | undefined): RuntimeEvent {
-  const entry = ERROR_CATALOG[code];
-  return {
-    type: 'run.failed',
-    error: {
-      code,
-      message: message || entry.message,
-      hint: code === 'auth_required' ? 'Run `claude` and log in' : entry.hint,
-      retryable: entry.retryable,
-    },
-  };
-}
+export const runFailed = (code: ErrorCode, message: string): RuntimeEvent => ({ type: 'run.ended', outcome: 'failed', error: { code, message } });
 
 /**
- * Builds a stateful SDKMessage → RuntimeEvent mapper for one run.
- * `denials` holds the deny message the adapter sent per toolUseID, so a
- * user-supplied deny reason is still recognised as a declined tool.
+ * `event` with `extensions`, or, when they are larger than `MAX_EXTENSIONS_BYTES` as JSON, a
+ * `warning` and the event without them.
  */
-export function createMapper(denials: ReadonlyMap<string, string> = new Map()): (m: SDKMessage) => RuntimeEvent[] {
+export function withExtensions(event: RuntimeEvent, extensions: Extensions): RuntimeEvent[] {
+  const bytes = new TextEncoder().encode(JSON.stringify(extensions)).length;
+  if (bytes <= MAX_EXTENSIONS_BYTES) return [{ ...event, extensions }];
+  return [{ type: 'warning', code: 'extensions_dropped', message: `native data of ${bytes} bytes was dropped from a ${event.type} event` }, event];
+}
+
+export type MapperOptions = {
+  /** The tool ids the adapter denied (`canUseTool`): their failed results are `declined`. */
+  denied?: ReadonlySet<string>;
+  /** The run resumes a native session: a missing conversation is `native_session_lost`. */
+  resuming?: boolean;
+};
+
+/**
+ * Builds the stateful SDKMessage → RuntimeEvent mapper of one run. Text streams as
+ * `message.started` (on the first text) + `message.delta`, completed at `message_stop`; an
+ * assistant text that was never streamed (a synthetic "Not logged in") becomes started +
+ * completed. Thinking, status, hook and other system messages are dropped.
+ */
+export function createMapper(o: MapperOptions = {}): (m: SDKMessage) => RuntimeEvent[] {
+  const denied = o.denied ?? new Set<string>();
   let sessionEmitted = false;
   let current: { id: string; text: string; started: boolean } | undefined;
   const seenMessages = new Set<string>();
@@ -77,7 +86,7 @@ export function createMapper(denials: ReadonlyMap<string, string> = new Map()): 
       case 'system': {
         if (m.subtype !== 'init' || sessionEmitted) return [];
         sessionEmitted = true;
-        return [{ type: 'native.session', ref: m.session_id }];
+        return [{ type: 'session.ref', ref: m.session_id }];
       }
 
       case 'stream_event': {
@@ -115,12 +124,13 @@ export function createMapper(denials: ReadonlyMap<string, string> = new Map()): 
         for (const b of m.message.content) {
           if (b.type !== 'tool_use') continue;
           toolStarts.set(b.id, Date.now());
+          const kind = claudeKind(b.name);
           out.push({
             type: 'tool.started',
             toolId: b.id,
-            name: b.name,
+            name: kind === 'site' ? b.name.slice(SITE_TOOL_PREFIX.length) : b.name,
+            kind,
             title: toolTitle(b.name, b.input),
-            category: categorize(b.name),
             input: b.input,
           });
         }
@@ -138,16 +148,14 @@ export function createMapper(denials: ReadonlyMap<string, string> = new Map()): 
           const started = toolStarts.get(toolId);
           toolStarts.delete(toolId);
           if (b.is_error) {
-            // Only a tool we denied ourselves counts as declined.
-            const sent = denials.get(toolId);
-            const declined = sent !== undefined && output.includes(sent);
-            out.push({ type: 'tool.failed', toolId, error: output, ...(declined ? { declined: true } : {}) });
+            // Only a tool the adapter denied itself counts as declined.
+            out.push({ type: 'tool.failed', toolId, error: output, ...(denied.has(toolId) && { declined: true }) });
           } else {
             out.push({
               type: 'tool.completed',
               toolId,
-              ...(output !== '' ? { output } : {}),
-              ...(started !== undefined ? { durationMs: Date.now() - started } : {}),
+              ...(output !== '' && { output }),
+              ...(started !== undefined && { durationMs: Date.now() - started }),
             });
           }
         }
@@ -155,10 +163,17 @@ export function createMapper(denials: ReadonlyMap<string, string> = new Map()): 
       }
 
       case 'result': {
-        if (m.subtype === 'success' && !m.is_error) return [{ type: 'run.completed' }];
-        const code: ErrorCode = assistantError && AUTH_ERRORS.has(assistantError) ? 'auth_required' : 'internal_error';
-        const message = m.subtype === 'success' ? m.result : m.errors.join('; ');
-        return [runFailed(code, message)];
+        const flushed = completeCurrent();
+        const extensions = { usage: m.usage, totalCostUsd: m.total_cost_usd, numTurns: m.num_turns };
+        if (m.subtype === 'success' && !m.is_error) return [...flushed, ...withExtensions({ type: 'run.ended', outcome: 'completed' }, extensions)];
+        const message = (m.subtype === 'success' ? m.result : m.errors.join('; ')) || 'Claude Code reported an error';
+        const code: ErrorCode =
+          assistantError !== undefined && AUTH_ERRORS.has(assistantError)
+            ? 'auth_required'
+            : o.resuming && isResumeFailure(message)
+              ? 'native_session_lost'
+              : 'runtime_error';
+        return [...flushed, ...withExtensions(runFailed(code, message), extensions)];
       }
 
       default:

@@ -1,50 +1,50 @@
-import { ATTACHMENT_LIMITS, type RuntimeCapabilities } from '@uncage/protocol';
-import {
-  useAttachments,
-  useMachines,
-  useRun,
-  type AttachmentRejection,
-  useSession,
-  useSessionSettings,
-  useSpeechInput,
-  useStoreSelector,
-  useUncageStore,
-} from '@uncage/react';
-import { ArrowUp, Lock, Square, WifiOff, X } from 'lucide-react';
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ClipboardEvent,
-  type DragEvent,
-  type JSX,
-  type KeyboardEvent,
-} from 'react';
-import { useChatController, useRuntimeInfo, useUi } from '../context.js';
+import { useSession, useStoreSelector } from '@uncage/react';
+import { useSpeechInput } from '@uncage/react/web';
+import { MAX_RUN_ATTACHMENTS, type RuntimeCapabilities } from '@uncage/protocol';
+import { ArrowUp, Square, WifiOff, X } from 'lucide-react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent, type JSX, type KeyboardEvent } from 'react';
+import { useChatController, useRuntimeInfo, useTarget, useUi } from '../context.js';
 import { errorText, formatBytes, type Strings } from '../i18n.js';
-import { AgentOutdatedNotice } from './AgentOutdatedNotice.js';
 import { AttachmentList } from './AttachmentList.js';
-import { AttachButton, acceptList } from './composer/AttachButton.js';
+import { AttachButton } from './composer/AttachButton.js';
 import { EffortMenu } from './composer/EffortMenu.js';
 import { MicButton } from './composer/MicButton.js';
 import { ModelMenu } from './composer/ModelMenu.js';
+import { useComposerModel } from './composer/model.js';
 import { PermissionMenu } from './composer/PermissionMenu.js';
 import { RunningChip } from './RunningChip.js';
 
 /** localStorage key: the speech privacy note was shown once. */
 const SPEECH_NOTICE_KEY = 'uncage.speechNoticeShown';
 
-const IMAGE_EXT = new Set<string>(ATTACHMENT_LIMITS.imageExt);
+type AttachCaps = RuntimeCapabilities['attachments'];
+
+/** Why a picked file is refused before upload (the hub still enforces its own limit). */
+interface Rejection {
+  name: string;
+  reason: 'type' | 'size' | 'count';
+}
 
 /** The caption for a refused file, with the limit that applied to it. */
-function rejectionText(t: Strings, r: AttachmentRejection, caps: RuntimeCapabilities['attachments'] | undefined): string {
+function rejectionText(t: Strings, r: Rejection, caps: AttachCaps | undefined): string {
   if (r.reason === 'type') return t.rejectedType(r.name);
-  if (r.reason === 'count') return t.rejectedCount(r.name, ATTACHMENT_LIMITS.maxPerMessage);
-  const general = caps && caps.maxBytes > 0 ? Math.min(caps.maxBytes, ATTACHMENT_LIMITS.maxBytes) : ATTACHMENT_LIMITS.maxBytes;
-  const image = IMAGE_EXT.has(r.name.slice(r.name.lastIndexOf('.') + 1).toLowerCase());
-  const max = image && caps?.maxImageBytes ? Math.min(caps.maxImageBytes, general) : general;
-  return t.rejectedSize(r.name, formatBytes(max, { whole: true }));
+  if (r.reason === 'count') return t.rejectedCount(r.name, MAX_RUN_ATTACHMENTS);
+  return t.rejectedSize(r.name, formatBytes(caps?.maxBytes ?? 0, { whole: true }));
+}
+
+const isImage = (f: File) => f.type.startsWith('image/');
+
+/** Splits picked files into what the runtime takes and what it refuses (type, size, count). */
+function screenFiles(files: File[], caps: AttachCaps | undefined, already: number): { ok: File[]; rejected: Rejection[] } {
+  const ok: File[] = [];
+  const rejected: Rejection[] = [];
+  for (const f of files) {
+    if (caps && !(isImage(f) ? caps.images || caps.files : caps.files)) rejected.push({ name: f.name, reason: 'type' });
+    else if (caps && caps.maxBytes > 0 && f.size > caps.maxBytes) rejected.push({ name: f.name, reason: 'size' });
+    else if (already + ok.length >= MAX_RUN_ATTACHMENTS) rejected.push({ name: f.name, reason: 'count' });
+    else ok.push(f);
+  }
+  return { ok, rejected };
 }
 
 const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
@@ -59,48 +59,72 @@ function readNoticeShown(): boolean {
 
 /**
  * Claude Code–style prompt box pinned under the conversation: a running-sessions chip above it;
- * the textarea, pending attachments and a toolbar (attach, model, effort, permission mode; run
+ * the textarea, pending attachments and a toolbar (attach, model, effort, permission tier; run
  * indicator, dictation, Send/Stop) inside it. Enter sends, Shift+Enter inserts a newline, Enter
- * while an IME is composing is ignored. Files attach via the picker, drag-and-drop or paste.
- * Disabled (with a hint) when the runtime is unavailable, while a new session is being created,
- * or with a banner offering a new session when the session is read-only. In connected mode it is
- * also disabled while the conversation's computer is offline (with a reconnect hint) or none is
- * connected.
+ * while an IME is composing is ignored. Files attach via the picker, drag-and-drop or paste, as far
+ * as the runtime takes them (attach is disabled with the reason when it takes none). Disabled, with
+ * the reason, while the computer is offline, the runtime is unavailable, or the session is starting.
  */
 export function Composer(): JSX.Element {
   const { t, locale } = useUi();
-  const store = useUncageStore();
   const controller = useChatController();
-  const { session } = useSession();
-  const { run, isActive, cancel } = useRun();
-  const { info, name } = useRuntimeInfo(controller.runtimeId);
-  const { capabilities } = useSessionSettings();
-  const attachments = useAttachments();
-  const warning = useStoreSelector((s) => s.active?.lastWarning);
-  const machines = useMachines();
-  const [text, setText] = useState('');
+  const target = useTarget();
+  const m = useComposerModel();
+  const { machine, runtime, reported, name } = useRuntimeInfo(target.machineId, target.runtimeId);
+  const machinesLoaded = useStoreSelector((s) => s.machinesLoaded);
+  const noMachine = useStoreSelector((s) => s.machinesLoaded && s.machines.length === 0);
+  const { activeRun, lastWarning } = useSession(target.sessionId);
   const ref = useRef<HTMLTextAreaElement>(null);
+  const attachReasonId = useId();
 
-  const [sending, setSending] = useState(false);
-  const active = !controller.draft && isActive;
-  // A session is selected but its snapshot has not loaded yet: nothing to send to.
-  const loading = !controller.draft && session === undefined;
-  const readOnly = !controller.draft && session?.readOnly === true;
-  // Connected mode: the computer that runs the conversation is offline, or none is connected yet.
-  // (A session whose computer is no longer listed counts as offline too.)
-  const machineOffline = machines.connected && machines.currentId !== undefined && machines.current?.online !== true;
-  const noMachine = machines.connected && machines.machines.length === 0;
-  const unavailable = info !== undefined && info.status !== 'available';
+  // The textarea's own copy of the text: the store notifies on a microtask, and a controlled
+  // input that lags its own keystrokes loses the caret position and IME composition. Changes from
+  // elsewhere (cleared after a send, another session, a restored draft) are taken over.
+  const [text, setLocalText] = useState(m.text);
+  const pushed = useRef(m.text);
+  useEffect(() => {
+    if (m.text === pushed.current) return;
+    pushed.current = m.text;
+    setLocalText(m.text);
+  }, [m.text]);
+  const setText = (v: string) => {
+    pushed.current = v;
+    setLocalText(v);
+    m.setText(v);
+  };
+
+  const status = target.session?.status;
+  const starting = m.mode === 'session' && status === 'pending';
+  // The conversation already says what happens to a first send that has not gone out.
+  const startShown = controller.sessionStart !== undefined && controller.sessionStart.sessionId === target.sessionId;
+  const sessionFailed = m.mode === 'session' && status === 'failed';
+  const machineOffline = machine !== undefined && !machine.online;
+  // Reported runtimes that do not list this one: it is gone from the computer.
+  const missing = reported && target.runtimeId !== undefined && runtime === undefined;
+  const unavailable = runtime !== undefined && !runtime.available;
   const hint = noMachine
     ? t.noComputer
-    : !readOnly && !machineOffline && unavailable
-      ? [info.message ?? t.runtimeUnavailable(name), info.hint].filter(Boolean).join(' ')
-      : undefined;
-  const disabled = loading || readOnly || unavailable || machineOffline || noMachine || controller.committing === true;
-  const canSend = !disabled && !active && !sending && text.trim().length > 0;
-  const attachCaps = capabilities?.attachments;
-  const canAttach = attachCaps !== undefined && (attachCaps.images || attachCaps.files);
-  const attachDisabled = disabled || sending;
+    : sessionFailed && !startShown
+      ? t.sessionFailed
+      : starting && !startShown
+        ? t.sessionStarting(machine?.name ?? t.machineLabel)
+        : !machineOffline && unavailable
+          ? [runtime.reason ?? t.runtimeUnavailable(name), runtime.hint].filter(Boolean).join(' ')
+          : !machineOffline && missing && machinesLoaded
+            ? t.runtimeMissing(name)
+            : m.mode === 'draft' && m.sending
+              ? t.sessionCreating
+              : undefined;
+  const noTarget = m.mode === 'draft' && (target.machineId === undefined || target.runtimeId === undefined);
+  const disabled = noMachine || noTarget || machineOffline || unavailable || missing || starting || sessionFailed || (m.mode === 'draft' && m.sending);
+  const canSend = !disabled && !m.active && !m.sending && !m.uploadsBlocking && text.trim().length > 0;
+
+  const attachCaps = runtime?.capabilities?.attachments;
+  // Unknown (older agent): attachments are offered; the hub and agent decide.
+  const takesFiles = attachCaps === undefined || attachCaps.images || attachCaps.files;
+  const attachReason = takesFiles ? undefined : t.attachUnsupported(name);
+  const attachDisabled = disabled || m.sending || !takesFiles;
+  const accept = attachCaps && attachCaps.images && !attachCaps.files ? 'image/*' : '';
 
   // ---- dictation: interim text previews after `base` (the text so far, finals included); a final
   // result is appended to `base`. `preview` is the interim suffix currently shown after `base`.
@@ -113,7 +137,6 @@ export function Composer(): JSX.Element {
       const d = dictation.current;
       if (!d) return;
       const next = join(d.base, chunk);
-      // A final result replaces the interim preview even when no new interim text follows.
       if (final) {
         d.base = next;
         d.preview = '';
@@ -143,29 +166,29 @@ export function Composer(): JSX.Element {
     ref.current?.focus();
   };
 
-  // ---- rejected files: shown until dismissed, replaced by the next add.
-  const [dismissedRejections, setDismissedRejections] = useState<AttachmentRejection[]>();
-  const rejections = attachments.rejected !== dismissedRejections ? attachments.rejected : [];
+  // ---- refused files: shown until dismissed, replaced by the next add.
+  const [rejections, setRejections] = useState<Rejection[]>([]);
   const addFiles = (files: File[]) => {
-    if (attachDisabled || !canAttach || files.length === 0) return;
-    attachments.add(files);
+    if (attachDisabled || files.length === 0) return;
+    const { ok, rejected } = screenFiles(files, attachCaps, m.attachments.length);
+    setRejections(rejected);
+    if (ok.length > 0) m.addFiles(ok);
   };
 
   // ---- drag and drop over the box
   const dragDepth = useRef(0);
   const [dragging, setDragging] = useState(false);
-  const dropAllowed = canAttach && !attachDisabled;
   const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
     if (!hasFiles(e)) return;
     e.preventDefault();
     dragDepth.current++;
-    if (dropAllowed) setDragging(true);
+    if (!attachDisabled) setDragging(true);
   };
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
     if (!hasFiles(e)) return;
     // Always handled, so a refused drop never makes the browser open the file.
     e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = dropAllowed ? 'copy' : 'none';
+    if (e.dataTransfer) e.dataTransfer.dropEffect = attachDisabled ? 'none' : 'copy';
   };
   const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
     if (!hasFiles(e)) return;
@@ -184,14 +207,14 @@ export function Composer(): JSX.Element {
     const files = Array.from(e.clipboardData?.files ?? []);
     // Clipboards with text (e.g. from an office app, or a copied file's name) paste the text.
     const hasText = Array.from(e.clipboardData?.types ?? []).includes('text/plain');
-    if (files.length === 0 || hasText || !canAttach) return;
+    if (files.length === 0 || hasText || attachDisabled) return;
     // Pasted files without text (e.g. a screenshot) become attachments.
     e.preventDefault();
     addFiles(files);
   };
 
   // ---- setting_reset: shown for the run it was raised at, until the next run starts.
-  const settingReset = !controller.draft && warning?.code === 'setting_reset' && warning.runId === run?.id;
+  const settingReset = lastWarning?.code === 'setting_reset' && lastWarning.runId !== undefined && lastWarning.runId === activeRun?.id;
 
   // Auto-grow: reset, then fit the content (CSS caps it at 40vh and scrolls beyond).
   useLayoutEffect(() => {
@@ -201,21 +224,14 @@ export function Composer(): JSX.Element {
     el.style.height = `${el.scrollHeight}px`;
   }, [text]);
 
-  // The text is cleared only once the run started; a failed or refused send keeps it.
+  // The store clears the text only once the run started; a failed or refused send keeps it.
   const submit = async () => {
     if (!canSend) return;
     if (speech.listening) speech.stop();
     dictation.current = null;
-    setSending(true);
-    try {
-      const sent = text;
-      if (await controller.send(sent.trim())) {
-        setText((now) => (now === sent ? '' : now));
-        setDismissedRejections(attachments.rejected);
-        setNotice(false);
-      }
-    } finally {
-      setSending(false);
+    if (await m.send()) {
+      setRejections([]);
+      setNotice(false);
     }
   };
 
@@ -232,13 +248,12 @@ export function Composer(): JSX.Element {
       key: `rej-${i}`,
       tone: 'err' as const,
       text: rejectionText(t, r, attachCaps),
-      onDismiss: () => setDismissedRejections(attachments.rejected),
+      onDismiss: () => setRejections([]),
     })),
-    ...attachments.items.flatMap((item) =>
-      item.status === 'error' && item.error
-        ? [{ key: `upl-${item.localId}`, tone: 'err' as const, text: t.uploadFailedReason(item.name, errorText(t, item.error).message) }]
-        : [],
+    ...m.attachments.flatMap((a) =>
+      a.status === 'error' && a.error ? [{ key: `upl-${a.localId}`, tone: 'err' as const, text: t.uploadFailedReason(a.name, errorText(t, a.error).message) }] : [],
     ),
+    ...(m.error ? [{ key: 'send', tone: 'err' as const, text: errorText(t, m.error).message }] : []),
     ...(speech.error && speech.error !== 'aborted' ? [{ key: 'mic', tone: 'err' as const, text: t.micError(speech.error) }] : []),
     ...(notice ? [{ key: 'notice', tone: 'muted' as const, text: t.speechNotice, onDismiss: () => setNotice(false) }] : []),
     ...(settingReset ? [{ key: 'reset', tone: 'muted' as const, text: t.settingReset }] : []),
@@ -246,28 +261,10 @@ export function Composer(): JSX.Element {
 
   return (
     <div className="uc-composer-wrap">
-      {readOnly && (
-        <div className="uc-banner uc-readonly" data-tone="warn" role="status">
-          <Lock aria-hidden />
-          <span className="uc-banner-text">{t.readOnlyHint}</span>
-          {controller.startNewSession && (
-            <button type="button" className="uc-btn uc-btn-secondary uc-btn-sm" onClick={controller.startNewSession}>
-              {t.newSession}
-            </button>
-          )}
-        </div>
-      )}
-      {/* One explanation for the computer: too old (refused by the hub) wins over offline. */}
-      {machines.connected && machines.current?.agentOutdated && !readOnly && <AgentOutdatedNotice machine={machines.current} />}
-      {machineOffline && !readOnly && !machines.current?.agentOutdated && (
+      {machineOffline && (
         <div className="uc-banner uc-machine-offline" data-tone="warn" role="status">
           <WifiOff aria-hidden />
-          <span className="uc-banner-text">
-            {t.computerOffline}{' '}
-            <span className="uc-banner-hint">
-              {t.computerOfflineHint} <code className="uc-inline-code">uncage agent</code>
-            </span>
-          </span>
+          <span className="uc-banner-text">{t.computerOffline}</span>
         </div>
       )}
       {hint && (
@@ -276,7 +273,7 @@ export function Composer(): JSX.Element {
         </p>
       )}
       <div className="uc-composer-chips">
-        <RunningChip onSelect={(id) => (controller.openSession ? controller.openSession(id) : void store.actions.selectSession(id))} />
+        <RunningChip onSelect={controller.openSession} />
       </div>
       <div
         className="uc-composer"
@@ -294,15 +291,15 @@ export function Composer(): JSX.Element {
           value={text}
           disabled={disabled}
           aria-label={t.composerLabel}
-          placeholder={t.placeholder(name, canAttach)}
+          placeholder={t.placeholder(name, takesFiles)}
           onChange={(e) => {
             const value = e.target.value;
             setText(value);
             const d = dictation.current;
             if (!d) return;
             // An edit that leaves the interim preview at the end keeps dictating with the preview
-            // excluded from the base; any other edit (e.g. typing into the preview) ends dictation,
-            // so later results can never repeat text already in the box.
+            // excluded from the base; any other edit ends dictation, so later results can never
+            // repeat text already in the box.
             if (d.preview === '' || value.endsWith(d.preview)) d.base = value.slice(0, value.length - d.preview.length);
             else {
               dictation.current = null;
@@ -312,23 +309,28 @@ export function Composer(): JSX.Element {
           onKeyDown={onKeyDown}
           onPaste={onPaste}
         />
-        <AttachmentList disabled={attachDisabled} />
+        <AttachmentList items={m.attachments} disabled={disabled || m.sending} onRemove={m.removeAttachment} />
         <div className="uc-composer-bar">
           <div className="uc-composer-tools">
-            {canAttach && <AttachButton accept={acceptList(attachCaps)} disabled={attachDisabled} onFiles={addFiles} />}
-            <ModelMenu disabled={disabled} />
-            <EffortMenu disabled={disabled} />
-            <PermissionMenu disabled={disabled} />
+            <AttachButton
+              accept={accept}
+              disabled={attachDisabled}
+              {...(attachReason ? { reason: attachReason, reasonId: attachReasonId } : {})}
+              onFiles={addFiles}
+            />
+            <ModelMenu model={m} disabled={disabled} />
+            <EffortMenu model={m} disabled={disabled} />
+            <PermissionMenu model={m} disabled={disabled} permissions={runtime?.capabilities?.permissions} />
           </div>
           <div className="uc-composer-actions">
-            {active && (
+            {m.active && (
               <span className="uc-composer-running" title={t.runActive} aria-hidden>
                 <span className="uc-spinner" />
               </span>
             )}
             <MicButton supported={speech.supported} listening={speech.listening} disabled={disabled} onToggle={toggleMic} />
-            {active ? (
-              <button type="button" className="uc-btn uc-btn-icon uc-round uc-stop" aria-label={t.stop} onClick={() => void cancel()}>
+            {m.active ? (
+              <button type="button" className="uc-btn uc-btn-icon uc-round uc-stop" aria-label={t.stop} onClick={() => void m.stop()}>
                 <Square className="uc-icon-stop" aria-hidden />
               </button>
             ) : (

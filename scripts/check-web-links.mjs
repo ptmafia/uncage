@@ -47,18 +47,20 @@ function extractUrls(html) {
   return urls.filter(Boolean);
 }
 
-const queue = ENTRIES.map((e) => ({ url: e, from: '(entry)' }));
-const seen = new Set();
+const queue = [];
+const queued = new Set();
 const missing = [];
 let pages = 0;
 
-while (queue.length) {
-  const { url, from } = queue.shift();
-  const u = new URL(url, ORIGIN);
-  if (!isInternal(u)) continue; // external
-  const key = u.pathname;
-  if (seen.has(key)) continue;
-  seen.add(key);
+function enqueue(pathname, from) {
+  if (queued.has(pathname)) return;
+  queued.add(pathname);
+  queue.push({ pathname, from });
+}
+
+for (const entry of ENTRIES) enqueue(entry, '(entry)');
+for (const { pathname, from } of queue) {
+  const u = new URL(pathname, ORIGIN);
   const file = resolveFile(u.pathname);
   if (!file) {
     missing.push(`${u.pathname}   (linked from ${from})`);
@@ -75,7 +77,7 @@ while (queue.length) {
     } catch {
       continue;
     }
-    if (isInternal(next)) queue.push({ url: next.pathname, from: u.pathname });
+    if (isInternal(next)) enqueue(next.pathname, u.pathname);
   }
 }
 
@@ -83,4 +85,4 @@ if (missing.length) {
   console.error(`check-web-links: ${missing.length} missing target(s):\n${missing.map((m) => `  ${m}`).join('\n')}`);
   process.exit(1);
 }
-console.log(`check-web-links: ok (${pages} pages, ${seen.size} internal targets, 0 missing)`);
+console.log(`check-web-links: ok (${pages} pages, ${queued.size} internal targets, 0 missing)`);

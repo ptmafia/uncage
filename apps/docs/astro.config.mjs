@@ -16,9 +16,7 @@ const apiPackages = [
   { name: 'react-ui', label: '@uncage/react-ui', entry: 'react-ui/src/index.ts' },
   { name: 'react', label: '@uncage/react', entry: 'react/src/index.ts' },
   { name: 'client', label: '@uncage/client', entry: 'client/src/index.ts' },
-  { name: 'server', label: '@uncage/server', entry: ['server/src/index.ts', 'server/src/proxy.ts'] },
   { name: 'protocol', label: '@uncage/protocol', entry: ['protocol/src/index.ts', 'protocol/src/node/index.ts'] },
-  { name: 'core', label: '@uncage/core', entry: 'core/src/index.ts' },
   { name: 'agent', label: '@uncage/agent', entry: 'agent/src/index.ts' },
 ];
 
@@ -41,6 +39,8 @@ const apiPlugins = apiPackages.map((p) => {
         hideGenerator: true,
         readme: 'none',
         entryFileName: 'index',
+        // The project and its main module otherwise both normalize to the Starlight index route.
+        ...(Array.isArray(p.entry) && { entryModule: 'index' }),
         parametersFormat: 'table',
         interfacePropertiesFormat: 'table',
         enumMembersFormat: 'table',
@@ -63,7 +63,7 @@ export default defineConfig({
     starlight({
       title: 'Uncage',
       description:
-        'Let your website drive Claude Code on your users’ own computers: approvals, streaming, site tools and skills, with the process and the results kept on your site.',
+        'Connect a site to an agent on a user’s computer. The user confirms a capability grant, and the agent applies it locally.',
       logo: { light: './src/assets/logo-light.svg', dark: './src/assets/logo-dark.svg', replacesTitle: false },
       // brand/favicon.svg (adapts to prefers-color-scheme); Starlight prefixes the base path.
       favicon: '/favicon.svg',

@@ -7,10 +7,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const env = { ...process.env };
+// Normalize the retired official Vercel alias in existing project settings.
+if (env.SITE_URL?.replace(/\/+$/, '') === 'https://uncage.vercel.app') {
+  env.SITE_URL = 'https://uncage-dev.vercel.app';
+}
 
 function run(cmd, args) {
   console.log(`\n$ ${cmd} ${args.join(' ')}`);
-  const r = spawnSync(cmd, args, { cwd: root, stdio: 'inherit', shell: process.platform === 'win32' });
+  const r = spawnSync(cmd, args, { cwd: root, env, stdio: 'inherit', shell: process.platform === 'win32' });
   if (r.status !== 0) {
     console.error(`build-web: \`${cmd} ${args.join(' ')}\` failed (${r.error?.message ?? r.status ?? r.signal})`);
     process.exit(r.status ?? 1);

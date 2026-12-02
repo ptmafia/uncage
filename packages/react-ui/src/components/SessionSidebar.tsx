@@ -1,33 +1,26 @@
-import { useRuntimes, useSessions } from '@uncage/react';
+import { useSessions } from '@uncage/react';
 import { SquarePen } from 'lucide-react';
 import type { JSX } from 'react';
 import { cx, useUi } from '../context.js';
-import { pickRuntime } from './RuntimeSelector.js';
 
 export interface SessionSidebarProps {
-  /** Highlighted session; defaults to the active session. */
+  /** Highlighted session; defaults to the selected session. */
   activeId?: string;
-  /** Defaults to opening the session. */
+  /** Defaults to selecting the session. */
   onSelect?(id: string): void;
-  /** Defaults to creating a session with the first available runtime and opening it. */
+  /** Defaults to clearing the selection (a new session starts with the next prompt). */
   onNew?(): void;
 }
 
-/** Session list on the warm secondary surface: "New session", then title + relative time rows. */
+/** Session list on the warm secondary surface: "New session", then title + relative time rows, newest first. */
 export function SessionSidebar(props: SessionSidebarProps): JSX.Element {
   const { t } = useUi();
-  const { sessions, activeSessionId, select, create, loading } = useSessions();
-  const { runtimes } = useRuntimes();
-  const activeId = 'activeId' in props ? props.activeId : activeSessionId;
-  const onSelect = props.onSelect ?? ((id: string) => void select(id));
-  const onNew =
-    props.onNew ??
-    (() => {
-      const runtime = pickRuntime(runtimes);
-      if (runtime === undefined) return;
-      create({ runtime }).then(select, () => {});
-    });
+  const { sessions, current, select, loading } = useSessions();
+  const activeId = 'activeId' in props ? props.activeId : current;
+  const onSelect = props.onSelect ?? ((id: string) => select(id));
+  const onNew = props.onNew ?? (() => select(undefined));
   const now = Date.now();
+  const list = [...sessions].reverse();
 
   return (
     <aside className="uc-sidebar" aria-label={t.sessions}>
@@ -37,12 +30,13 @@ export function SessionSidebar(props: SessionSidebarProps): JSX.Element {
       </button>
       <p className="uc-sidebar-label">{t.sessions}</p>
       <nav className="uc-sidebar-scroll" aria-label={t.sessionListLabel}>
-        {sessions.length === 0 && !loading ? (
+        {list.length === 0 && !loading ? (
           <p className="uc-sidebar-empty">{t.noSessions}</p>
         ) : (
           <ul className="uc-session-list">
-            {sessions.map((s) => {
+            {list.map((s) => {
               const active = s.id === activeId;
+              const title = s.title ?? t.untitled;
               return (
                 <li key={s.id}>
                   <button
@@ -51,8 +45,8 @@ export function SessionSidebar(props: SessionSidebarProps): JSX.Element {
                     aria-current={active ? 'page' : undefined}
                     onClick={() => onSelect(s.id)}
                   >
-                    <span className="uc-nav-label" title={s.title}>
-                      {s.title}
+                    <span className="uc-nav-label" title={title}>
+                      {title}
                     </span>
                     <span className="uc-nav-meta">{t.ago(now - Date.parse(s.createdAt))}</span>
                   </button>
