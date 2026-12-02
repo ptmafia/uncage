@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import type { ExecFn } from '@uncage/agent';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -31,14 +31,22 @@ afterEach(async () => {
 const ok: ExecFn = async () => ({ stdout: '', stderr: '' });
 
 describe('url handler', () => {
-  it('runs connect --from-link with the link after "--", quoted for each OS', async () => {
+  it('renders connect --from-link with the link after "--", quoted for each OS', () => {
     const spec = specFor("/Users/it's me", { env: { PATH: '/usr/bin', HOME: "/Users/it's me", UNCAGE_HOME: "/Users/it's me" } });
     const script = appleScriptSource(spec);
     expect(script).toContain('on open location theURL');
     expect(script).toContain('connect --from-link -- " & quoted form of theURL');
     // The applet passes the unit's UNCAGE_HOME, single-quoted for the shell.
     expect(script).toContain(`UNCAGE_HOME='/Users/it'\\\\''s me'`);
-    // The shell line the applet runs, with a hostile URL, starts the CLI with the link as one argument.
+    const desktop = desktopEntry(specFor('/home/me'), 'uncage');
+    expect(desktop).toMatch(/^Exec=\/usr\/bin\/env PATH=\/opt\/node\/bin:\/usr\/bin:\/bin \/opt\/node\/bin\/node \/opt\/node\/lib\/node_modules\/@uncage\/cli\/dist\/bin\.js connect --from-link -- %u$/m);
+    expect(desktop).toContain('MimeType=x-scheme-handler/uncage;');
+    expect(windowsCommand(specFor('C:\\Users\\me', { nodePath: 'C:\\Program Files\\nodejs\\node.exe', cliEntry: 'C:\\npm\\bin.js' }))).toBe(
+      '"C:\\Program Files\\nodejs\\node.exe" "C:\\npm\\bin.js" connect --from-link -- "%1"',
+    );
+  });
+
+  it.skipIf(process.platform === 'win32')('the macOS applet shell passes the entire link as a single argument', async () => {
     const unas = (s: string) => s.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
     const url = "uncage://connect?site=https://x.test'; touch /tmp/pwned; '";
     const bin = join(home, 'bin');
@@ -49,13 +57,6 @@ describe('url handler', () => {
     const localLine = /do shell script "(.*)" & quoted form/.exec(appleScriptSource(local))![1]!;
     await promisify(execFile)('/bin/sh', ['-c', `${unas(localLine)}'${url.replace(/'/g, `'\\''`)}'`]);
     expect((await readFile(argsFile, 'utf8')).split('\n').filter(Boolean)).toEqual(['/cli/bin.js', 'connect', '--from-link', '--', url]);
-
-    const desktop = desktopEntry(specFor('/home/me'), 'uncage');
-    expect(desktop).toMatch(/^Exec=\/usr\/bin\/env PATH=\/opt\/node\/bin:\/usr\/bin:\/bin \/opt\/node\/bin\/node \/opt\/node\/lib\/node_modules\/@uncage\/cli\/dist\/bin\.js connect --from-link -- %u$/m);
-    expect(desktop).toContain('MimeType=x-scheme-handler/uncage;');
-    expect(windowsCommand(specFor('C:\\Users\\me', { nodePath: 'C:\\Program Files\\nodejs\\node.exe', cliEntry: 'C:\\npm\\bin.js' }))).toBe(
-      '"C:\\Program Files\\nodejs\\node.exe" "C:\\npm\\bin.js" connect --from-link -- "%1"',
-    );
   });
 
   it('macOS: builds, signs and registers the applet; a custom UNCAGE_HOME claims uncage-<id>://, not uncage://', async () => {
@@ -96,7 +97,7 @@ describe('url handler', () => {
     const exec: ExecFn = async (file, args) => (calls.push([file, ...args]), { stdout: '', stderr: '' });
     const d = { platform: 'linux' as const, home, osHome: home, exec, env: {}, findCommand: async () => '/usr/bin/xdg-mime' };
     const r = await registerUrlHandler({ ...d, spec: specFor(home) });
-    expect(r).toMatchObject({ registered: true, scheme: 'uncage', location: join(home, '.local', 'share', 'applications', 'uncage-connect.desktop') });
+    expect(r).toMatchObject({ registered: true, scheme: 'uncage', location: posix.join(home, '.local', 'share', 'applications', 'uncage-connect.desktop') });
     expect(calls).toEqual([['/usr/bin/xdg-mime', 'default', 'uncage-connect.desktop', 'x-scheme-handler/uncage']]);
     await mkdir(join(home, '.config'), { recursive: true });
     await writeFile(join(home, '.config', 'mimeapps.list'), '[Default Applications]\nx-scheme-handler/uncage=uncage-connect.desktop\ntext/html=firefox.desktop\n');

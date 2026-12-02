@@ -166,7 +166,7 @@ describe('uncage serve', () => {
     // The token: 0600 in the data dir, printed only with --print-token, never in a login link.
     const tokenFile = join(home, '.uncage', 'local', 'token');
     expect((await readFile(tokenFile, 'utf8')).trim()).toBe(s.token);
-    expect((await stat(tokenFile)).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') expect((await stat(tokenFile)).mode & 0o777).toBe(0o600);
     const printed = io.out.join('\n');
     expect(printed).toContain(`UNCAGE_TOKEN=${s.token}`);
     const printedLink = /Sign in: +(\S+)/.exec(printed)![1]!;
@@ -373,7 +373,7 @@ describe('uncage serve', () => {
   });
 
   it('--workspace maps the local site to that folder', async () => {
-    const ws = join(realpathSync(await mkdtemp(join(tmpdir(), 'uncage-serve-ws-'))), 'project');
+    const ws = join(realpathSync.native(await mkdtemp(join(tmpdir(), 'uncage-serve-ws-'))), 'project');
     try {
       const { s } = await serve(['--port', String(await freePort()), '--no-open', '--workspace', ws]);
       expect(s.workspace).toBe(ws);

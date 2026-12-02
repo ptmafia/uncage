@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LAUNCHD_LABEL, launchdPlist, launchdService, parsePlist, plistPath } from './launchd.js';
 import { instanceId } from './spec.js';
@@ -82,7 +82,7 @@ describe('launchd', () => {
     const s = launchdService({ platform: 'darwin', home, osHome: '/Users/someone-else', env, exec: lc.exec, uid: 501 });
     expect(s.name).toBe(`dev.uncage.agent.${id}`);
     const r = await s.install(specFor(home));
-    expect(r.unitPath).toBe(join(home, 'Library', 'LaunchAgents', `dev.uncage.agent.${id}.plist`));
+    expect(r.unitPath).toBe(posix.join(home, 'Library', 'LaunchAgents', `dev.uncage.agent.${id}.plist`));
     expect([...lc.loaded]).toEqual([`gui/501/dev.uncage.agent.${id}`]);
     expect(await readFile(r.unitPath, 'utf8')).toContain(`<string>dev.uncage.agent.${id}</string>`);
     await s.uninstall();

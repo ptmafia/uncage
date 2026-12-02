@@ -263,6 +263,6 @@ describe('controlSocketPath', () => {
     const a = controlSocketPath('C:\\Users\\a', 'win32');
     expect(a).toMatch(/^\\\\\.\\pipe\\uncage-agent-[0-9a-f]{16}$/);
     expect(controlSocketPath('C:\\Users\\b', 'win32')).not.toBe(a);
-    expect(controlSocketPath('/home/a', 'linux')).toBe('/home/a/.uncage/agent.sock');
+    expect(controlSocketPath('/home/a', 'linux')).toBe(join('/home/a', '.uncage', 'agent.sock'));
   });
 });

@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { RuntimeMeta } from '@uncage/protocol';
@@ -7,7 +7,7 @@ import { fakeRuntime, fakeRuntimeSource } from '@uncage/testkit';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ACP_REGISTRY_URL, loadRegistry, parseRegistry, refreshRegistry, registryCachePath, splitCommandLine } from '../acp-registry.js';
 import { configFile, loadConfig } from '../config.js';
-import { captureIo, fakeTerminal } from '../test-site.js';
+import { captureIo, fakeTerminal, writeFakeVersionCommand } from '../test-site.js';
 import { doctorCommand } from './doctor.js';
 import { runtimesCommand, type RuntimesDeps } from './runtimes.js';
 
@@ -45,13 +45,11 @@ async function run(args: string[], o: Partial<RuntimesDeps> = {}) {
 /** A fake ACP agent on PATH that logs each argv it is started with and answers `--version`. */
 async function fakeAgent(name: string, version: string): Promise<string> {
   const log = join(home, `${name}.log`);
-  const file = join(bin, name);
-  await writeFile(file, `#!/bin/sh\necho "$*" >> '${log}'\n[ "$1" = "--version" ] && echo "${version}"\nexit 0\n`);
-  await chmod(file, 0o755);
+  await writeFakeVersionCommand(join(bin, name), log, version);
   return log;
 }
 
-const startedWith = async (log: string): Promise<string[]> => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter(Boolean);
+const startedWith = async (log: string): Promise<string[]> => (await readFile(log, 'utf8').catch(() => '')).split(/\r?\n/).filter(Boolean);
 
 describe('uncage runtimes list', () => {
   it('runtimes list and doctor only detect the default ACP presets: never start them with their ACP args', async () => {
@@ -119,7 +117,7 @@ describe('uncage runtimes list', () => {
     expect(r.out).toMatch(/a\.test\s+nostate\s+unavailable: nostate cannot keep its state per site/);
     expect(r.out).toContain('ACP agents installed here, not added (uncage runtimes add <id>):');
     expect(r.out).not.toMatch(/opencode-v2/); // same command as the opencode preset, already added
-    expect(r.out).toMatch(/goose\s+goose \S+\s+\S*bin\/goose/);
+    expect(r.out).toMatch(/goose\s+goose \S+\s+\S*bin[/\\]goose/);
     expect(r.out).toMatch(/more agents in the ACP registry \(bundled, \d{4}-\d\d-\d\d\): uncage runtimes list --all/);
     installed = new Set();
   });
@@ -133,7 +131,8 @@ describe('uncage runtimes add / remove', () => {
     const no = await run(args, { terminal: term });
     expect(no.code).toBe(1);
     expect(no.out).toContain('Uncage will run this ACP agent, My Agent (acp-myagent)');
-    expect(no.out).toContain(`${join(bin, 'myagent')} --acp '--model x'`);
+    const exe = join(bin, 'myagent');
+    expect(no.out).toContain(`${process.platform === 'win32' ? `'${exe}'` : exe} --acp '--model x'`);
     expect(no.err).toContain('Nothing was added.');
     expect((await loadConfig(home)).runtimes.acp).toEqual([{ preset: 'gemini' }, { preset: 'opencode' }]);
 
@@ -205,7 +204,7 @@ describe('ACP registry', () => {
     const r = await refreshRegistry({ home, fetch: fetchFn });
     expect(calls).toEqual([ACP_REGISTRY_URL]);
     expect(r.agents.map((a) => a.id)).toEqual(['fresh']);
-    expect((await stat(registryCachePath(home))).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') expect((await stat(registryCachePath(home))).mode & 0o777).toBe(0o600);
     expect(await loadRegistry(home)).toMatchObject({ source: 'cache', version: '9' });
     await expect(refreshRegistry({ home, fetch: fetchFn, url: 'http://insecure.test/r.json' })).rejects.toThrow(/Could not download/);
     const listed = await run(['list', '--all'], { sources: () => [], fetch: fetchFn });

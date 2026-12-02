@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import type { ExecFn } from '@uncage/agent';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { serviceSpec } from './spec.js';
@@ -55,7 +55,7 @@ describe('systemd', () => {
     expect(env).not.toMatch(/sk-secret|sk-other|ghp_x|aws|API_KEY|TOKEN/);
     expect(Object.keys(parseSystemdUnit(unit)!.env)).toEqual(['PATH', 'HOME', 'UNCAGE_HOME']);
     expect(parseSystemdUnit(unit)!.env).toMatchObject({ HOME: '/home/me', UNCAGE_HOME: home });
-    expect(/^ExecStart=(.*)$/m.exec(unit)![1]).toBe(`"${spec.nodePath}" "${spec.cliEntry}" "agent" "--foreground"`);
+    expect(/^ExecStart=(.*)$/m.exec(unit)![1]).toBe(`${JSON.stringify(spec.nodePath)} ${JSON.stringify(spec.cliEntry)} "agent" "--foreground"`);
     // Without UNCAGE_HOME there is no UNCAGE_HOME line at all.
     const own = await serviceSpec({ home, execPath: node, argv1: node, platform: 'linux', osHome: home, env: { PATH: '/usr/bin' } });
     expect(Object.keys(own.env)).toEqual(['PATH', 'HOME']);
@@ -88,7 +88,7 @@ describe('systemd', () => {
     const sc = fakeSystemctl();
     const s = systemdService({ platform: 'linux', home, osHome: home, env: {}, exec: sc.exec, username: 'me' });
     const path = systemdUnitPath(home, {});
-    expect(path).toBe(join(home, '.config', 'systemd', 'user', 'uncage-agent.service'));
+    expect(path).toBe(posix.join(home, '.config', 'systemd', 'user', 'uncage-agent.service'));
     const r = await s.install(specFor(home, { nodePath: '/old/node' }));
     expect(r.change).toBe('installed');
     expect(r.notes).toEqual(['The agent stops when you log out. To keep it running: loginctl enable-linger me']);

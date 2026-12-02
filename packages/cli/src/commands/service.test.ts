@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parsePlist } from '../service/launchd.js';
 import { instanceId } from '../service/spec.js';
@@ -13,8 +13,8 @@ let home: string;
 let osHome: string;
 let entry: string;
 beforeEach(async () => {
-  home = realpathSync(await mkdtemp(join(tmpdir(), 'uncage-svc-')));
-  osHome = realpathSync(await mkdtemp(join(tmpdir(), 'uncage-svc-os-')));
+  home = realpathSync.native(await mkdtemp(join(tmpdir(), 'uncage-svc-')));
+  osHome = realpathSync.native(await mkdtemp(join(tmpdir(), 'uncage-svc-os-')));
   entry = join(home, 'bin.js');
   await writeFile(entry, '');
 });
@@ -59,12 +59,12 @@ describe('uncage service', () => {
     const lc = fakeLaunchctl();
     const d = deps(lc);
     const label = `dev.uncage.agent.${instanceId({ UNCAGE_HOME: home }, osHome)}`;
-    const unit = join(home, 'Library', 'LaunchAgents', `${label}.plist`);
+    const unit = posix.join(home, 'Library', 'LaunchAgents', `${label}.plist`);
     const inst = await run(d, 'install', '--json');
     expect(inst.code).toBe(0);
     expect(JSON.parse(inst.out)).toMatchObject({ action: 'install', change: 'installed', unitPath: unit, running: true, pid: 4242, urlHandler: { registered: true } });
     const spec = parsePlist(await readFile(unit, 'utf8'))!;
-    expect(spec.nodePath).toBe(realpathSync(process.execPath));
+    expect(spec.nodePath).toBe(realpathSync.native(process.execPath));
     expect(spec.cliEntry).toBe(entry);
     expect(spec.args).toEqual(['agent', '--foreground']);
     expect(spec.env).toEqual({ PATH: expect.any(String), HOME: osHome, UNCAGE_HOME: home });
@@ -117,8 +117,8 @@ describe('uncage service', () => {
     const lc = fakeLaunchctl();
     const r = await run(deps(lc, { lockHolder: async () => null }), 'install', '--json');
     expect(r.code).toBe(1);
-    expect(JSON.parse(r.out)).toMatchObject({ action: 'install', change: 'installed', running: false, pid: null, logsDir: join(home, '.uncage', 'logs') });
-    expect(r.err).toContain(`did not start within 0 s. See the logs in ${join(home, '.uncage', 'logs')}`);
+    expect(JSON.parse(r.out)).toMatchObject({ action: 'install', change: 'installed', running: false, pid: null, logsDir: posix.join(home, '.uncage', 'logs') });
+    expect(r.err).toContain(`did not start within 0 s. See the logs in ${posix.join(home, '.uncage', 'logs')}`);
     await run(deps(lc), 'uninstall');
     // An agent started outside the service holds the lock (pid 999, not the service's 4242).
     const other = await run(deps(fakeLaunchctl(), { lockHolder: async () => 999 }), 'install');

@@ -1,12 +1,12 @@
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { grantFile, listSites, removeSite, siteKey, tokenAccount } from '@uncage/agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../config.js';
 import type { CliContext } from '../context.js';
 import type { Notice } from '../notice.js';
-import { captureIo, cliWorld, fakeTerminal } from '../test-site.js';
+import { captureIo, cliWorld, fakeTerminal, writeFakeVersionCommand } from '../test-site.js';
 import { connectCommand } from './connect.js';
 import { confirmRuntimes } from './shared.js';
 
@@ -242,8 +242,7 @@ describe('uncage connect', () => {
     await mkdir(bin);
     const log = join(w.home, 'started.log');
     for (const name of ['gemini', 'opencode']) {
-      await writeFile(join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${log}'\n[ "$1" = "--version" ] && echo "1.2.3"\nexit 0\n`);
-      await chmod(join(bin, name), 0o755);
+      await writeFakeVersionCommand(join(bin, name), log, '1.2.3', `${name} `);
     }
     vi.stubEnv('PATH', bin);
     try {
@@ -255,7 +254,7 @@ describe('uncage connect', () => {
         ['acp-gemini', true],
         ['acp-opencode', true],
       ]);
-      expect((await readFile(log, 'utf8')).trim().split('\n').sort()).toEqual(['gemini --version', 'opencode --version']);
+      expect((await readFile(log, 'utf8')).trim().split(/\r?\n/).sort()).toEqual(['gemini --version', 'opencode --version']);
     } finally {
       vi.unstubAllEnvs();
     }

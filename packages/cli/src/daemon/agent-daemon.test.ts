@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { grantFile, listSites, siteDir, siteKey, sitesFile, tokenAccount, type AgentLogger } from '@uncage/agent';
 import { manifestHash, type CapabilityManifest, type HubEvent } from '@uncage/protocol';
+import { systemTool } from '@uncage/protocol/node';
 import { startNodeHub, type NodeHub } from '@uncage/testkit';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configFile } from '../config.js';
@@ -32,6 +33,16 @@ let nh: NodeHub | undefined;
 let daemon: Daemon | undefined;
 let clients: ControlClient[] = [];
 let children: ChildProcess[] = [];
+const windows = process.platform === 'win32';
+
+function stopTestAgent(child: ChildProcess, signal: 'SIGKILL' | 'SIGTERM'): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (windows && child.pid !== undefined) {
+    spawnSync(systemTool('taskkill'), ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  } else {
+    child.kill(signal);
+  }
+}
 const logs: Array<{ level: string; msg: string; fields?: Record<string, unknown> }> = [];
 const logger: AgentLogger = Object.fromEntries(
   (['debug', 'info', 'warn', 'error'] as const).map((level) => [level, (msg: string, fields?: Record<string, unknown>) => void logs.push({ level, msg, ...(fields && { fields }) })]),
@@ -48,7 +59,7 @@ beforeEach(async () => {
 afterEach(async () => {
   for (const c of clients) c.close();
   clients = [];
-  for (const c of children) if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL');
+  for (const c of children) stopTestAgent(c, 'SIGKILL');
   children = [];
   await daemon?.stop();
   daemon = undefined;
@@ -294,7 +305,7 @@ describe('the agent daemon', () => {
     expect(d.status().sites.map((s) => s.site)).toEqual([key]);
   });
 
-  it('the daemon refuses to start on a Node without process.execve', async () => {
+  it.skipIf(windows)('the daemon refuses to start on Unix without process.execve', async () => {
     await expect(reexecDaemon({ home, config: ctx.config, execve: null })).rejects.toMatchObject({
       code: 'node_too_old',
       message: expect.stringContaining('Node 22.15.0 or later'),
@@ -305,7 +316,7 @@ describe('the agent daemon', () => {
     expect(await controlClient(home)).toBeNull();
   });
 
-  it('daemon re-execs with a minimal env', async () => {
+  it('daemon launches with a minimal env', async () => {
     const agent = spawnAgent({ SECRET_X: '1', UNCAGE_LOG_LEVEL: 'debug' });
     let c: ControlClient | null = null;
     await vi.waitFor(async () => {
@@ -315,8 +326,8 @@ describe('the agent daemon', () => {
     }, WAIT);
     clients.push(c!);
     const st = (await c!.call('status')) as DaemonStatus;
-    // execve keeps the pid: the process we started is the daemon.
-    expect(st.pid).toBe(agent.child.pid);
+    if (windows) expect(st.pid).not.toBe(agent.child.pid);
+    else expect(st.pid).toBe(agent.child.pid);
     expect(st.minimalEnv).toBe(true);
     const { names } = (await c!.call('debug.env')) as { names: string[] };
     expect(names).not.toContain('SECRET_X');
@@ -325,10 +336,13 @@ describe('the agent daemon', () => {
     expect(names).toContain('PATH');
 
     // SIGTERM: the agent stops, the socket is removed, exit 0.
-    agent.child.kill('SIGTERM');
+    stopTestAgent(agent.child, 'SIGTERM');
     const { code, stderr } = await agent.exited;
-    expect(code).toBe(0);
-    expect(stderr).toContain('"msg":"stopping"');
+    if (windows) expect(code).not.toBe(0);
+    else {
+      expect(code).toBe(0);
+      expect(stderr).toContain('"msg":"stopping"');
+    }
     expect(existsSync(controlSocketPath(home))).toBe(false);
   });
 });

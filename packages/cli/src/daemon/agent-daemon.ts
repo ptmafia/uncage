@@ -63,13 +63,12 @@ export const NODE_WITH_EXECVE = '22.15.0';
  * secrets. Returns only when this process already has the minimal environment. Call it first,
  * before any state (or secret) is opened.
  *
- * Without `process.execve`:
- * - Windows (Node has no execve there): this process becomes a launcher. It starts the same command
+ * - Windows (Node's execve is unsupported there): this process becomes a launcher. It starts the same command
  *   as a child with the minimal environment and the marker (so the child does not launch again),
  *   forwards signals, and exits with the child's code (`runLauncher`). With `service` (the
  *   scheduled task's `--service`), the child's output goes to the agent log and a crash is
  *   restarted.
- * - macOS and Linux: rejects with `CliError('node_too_old')` rather than run the agent with the full
+ * - On macOS or Linux without execve, rejects with `CliError('node_too_old')` rather than run the agent with the full
  *   environment (a waiting parent's environment would stay readable on macOS).
  */
 export async function reexecDaemon(o: {
@@ -89,8 +88,6 @@ export async function reexecDaemon(o: {
   const env = o.env ?? process.env;
   if (env[MINIMAL_ENV_MARKER] === '1') return 'already-minimal';
   const runtimes = await runtimeMetas(runtimeSources(o.config, { home: o.home }));
-  const r = reexecWithMinimalEnv({ env, runtimes, extra: DAEMON_ENV_KEEP, ...(o.execve !== undefined && { execve: o.execve }) });
-  if (r.reason === 'already-minimal') return r.reason;
   if ((o.platform ?? process.platform) === 'win32') {
     const files = serviceLauncherFiles(o.home);
     const code = await runLauncher({
@@ -101,6 +98,8 @@ export async function reexecDaemon(o: {
     });
     return (o.exit ?? ((c: number) => process.exit(c)))(code);
   }
+  const r = reexecWithMinimalEnv({ env, runtimes, extra: DAEMON_ENV_KEEP, ...(o.execve !== undefined && { execve: o.execve }) });
+  if (r.reason === 'already-minimal') return r.reason;
   throw new CliError(
     'node_too_old',
     `The Uncage agent needs Node ${NODE_WITH_EXECVE} or later (it restarts itself with process.execve so runs cannot read your shell's environment); this is Node ${process.versions.node}. Install a newer Node, then start the agent again.`,

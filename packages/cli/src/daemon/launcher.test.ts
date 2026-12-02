@@ -38,12 +38,14 @@ process.exit(${typeof code === 'number' ? code : code});\n`,
 }
 
 describe('Windows launcher (no process.execve)', () => {
-  it('win32 without execve: the agent runs as a child with the minimal env, its exit code forwarded', async () => {
+  it('win32 uses the launcher even when Node exposes an unsupported execve stub', async () => {
     const child = await script(7);
     const env = { PATH: process.env.PATH, HOME: home, UNCAGE_HOME: home, GITHUB_TOKEN: 'ghp-secret', AWS_SECRET_ACCESS_KEY: 'aws-secret' };
+    const execve = vi.fn((): never => { throw new Error('process.execve is unavailable on Windows'); });
     await expect(
-      reexecDaemon({ home, config: await loadConfig(home), execve: null, platform: 'win32', env, execArgv: [], argv: [process.execPath, child], exit }),
+      reexecDaemon({ home, config: await loadConfig(home), execve, platform: 'win32', env, execArgv: [], argv: [process.execPath, child], exit }),
     ).rejects.toMatchObject({ code: 7 });
+    expect(execve).not.toHaveBeenCalled();
     const names = JSON.parse(await readFile(join(home, 'env.json'), 'utf8')) as string[];
     expect(names).not.toContain('GITHUB_TOKEN');
     expect(names).not.toContain('AWS_SECRET_ACCESS_KEY');
@@ -90,20 +92,23 @@ describe('Windows launcher (no process.execve)', () => {
   });
 
   it('forwards a signal to the child and stops restarting', async () => {
+    const signal = process.platform === 'win32' ? 'SIGTERM' : 'SIGUSR2';
     const ready = join(home, 'ready');
     const file = join(home, 'wait.cjs');
     await writeFile(
       file,
-      `process.on('SIGUSR2', () => process.exit(5));
+      `process.on(${JSON.stringify(signal)}, () => process.exit(5));
 require('node:fs').writeFileSync(${JSON.stringify(ready)}, '1');
 setInterval(() => {}, 1000);\n`,
     );
     const files = serviceLauncherFiles(home);
-    const done = runLauncher({ execPath: process.execPath, args: [file], env: { PATH: process.env.PATH ?? '' }, service: { ...files, restartDelayMs: 10 }, signals: ['SIGUSR2'] });
+    const done = runLauncher({ execPath: process.execPath, args: [file], env: { PATH: process.env.PATH ?? '' }, service: { ...files, restartDelayMs: 10 }, signals: [signal] });
     await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 10_000 });
     expect(await readFile(files.pidFile, 'utf8')).toBe(String(process.pid));
-    process.emit('SIGUSR2', 'SIGUSR2');
-    expect(await done).toBe(5);
+    process.emit(signal, signal);
+    const code = await done;
+    if (process.platform === 'win32') expect(code).not.toBe(0);
+    else expect(code).toBe(5);
     expect(existsSync(files.pidFile)).toBe(false);
   });
 });
