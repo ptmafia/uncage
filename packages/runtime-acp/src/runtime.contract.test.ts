@@ -2,6 +2,7 @@ import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { startSiteMcpServer } from '@uncage/agent';
 import type { RunInput, RunPermission, RuntimeEvent } from '@uncage/protocol';
 import { collect, contractContext, contractExec, contractInput, contractRecordFile, fakeAcpCommand, readObservations, recordingTarget, runtimeContract } from '@uncage/testkit';
@@ -276,7 +277,7 @@ describe('acp runtime', () => {
     expect(seen.PATH).toBe(base.env.PATH);
     expect(seen.HOME).toBe(dir);
     expect(seen.NODE_EXTRA_CA_CERTS).toBe(join(dir, 'ca.pem'));
-    expect(seen.https_proxy).toBe('http://127.0.0.1:4000');
+    if (process.platform !== 'win32') expect(seen.https_proxy).toBe('http://127.0.0.1:4000');
     expect(seen.HTTPS_PROXY).toBe('http://127.0.0.1:4000');
     // A variant the run's environment does not set never comes from the operator either.
     for (const k of ['HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy']) expect(seen[k], k).toBeUndefined();
@@ -359,7 +360,8 @@ describe('acp runtime', () => {
   it('an agent lingering after the turn is killed after the linger timeout', async () => {
     // The fake, but it ignores stdin EOF and SIGTERM: only the linger kill (then SIGKILL) ends it.
     const script = join(dir, 'lingering-acp.mjs');
-    writeFileSync(script, `process.exit = () => {};\nsetInterval(() => {}, 1000);\nawait import(${JSON.stringify(fakeAcpCommand().args[0])});\n`);
+    const backend = pathToFileURL(fakeAcpCommand().args[0]!).href;
+    writeFileSync(script, `process.exit = () => {};\nsetInterval(() => {}, 1000);\nawait import(${JSON.stringify(backend)});\n`);
     const r = runtime({ command: { file: process.execPath, args: [script] }, lingerKillMs: 300 });
     const events = await collect(r.run(contractInput({ prompt: 'simple', dir }), contractContext()));
     expect(last(events)).toMatchObject({ outcome: 'completed' });

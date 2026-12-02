@@ -276,7 +276,7 @@ export function createFakeAcpAgent(o: FakeAcpOptions): AgentApp {
         await say('All tests pass.', 'msg_b');
         break;
       case 'edit': {
-        const path = `${s.cwd}/hello.txt`;
+        const path = join(s.cwd, 'hello.txt');
         const toolCall = { toolCallId: 'call_edit', title: 'Write hello.txt', kind: 'edit' as const, rawInput: { path, content: 'hello' }, locations: [{ path }] };
         await send({ sessionUpdate: 'tool_call', status: 'pending', ...toolCall });
         const answer = await ask(toolCall);

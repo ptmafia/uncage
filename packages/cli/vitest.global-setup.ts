@@ -44,6 +44,12 @@ export default function setup(): void {
     const dir = join(packagesDir, name);
     if (!stale(dir, entry)) continue;
     console.info(`cli tests: building @uncage/${name} (its dist is missing or older than its sources)`);
-    execFileSync('pnpm', ['--filter', `@uncage/${name}`, 'build'], { cwd: dir, stdio: 'inherit' });
+    const args = ['--filter', `@uncage/${name}`, 'build'];
+    const pnpm = process.env.npm_execpath;
+    if (pnpm && /[/\\]pnpm\.[cm]?js$/i.test(pnpm)) {
+      execFileSync(process.execPath, [pnpm, ...args], { cwd: dir, stdio: 'inherit' });
+    } else {
+      execFileSync('pnpm', args, { cwd: dir, stdio: 'inherit', shell: process.platform === 'win32' });
+    }
   }
 }

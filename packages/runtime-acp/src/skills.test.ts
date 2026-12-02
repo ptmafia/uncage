@@ -18,7 +18,7 @@ afterEach(() => {
 
 describe('runSkillsPreamble', () => {
   it('writes the skills under <scratchDir>/skills and lists their absolute paths; nothing without skills', async () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'uncage-acp-skills-')));
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'uncage-acp-skills-')));
     dirs.push(dir);
     const scratch = join(dir, 'scratch');
     expect(await runSkillsPreamble(scratch, [])).toBe('');

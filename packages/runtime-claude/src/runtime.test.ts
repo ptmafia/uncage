@@ -8,6 +8,7 @@ import { CLAUDE_FALLBACK_MODELS } from './capabilities.js';
 import { LOGIN_HINT, NOT_FOUND_HINT } from './probe.js';
 import { claudePaths, createClaudeRuntime, KILL_GRACE_MS, modelProbeEnv, NOT_ALLOWED_MESSAGE, SHELL_DISABLED_MESSAGE } from './runtime.js';
 import { scriptedExecFile, scriptedQuery } from './test-utils.js';
+import { shellTool } from './tiers.js';
 
 const isAlive = (pid: number): boolean => {
   try {
@@ -53,7 +54,7 @@ describe('createClaudeRuntime', () => {
     expect(options.plugins![0]!.path.startsWith(exec.scratchDir)).toBe(true);
     expect(options.cwd).toBe(exec.workspace);
     // The user's claude.ai connectors (MCP tools of their account) never reach a site's run (seen live, Task 9).
-    expect(options.settings).toEqual({ disableSkillShellExecution: true, disableClaudeAiConnectors: true, permissions: { ask: ['Bash', 'WebFetch', 'WebSearch'] } });
+    expect(options.settings).toEqual({ disableSkillShellExecution: true, disableClaudeAiConnectors: true, permissions: { ask: [shellTool(process.platform), 'WebFetch', 'WebSearch'] } });
     expect(options.mcpServersDelivery).toBe('argv');
     expect(options.sandbox).toEqual({ enabled: false, autoAllowBashIfSandboxed: false });
     expect(options.includePartialMessages).toBe(true);
@@ -194,8 +195,8 @@ describe('createClaudeRuntime', () => {
     const { runtime, calls } = setup();
     const cases = [
       ['read', 'workspace', ['WebFetch', 'WebSearch']],
-      ['write', 'workspace', ['Bash', 'WebFetch', 'WebSearch']],
-      ['grant', 'workspace', ['Bash', 'WebFetch', 'WebSearch']],
+      ['write', 'workspace', [shellTool(process.platform), 'WebFetch', 'WebSearch']],
+      ['grant', 'workspace', [shellTool(process.platform), 'WebFetch', 'WebSearch']],
       ['write', 'none', ['WebFetch', 'WebSearch']],
     ] as const;
     for (const [permission, shell, ask] of cases) {

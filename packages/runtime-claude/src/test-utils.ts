@@ -13,6 +13,7 @@ import toolWrite from './fixtures/tool-write.json' with { type: 'json' };
 import unknown from './fixtures/unknown.json' with { type: 'json' };
 import { BACKGROUND_CHILD_SCRIPT } from '@uncage/testkit';
 import type { ExecFile } from './probe.js';
+import { shellTool } from './tiers.js';
 
 export const fixture = (json: unknown): SDKMessage[] => json as SDKMessage[];
 
@@ -374,6 +375,7 @@ export function scriptedQuery(o: { extraSdkEnv?: Record<string, string>; command
       if (!sessions.has(session)) sessions.set(session, {});
       const memory = sessions.get(session)!;
       const [word = '', ...rest] = prompt.trim().split(/\s+/);
+      const shell = shellTool(process.platform);
 
       if (word === 'not-logged-in') {
         await backend?.op({ op: 'flush' });
@@ -407,10 +409,10 @@ export function scriptedQuery(o: { extraSdkEnv?: Record<string, string>; command
           reply = ['Hello', ' from scripted Claude'];
           break;
         case 'approval':
-          reply = [(yield* toolCall('Bash', { command: 'echo hello' }, async () => 'hello\n')) ? 'Ran it.' : 'Okay, I did not run it.'];
+          reply = [(yield* toolCall(shell, { command: 'echo hello' }, async () => 'hello\n')) ? 'Ran it.' : 'Okay, I did not run it.'];
           break;
         case 'shell': {
-          const ran = yield* toolCall('Bash', { command: 'touch shell-ran' }, async () => {
+          const ran = yield* toolCall(shell, { command: 'touch shell-ran' }, async () => {
             await backend?.op({ op: 'shell' });
             return '';
           });
@@ -430,6 +432,9 @@ export function scriptedQuery(o: { extraSdkEnv?: Record<string, string>; command
         }
         case 'slow': {
           await backend?.op({ op: 'child' });
+          // Record before the first delta can trigger cancellation. Windows terminates the
+          // backend without dispatching its JavaScript signal or exit handlers.
+          await backend?.op({ op: 'flush' });
           const id = `msg_scripted_${++msgSeq}`;
           yield stream(session, { type: 'message_start', message: { id, type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [], usage: {} } });
           yield stream(session, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
