@@ -27,7 +27,7 @@ export function fakeCommandEnv(bin: string): NodeJS.ProcessEnv {
 /** A runtime shim that logs its arguments and answers only the version probe. */
 export async function writeFakeVersionCommand(file: string, log: string, version: string, prefix = ''): Promise<void> {
   if (process.platform === 'win32') {
-    await writeFile(`${file}.cmd`, `@echo off\r\n>>"${log}" echo ${prefix}%*\r\nif "%~1"=="--version" echo ${version}\r\nexit /b 0\r\n`);
+    await writeFile(`${file}.cmd`, `@echo off\r\n>>"${log}" echo ${prefix}%~1\r\nif not "%~2"=="" >>"${log}" echo unexpected argument: %~2\r\nif "%~1"=="--version" echo ${version}\r\nexit /b 0\r\n`);
   } else {
     await writeFile(file, `#!/bin/sh\necho "${prefix}$*" >> '${log}'\n[ "$1" = "--version" ] && echo "${version}"\nexit 0\n`, { mode: 0o755 });
   }
