@@ -6,7 +6,7 @@ streams and `TextDecoder`, with fallbacks for Hermes), no runtime dependencies, 
 minified. Most apps use it through [`@uncage/react`](https://www.npmjs.com/package/@uncage/react);
 use it directly for Vue, Svelte, vanilla JS or scripts.
 
-> 1.0 is in development (`1.0.0-next`). This package does not carry the 0.x API: `health`,
+> This README covers 1.0.0. This package does not carry the 0.x API: `health`,
 > `runtimes`, `snapshot`, `listActiveRuns`, `installInfo` and device-code approval
 > (`lookupDevice` / `decideDevice`) are gone. Computers connect by pairing (`pairInfo` /
 > `approvePair`) or a connect ticket (`issueTicket`).

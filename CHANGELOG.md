@@ -1,12 +1,16 @@
 # Changelog
 
-## 1.0.0-next.0 — 2026-11-30
+## 1.0.0
 
 - Rebuilt the Hub, agent, runtime adapters and browser client on the 1.0 protocol.
 - Added `uncage connect`, the foreground agent and per-user service, the local dashboard, and `uncage serve` with an embedded Hub and browser chat.
 - Added Redis pub/sub for shared PostgreSQL hubs, upload cleanup and persisted push receipts.
 - 0.x users need a fresh agent installation and must pair their sites again. `@uncage/core` and `@uncage/server` are retired from the 1.0 workspace.
 - See [compatibility](docs/compatibility.md) for the current verification results.
+
+## 1.0.0-next.0 — 2026-11-30
+
+The 1.0 release candidate.
 
 ## 0.4.1 — 2026-11-18
 

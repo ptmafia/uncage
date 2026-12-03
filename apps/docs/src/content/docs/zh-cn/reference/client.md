@@ -3,7 +3,7 @@ title: 浏览器客户端（1.0）
 description: "在网页、React Native 应用或扩展中使用 @uncage/client 调用 Hub 的浏览器 API，以及会话事件流如何恢复、切换到长轮询和停止。"
 ---
 
-> 本页适用于 Uncage **1.0**（`1.0.0-next`）。完整的方法列表见 [`@uncage/client` README](https://github.com/ptmafia/uncage/blob/main/packages/client/README.md)。
+> 本页适用于 Uncage **1.0**（`1.0.0`）。完整的方法列表见 [`@uncage/client` README](https://github.com/ptmafia/uncage/blob/main/packages/client/README.md)。
 
 `@uncage/client` 为界面提供统一的传输层。它调用挂载在 Hub 下的浏览器 API（`<baseUrl>/api/...`），并订阅会话事件日志。它只使用 Web 标准 API，可在浏览器、React Native（Hermes）和浏览器扩展中运行。
 

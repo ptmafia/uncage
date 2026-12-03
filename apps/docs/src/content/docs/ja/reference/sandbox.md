@@ -3,7 +3,7 @@ title: サンドボックス（1.0）
 description: OS のサンドボックス、実行ごとの送信プロキシ、サイト別のランタイム状態とログイン、検証済みの挙動、残るリスクを説明します。
 ---
 
-> このページは Uncage **1.0**（`1.0.0-next`）を対象とします。隔離に関する記述の根拠は [compatibility.md の「1.0 trust (phase 4)」](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-trust-phase-4)にあります。実行コマンド、検証環境、バージョンも同じ箇所に記録されています。
+> このページは Uncage **1.0**（`1.0.0`）を対象とします。隔離に関する記述の根拠は [compatibility.md の「1.0 trust (phase 4)」](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-trust-phase-4)にあります。実行コマンド、検証環境、バージョンも同じ箇所に記録されています。
 
 ユーザーのコンピューターで各サイトの実行を制限する仕組みは次のとおりです。
 

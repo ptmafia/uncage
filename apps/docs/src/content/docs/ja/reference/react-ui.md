@@ -3,7 +3,7 @@ title: チャット UI（1.0）
 description: "Uncage 1.0 の @uncage/react-ui が提供する Kumi スタイルの標準チャットと、各コントロールの動作を説明します。"
 ---
 
-> このページは Uncage **1.0**（`1.0.0-next`）を対象としています。すべての props は [`@uncage/react-ui` の README](https://github.com/ptmafia/uncage/blob/main/packages/react-ui/README.md) を参照してください。
+> このページは Uncage **1.0**（`1.0.0`）を対象としています。すべての props は [`@uncage/react-ui` の README](https://github.com/ptmafia/uncage/blob/main/packages/react-ui/README.md) を参照してください。
 
 > `uncage connect` を実行する前に [1.0 CLI](/docs/ja/start/install-on-your-computer/) をインストールします。
 

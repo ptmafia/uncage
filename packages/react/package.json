@@ -1,6 +1,6 @@
 {
   "name": "@uncage/react",
-  "version": "1.0.0-next.0",
+  "version": "1.0.0",
   "description": "Headless React bindings for Uncage 1.0: a store over @uncage/client, event reducer, hooks, and web / React Native platform adapters",
   "type": "module",
   "engines": {

@@ -3,7 +3,7 @@ title: Attachments and large-output files (1.0)
 description: "Files in Uncage 1.0: browser uploads attached to a run, tool output the agent spilled to a file, the 25 MiB limit, 20 attachments per run, safe downloads, and keeping the bytes in S3 or R2."
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). Routes and limits are in the [`@uncage/hub` README](https://github.com/ptmafia/uncage/blob/main/packages/hub/README.md#files-and-attachments).
+> This page describes Uncage **1.0** (`1.0.0`). Routes and limits are in the [`@uncage/hub` README](https://github.com/ptmafia/uncage/blob/main/packages/hub/README.md#files-and-attachments).
 
 A file in Uncage always belongs to a **session**, and so to its user. A browser can read only files of its own sessions; an agent can read only files attached to a run of a session on its own computer. Anything else is `404`, the same as a file that does not exist.
 

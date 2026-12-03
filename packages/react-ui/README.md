@@ -6,7 +6,7 @@ conversation with streaming Markdown, tool steps, Allow / Deny approval cards, S
 Claude Code–style composer whose controls all go to the hub: model, effort, permission tier,
 attachments (button, drag and drop, paste), browser voice input and a "N running" chip.
 
-> 1.0 is in development (`1.0.0-next`), built on [`@uncage/react`](https://www.npmjs.com/package/@uncage/react)
+> This README covers 1.0.0, built on [`@uncage/react`](https://www.npmjs.com/package/@uncage/react)
 > 1.0 and [`@uncage/client`](https://www.npmjs.com/package/@uncage/client). The 0.4 local-daemon
 > setup (`@uncage/server`, `uncage serve`) and device-code approval (`<ApproveDevice>`) are gone;
 > see [Changes from 0.4](#changes-from-04).

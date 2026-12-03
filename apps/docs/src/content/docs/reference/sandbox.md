@@ -3,7 +3,7 @@ title: Sandbox (1.0)
 description: How Uncage 1.0 confines a site's runs on the user's computer — the OS sandbox per platform (Seatbelt, bubblewrap, Landlock, weak), the per-run egress proxy, per-site runtime state and logins — with exactly what was demonstrated, what was not run, and the known residual risks.
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). Every isolation statement on it comes from a test recorded in [compatibility.md, "1.0 trust (phase 4)"](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-trust-phase-4), where the commands, machines and versions are listed. Where that record says "not run", this page says so too.
+> This page describes Uncage **1.0** (`1.0.0`). Every isolation statement on it comes from a test recorded in [compatibility.md, "1.0 trust (phase 4)"](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-trust-phase-4), where the commands, machines and versions are listed. Where that record says "not run", this page says so too.
 
 Each site's runs on a computer are confined by three things:
 

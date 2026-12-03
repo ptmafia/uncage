@@ -6,7 +6,7 @@ UI; [`@uncage/react-ui`](https://www.npmjs.com/package/@uncage/react-ui) is buil
 entry touches no DOM or React Native globals (a lint rule enforces it): platform behaviour comes
 from injected adapters, with ready-made ones in `@uncage/react/web` and `@uncage/react/native`.
 
-> 1.0 is in development (`1.0.0-next`). The 0.x hooks (`useRun`, `useMessages`, `useRuntimes`,
+> This README covers 1.0.0. The 0.x hooks (`useRun`, `useMessages`, `useRuntimes`,
 > `useAttachments`, `usePersistSession`, `useDeviceApproval`, drafts via `openDraft` /
 > `commitDraft`, …) are gone; see [Changes from 0.4](#changes-from-04).
 

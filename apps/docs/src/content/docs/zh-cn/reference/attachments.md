@@ -3,7 +3,7 @@ title: 附件与大体积输出文件（1.0）
 description: "Uncage 1.0 的文件机制，包括浏览器上传到运行的附件、Agent 写入文件的工具输出、每个文件 25 MiB 和每次运行 20 个附件的限制、安全下载以及 S3 或 R2 存储。"
 ---
 
-> 本页适用于 Uncage **1.0**（`1.0.0-next`）。路由和限制见 [`@uncage/hub` README](https://github.com/ptmafia/uncage/blob/main/packages/hub/README.md#files-and-attachments)。
+> 本页适用于 Uncage **1.0**（`1.0.0`）。路由和限制见 [`@uncage/hub` README](https://github.com/ptmafia/uncage/blob/main/packages/hub/README.md#files-and-attachments)。
 
 Uncage 中的每个文件都属于一个**会话**，也就属于该会话的用户。浏览器只能读取当前用户会话中的文件。Agent 只能读取其所在电脑上、某会话的运行所附带的文件。其他访问一律返回 `404`，与文件不存在时相同。
 

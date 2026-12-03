@@ -5,7 +5,7 @@ protocol of codex-cli 0.170.0). It implements the neutral `Runtime` contract of 
 (see the [runtimes reference](../../apps/docs/src/content/docs/reference/runtimes.md)): streaming
 messages and tool steps, approvals, site tools, site skills, resume and cancel.
 
-> 1.0 is in development (`1.0.0-next`). This package does not carry the 0.x adapter API.
+> This README covers 1.0.0. This package does not carry the 0.x adapter API.
 >
 > **Status: contract-verified against a scripted app-server; live model turns are pending a Codex
 > login.** See [Status](#status).

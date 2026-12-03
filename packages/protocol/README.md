@@ -5,7 +5,7 @@ adapters and clients. All object schemas are loose (unknown fields are kept and 
 frames, events and reports decode tolerantly (`decodeTolerant`: an unknown `type` is surfaced, not
 rejected).
 
-> 1.0 is in development (`1.0.0-next`). This package does not carry the 0.x `RuntimeAdapter` API.
+> This README covers 1.0.0. This package does not carry the 0.x `RuntimeAdapter` API.
 
 ## Root entry (Web-standard)
 

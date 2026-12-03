@@ -3,7 +3,7 @@ title: 添付ファイルと大きな出力（1.0）
 description: "Uncage 1.0 のファイル機能を説明します。ブラウザーから実行への添付、エージェントがファイルに保存したツール出力、25 MiB の上限と実行あたり 20 個の添付、安全なダウンロード、S3 や R2 での保存を扱います。"
 ---
 
-> このページは Uncage **1.0**（`1.0.0-next`）を対象としています。ルートと上限は [`@uncage/hub` の README](https://github.com/ptmafia/uncage/blob/main/packages/hub/README.md#files-and-attachments) を参照してください。
+> このページは Uncage **1.0**（`1.0.0`）を対象としています。ルートと上限は [`@uncage/hub` の README](https://github.com/ptmafia/uncage/blob/main/packages/hub/README.md#files-and-attachments) を参照してください。
 
 Uncage のファイルは必ず**セッション**に属し、そのセッションの利用者が所有します。ブラウザーは自分のセッションのファイルだけを読み取れます。エージェントが読み取れるのは、自分のコンピューター上のセッションで実行に添付されたファイルだけです。それ以外は、存在しないファイルと同じ `404` が返ります。
 

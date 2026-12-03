@@ -3,7 +3,7 @@ title: React フック（1.0）
 description: "Uncage 1.0 の @uncage/react は @uncage/client を利用するヘッドレスストアとフックを提供し、ウェブと React Native にアダプターで対応します。"
 ---
 
-> このページは Uncage **1.0**（`1.0.0-next`）を対象としています。フィールドの一覧は [`@uncage/react` の README](https://github.com/ptmafia/uncage/blob/main/packages/react/README.md) を参照してください。
+> このページは Uncage **1.0**（`1.0.0`）を対象としています。フィールドの一覧は [`@uncage/react` の README](https://github.com/ptmafia/uncage/blob/main/packages/react/README.md) を参照してください。
 
 `@uncage/react` はセッションのイベントログを、順序付きの会話項目、入力欄、承認、接続状態といった React の状態に変換します。UI は `@uncage/react-ui` が提供します。プラットフォーム間の違いはアダプターで吸収するため、`@uncage/react` 自体は `window`、`document`、React Native API に直接アクセスしません。
 

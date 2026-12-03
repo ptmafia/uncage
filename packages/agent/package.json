@@ -1,6 +1,6 @@
 {
   "name": "@uncage/agent",
-  "version": "1.0.0-next.0",
+  "version": "1.0.0",
   "description": "Uncage 1.0 agent: runs your local coding agents and connects them to an Uncage hub",
   "type": "module",
   "engines": {

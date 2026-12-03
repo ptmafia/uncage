@@ -3,7 +3,7 @@ title: 配对界面（1.0）
 description: "站点为 Uncage 1.0 的电脑连接提供的界面，包括回环配对页、带警告的无浏览器票据页、连接通知和断开连接链接，以及显示运行时状态的电脑列表。"
 ---
 
-> 本页适用于 Uncage **1.0**（`1.0.0-next`）。配对的原理和安全机制见[配对](/docs/zh-cn/concepts/pairing/)。界面组件来自 `@uncage/react-ui`，全部组件的接入方式见 [`examples/web-chat`](https://github.com/ptmafia/uncage/blob/main/examples/web-chat/src/App.tsx)。
+> 本页适用于 Uncage **1.0**（`1.0.0`）。配对的原理和安全机制见[配对](/docs/zh-cn/concepts/pairing/)。界面组件来自 `@uncage/react-ui`，全部组件的接入方式见 [`examples/web-chat`](https://github.com/ptmafia/uncage/blob/main/examples/web-chat/src/App.tsx)。
 
 > 运行 `uncage connect` 前，请安装 [1.0 CLI](/docs/zh-cn/start/install-on-your-computer/)。
 

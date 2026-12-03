@@ -35,10 +35,10 @@ pnpm --filter connected-demo start
 
 ## 4. ハブを作成する
 
-常駐する Node.js アプリでは、永続ディスク上の PGlite ストアを使えます。1.0 のリリース候補が npm で利用可能になったら、各パッケージをまとめてインストールします。
+常駐する Node.js アプリでは、永続ディスク上の PGlite ストアを使えます。1.x の各パッケージをまとめてインストールします。
 
 ```sh
-npm install @uncage/hub@next @uncage/client@next @uncage/react-ui@next @electric-sql/pglite ws
+npm install @uncage/hub@1 @uncage/client@1 @uncage/react-ui@1 @electric-sql/pglite ws
 ```
 
 この関数は、同じ HTTP サーバーに Hub とアプリを組み込みます。既存の認証コールバックとアプリのリクエストハンドラーを渡します。

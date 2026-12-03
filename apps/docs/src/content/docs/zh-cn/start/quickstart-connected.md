@@ -35,10 +35,10 @@ pnpm --filter connected-demo start
 
 ## 4. 创建 hub
 
-长时间运行的 Node.js 应用可以把 PGlite 存储放在持久磁盘上。1.0 候选版本在 npm 上可用后，一起安装这些软件包。
+长时间运行的 Node.js 应用可以把 PGlite 存储放在持久磁盘上。一起安装 1.x 版本的软件包。
 
 ```sh
-npm install @uncage/hub@next @uncage/client@next @uncage/react-ui@next @electric-sql/pglite ws
+npm install @uncage/hub@1 @uncage/client@1 @uncage/react-ui@1 @electric-sql/pglite ws
 ```
 
 这个函数把 Hub 和应用挂在同一个 HTTP 服务器上。传入应用现有的认证回调和请求处理函数。

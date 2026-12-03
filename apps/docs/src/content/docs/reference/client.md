@@ -3,7 +3,7 @@ title: Browser client (1.0)
 description: "@uncage/client in Uncage 1.0: the hub's browser API from a web page, React Native app or extension, and how the session event stream resumes, falls back to long-poll and stops."
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). The package README has the full method table: [`@uncage/client`](https://github.com/ptmafia/uncage/blob/main/packages/client/README.md).
+> This page describes Uncage **1.0** (`1.0.0`). The package README has the full method table: [`@uncage/client`](https://github.com/ptmafia/uncage/blob/main/packages/client/README.md).
 
 `@uncage/client` is the only transport your UI needs. It calls the hub's browser API under the hub's mount (`<baseUrl>/api/...`) and follows a session's event log. It uses only Web-standard APIs, so the same package runs in browsers, React Native (Hermes) and browser extensions.
 

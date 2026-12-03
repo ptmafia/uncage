@@ -3,7 +3,7 @@ title: ブラウザークライアント（1.0）
 description: "ウェブページ、React Native アプリ、拡張機能から @uncage/client で Hub のブラウザー API を呼び出す方法と、セッションのイベントストリームの再開、ロングポーリングへの切り替え、停止について説明します。"
 ---
 
-> このページは Uncage **1.0**（`1.0.0-next`）を対象としています。メソッドの一覧は [`@uncage/client` の README](https://github.com/ptmafia/uncage/blob/main/packages/client/README.md) を参照してください。
+> このページは Uncage **1.0**（`1.0.0`）を対象としています。メソッドの一覧は [`@uncage/client` の README](https://github.com/ptmafia/uncage/blob/main/packages/client/README.md) を参照してください。
 
 `@uncage/client` は UI の通信を担います。Hub のマウント先にあるブラウザー API（`<baseUrl>/api/...`）を呼び出し、セッションのイベントログを購読します。ウェブ標準 API のみを使うため、ブラウザー、React Native（Hermes）、ブラウザー拡張機能で同じパッケージが動作します。
 

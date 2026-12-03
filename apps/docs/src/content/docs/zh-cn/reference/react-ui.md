@@ -3,7 +3,7 @@ title: 聊天界面（1.0）
 description: "Uncage 1.0 中 @uncage/react-ui 提供的 Kumi 风格默认聊天界面及各项控件的用法。"
 ---
 
-> 本页适用于 Uncage **1.0**（`1.0.0-next`）。所有属性见 [`@uncage/react-ui` README](https://github.com/ptmafia/uncage/blob/main/packages/react-ui/README.md)。
+> 本页适用于 Uncage **1.0**（`1.0.0`）。所有属性见 [`@uncage/react-ui` README](https://github.com/ptmafia/uncage/blob/main/packages/react-ui/README.md)。
 
 > 运行 `uncage connect` 前，请安装 [1.0 CLI](/docs/zh-cn/start/install-on-your-computer/)。
 

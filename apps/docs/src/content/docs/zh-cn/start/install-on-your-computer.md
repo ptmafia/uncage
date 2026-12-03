@@ -7,10 +7,10 @@ description: 在 macOS、Linux 或 Windows 上安装 Uncage 1.0 CLI 并连接网
 
 ## 手动安装
 
-1.0 候选版本在 npm 上可用后，从 `next` 标签安装 CLI。
+从 npm 安装 Uncage 1.x CLI。
 
 ```sh
-npm install -g @uncage/cli@next
+npm install -g @uncage/cli@1
 uncage version
 uncage doctor --sandbox
 ```
