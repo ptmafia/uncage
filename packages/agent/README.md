@@ -5,7 +5,7 @@ hubs, receives commands (start a run, cancel it, answer an approval, deliver a s
 runs them on local runtimes (coding agents), and reports what happened back. Nothing connects to the
 machine; the agent only makes outbound requests.
 
-> 1.0 is in development (`1.0.0-next`). This package does not carry the 0.x API or its files.
+> This README covers 1.0.0. This package does not carry the 0.x API or its files.
 
 ## Install
 

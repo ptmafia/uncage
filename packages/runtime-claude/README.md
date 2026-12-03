@@ -5,7 +5,7 @@ Runs Claude Code as an Uncage 1.0 runtime through the official Claude Agent SDK
 `@uncage/protocol` (see the [runtimes reference](../../apps/docs/src/content/docs/reference/runtimes.md)):
 streaming messages and tool steps, approvals, site tools, site skills, resume and cancel.
 
-> 1.0 is in development (`1.0.0-next`). This package does not carry the 0.x `claudeAdapter` API.
+> This README covers 1.0.0. This package does not carry the 0.x `claudeAdapter` API.
 
 ## Use
 

@@ -3,7 +3,7 @@ title: React Hooks（1.0）
 description: "Uncage 1.0 中的 @uncage/react 提供基于 @uncage/client 的无界面状态存储和 Hooks，以及 Web 与 React Native 平台适配器。"
 ---
 
-> 本页适用于 Uncage **1.0**（`1.0.0-next`）。完整的字段列表见 [`@uncage/react` README](https://github.com/ptmafia/uncage/blob/main/packages/react/README.md)。
+> 本页适用于 Uncage **1.0**（`1.0.0`）。完整的字段列表见 [`@uncage/react` README](https://github.com/ptmafia/uncage/blob/main/packages/react/README.md)。
 
 `@uncage/react` 把会话事件日志转换成 React 状态，包括按顺序排列的对话条目、消息编辑区、审批和连接。界面由 `@uncage/react-ui` 提供。`@uncage/react` 通过适配器处理平台差异，本身无需访问 `window`、`document` 或 React Native API。
 

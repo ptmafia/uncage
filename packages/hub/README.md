@@ -4,7 +4,7 @@ The Uncage 1.0 hub: the delivery kernel mounted in your website's backend. Users
 Uncage agent) and your browser UI both talk to it over plain HTTP; the hub keeps the only
 authoritative copy of sessions, runs, approvals, tool calls and the logs that connect them.
 
-> 1.0 is in development (`1.0.0-next`). This package does not carry the 0.x API.
+> This README covers 1.0.0. This package does not carry the 0.x API.
 
 ## Mount it
 

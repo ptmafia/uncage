@@ -7,10 +7,10 @@ Use Node.js 22.15 or later, npm and a supported coding runtime. Install and sign
 
 ## Manual install
 
-When the 1.0 candidate is available on npm, install the CLI from the `next` tag.
+Install the Uncage 1.x CLI from npm.
 
 ```sh
-npm install -g @uncage/cli@next
+npm install -g @uncage/cli@1
 uncage version
 uncage doctor --sandbox
 ```

@@ -37,7 +37,7 @@ at its local URL and connect with the CLI from a second terminal.
 ## Add it to your website
 
 ```sh
-npm i @uncage/hub@next @uncage/client@next @uncage/react-ui@next zod express @electric-sql/pglite ws
+npm i @uncage/hub@1 @uncage/client@1 @uncage/react-ui@1 zod express @electric-sql/pglite ws
 ```
 
 In Node, mount the Hub alongside your app. Supply your own sign-in through `getUser`. The complete example lives in [web-chat](examples/web-chat).

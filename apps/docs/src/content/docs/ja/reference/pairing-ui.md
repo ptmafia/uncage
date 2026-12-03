@@ -3,7 +3,7 @@ title: ペアリング画面（1.0）
 description: "Uncage 1.0 でコンピューターを接続するためにサイトが提供する画面です。ループバックのペアリングページ、注意事項付きのヘッドレスチケットページ、接続通知と接続解除リンク、ランタイムの状態を示すコンピューター一覧を説明します。"
 ---
 
-> このページは Uncage **1.0**（`1.0.0-next`）を対象としています。仕組みと安全性は[ペアリング](/docs/ja/concepts/pairing/)を参照してください。画面のコンポーネントは `@uncage/react-ui` が提供し、[`examples/web-chat`](https://github.com/ptmafia/uncage/blob/main/examples/web-chat/src/App.tsx) ですべてを組み込んでいます。
+> このページは Uncage **1.0**（`1.0.0`）を対象としています。仕組みと安全性は[ペアリング](/docs/ja/concepts/pairing/)を参照してください。画面のコンポーネントは `@uncage/react-ui` が提供し、[`examples/web-chat`](https://github.com/ptmafia/uncage/blob/main/examples/web-chat/src/App.tsx) ですべてを組み込んでいます。
 
 > `uncage connect` を実行する前に [1.0 CLI](/docs/ja/start/install-on-your-computer/) をインストールします。
 

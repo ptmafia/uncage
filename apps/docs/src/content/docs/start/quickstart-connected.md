@@ -35,10 +35,10 @@ If your chat needs to call your app’s backend, use `defineTool` and pass the t
 
 ## 4. Create the hub
 
-For a long-running Node.js app, use a PGlite store on persistent disk. When the 1.0 candidate is available on npm, install its packages together.
+For a long-running Node.js app, use a PGlite store on persistent disk. Install the 1.x packages together.
 
 ```sh
-npm install @uncage/hub@next @uncage/client@next @uncage/react-ui@next @electric-sql/pglite ws
+npm install @uncage/hub@1 @uncage/client@1 @uncage/react-ui@1 @electric-sql/pglite ws
 ```
 
 This helper puts the Hub and your app on the same HTTP server. Pass your existing authentication callback and app handler to it.

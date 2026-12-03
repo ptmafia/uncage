@@ -6,7 +6,7 @@ It implements the neutral `Runtime` contract of `@uncage/protocol` (see the
 [runtimes reference](../../apps/docs/src/content/docs/reference/runtimes.md)): streaming messages and
 tool steps, approvals, site tools, site skills, resume (when the agent supports it) and cancel.
 
-> 1.0 is in development (`1.0.0-next`). This package does not carry the 0.x `acpAdapter`, the
+> This README covers 1.0.0. This package does not carry the 0.x `acpAdapter`, the
 > `agent.yaml` configuration or the ACP registry, discovery and consent (they return with the CLI in
 > phase 6).
 

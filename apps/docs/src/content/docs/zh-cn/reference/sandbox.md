@@ -3,7 +3,7 @@ title: 沙箱（1.0）
 description: "Uncage 1.0 如何限制站点在用户电脑上的运行，包括各平台的操作系统沙箱（Seatbelt、bubblewrap、Landlock、weak）、每次运行的出站代理、按站点保存的运行时状态和登录，以及实测范围和已知残余风险。"
 ---
 
-> 本页适用于 Uncage **1.0**（`1.0.0-next`）。隔离机制的说明以[兼容性记录中的 1.0 信任测试](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-trust-phase-4)为依据，其中列出了测试命令、机器和版本，并标明尚未测试的情形。
+> 本页适用于 Uncage **1.0**（`1.0.0`）。隔离机制的说明以[兼容性记录中的 1.0 信任测试](https://github.com/ptmafia/uncage/blob/main/docs/compatibility.md#10-trust-phase-4)为依据，其中列出了测试命令、机器和版本，并标明尚未测试的情形。
 
 站点在电脑上的每次运行受到三项限制。
 

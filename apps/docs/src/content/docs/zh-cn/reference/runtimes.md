@@ -3,7 +3,7 @@ title: 运行时（1.0）
 description: "Uncage Agent 与编码 Agent（Claude Code、Codex 或任意 ACP Agent）之间的 1.0 运行时契约，包括事件映射、能力和执行标志、各运行时的权限级别、站点独立状态、Shell 限制及实测状态。"
 ---
 
-> 本页适用于 Uncage **1.0**（`1.0.0-next`）。0.x 运行时适配器使用其他契约。类型定义见 `@uncage/protocol` 的 `runtime.ts` 和[生成的 API 参考](/docs/api/protocol/)。
+> 本页适用于 Uncage **1.0**（`1.0.0`）。0.x 运行时适配器使用其他契约。类型定义见 `@uncage/protocol` 的 `runtime.ts` 和[生成的 API 参考](/docs/api/protocol/)。
 
 **运行时**是安装在用户电脑上的编码 Agent。Uncage Agent 通过统一契约驱动运行时，Hub、网站和授权逻辑无需调用运行时专用 API。三个包实现了这一契约。
 

@@ -5,7 +5,7 @@ description: Use when adding Uncage 1.0, an agent chat, "connect your computer",
 
 # Integrate Uncage 1.0
 
-Use the [current guides](https://uncage-dev.vercel.app/docs/llms.txt) and keep the CLI, Hub and clients on the 1.0 release line. During the prerelease, use the npm `next` tag when available or build from the same checkout. For a 0.x deployment, follow [Migrate from 0.x](https://uncage-dev.vercel.app/docs/reference/migrate-from-0x.md) and pair again.
+Use the [current guides](https://uncage-dev.vercel.app/docs/llms.txt) and keep the CLI, Hub and clients on the 1.0 release line. Install the 1.x packages from npm or build them from the same checkout. For a 0.x deployment, follow [Migrate from 0.x](https://uncage-dev.vercel.app/docs/reference/migrate-from-0x.md) and pair again.
 
 ## Choose a mode
 

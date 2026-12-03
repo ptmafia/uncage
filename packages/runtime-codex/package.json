@@ -1,6 +1,6 @@
 {
   "name": "@uncage/runtime-codex",
-  "version": "1.0.0-next.0",
+  "version": "1.0.0",
   "description": "Uncage runtime adapter for Codex via the Codex App Server (stdio JSON-RPC)",
   "type": "module",
   "engines": {

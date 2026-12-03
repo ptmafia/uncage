@@ -1,6 +1,6 @@
 {
   "name": "@uncage/client",
-  "version": "1.0.0-next.0",
+  "version": "1.0.0",
   "description": "Uncage 1.0 browser / React Native client: hub REST calls and a resumable session event stream (fetch-stream SSE with long-poll fallback)",
   "type": "module",
   "engines": {

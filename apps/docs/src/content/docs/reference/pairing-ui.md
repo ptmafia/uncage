@@ -3,7 +3,7 @@ title: Pairing screens (1.0)
 description: "The pages your site serves so users can connect computers in Uncage 1.0: the loopback pair page, the headless ticket page with its warning, the notice after a computer connects and the Disconnect link, and the computer list with runtime availability."
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). How pairing works and why it is safe is on [Pairing](/docs/concepts/pairing/); this page is the screens. The components come from `@uncage/react-ui`; [`examples/web-chat`](https://github.com/ptmafia/uncage/blob/main/examples/web-chat/src/App.tsx) wires all of them.
+> This page describes Uncage **1.0** (`1.0.0`). How pairing works and why it is safe is on [Pairing](/docs/concepts/pairing/); this page is the screens. The components come from `@uncage/react-ui`; [`examples/web-chat`](https://github.com/ptmafia/uncage/blob/main/examples/web-chat/src/App.tsx) wires all of them.
 
 > Install the [1.0 CLI](/docs/start/install-on-your-computer/) before running `uncage connect`.
 

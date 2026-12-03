@@ -1,6 +1,6 @@
 {
   "name": "@uncage/react-ui",
-  "version": "1.0.0-next.0",
+  "version": "1.0.0",
   "description": "Default Uncage chat UI for React (Kumi look) on @uncage/react 1.0",
   "type": "module",
   "engines": {

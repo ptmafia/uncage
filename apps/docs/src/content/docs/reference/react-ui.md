@@ -3,7 +3,7 @@ title: Chat UI (1.0)
 description: "@uncage/react-ui in Uncage 1.0: the default Kumi-style chat, and what each control does."
 ---
 
-> This page describes Uncage **1.0** (`1.0.0-next`). The package README has every prop: [`@uncage/react-ui`](https://github.com/ptmafia/uncage/blob/main/packages/react-ui/README.md).
+> This page describes Uncage **1.0** (`1.0.0`). The package README has every prop: [`@uncage/react-ui`](https://github.com/ptmafia/uncage/blob/main/packages/react-ui/README.md).
 
 > Install the [1.0 CLI](/docs/start/install-on-your-computer/) before running `uncage connect`.
 

@@ -7,10 +7,10 @@ Node.js 22.15 以降、npm、対応するコーディングランタイムを用
 
 ## 手動インストール
 
-1.0 のリリース候補が npm で利用可能になったら、`next` タグから CLI をインストールします。
+npm から Uncage 1.x の CLI をインストールします。
 
 ```sh
-npm install -g @uncage/cli@next
+npm install -g @uncage/cli@1
 uncage version
 uncage doctor --sandbox
 ```
